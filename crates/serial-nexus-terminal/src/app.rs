@@ -12,8 +12,8 @@ use crossterm::event::MouseEventKind;
 use ratatui::layout::Rect;
 use serial_nexus_client::{Client, ClientError, RemoteClient, RemoteEndpoint};
 use serial_nexus_protocol::{
-    DeviceSummary, ErrorCode, Event, OpenResult, PairedHost, PairingRole, PairingSecret, ShareBind,
-    SharingKey, WaitSpec, WriteResult,
+    CompactKey, DeviceSummary, ErrorCode, Event, OpenResult, PairedHost, PairingRole,
+    PairingSecret, ShareBind, SharingKey, WaitSpec, WriteResult,
 };
 
 use crate::input::{echo_key, map_key, Action, Key};
@@ -1227,9 +1227,10 @@ impl App {
         Ok(bind)
     }
 
-    /// Open the form that saves one endpoint's MCP/AI pairing. It writes only
-    /// the private pairing file: it never dials, requests control or changes
-    /// sharing.
+    /// Open the form that saves one endpoint's MCP/AI pairing. A long key only
+    /// writes the private pairing file. A compact AI key performs an explicit,
+    /// user-initiated enrollment exchange and then asks before saving. It never
+    /// requests control or changes sharing.
     pub fn start_mcp_pair(&mut self) {
         if self.refuse_if_unsaved_settings() {
             return;
@@ -1299,10 +1300,16 @@ impl App {
                 )));
             }
             Err(McpSave::NeedsConfirmation) => {
-                form.error = Some(
+                form.error = Some(if form.enrollment.is_some() {
+                    format!(
+                        "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
+                        form.address.trim(),
+                        form.port.trim()
+                    )
+                } else {
                     "this endpoint is already paired; press Enter again to replace it, or Esc to cancel"
-                        .to_string(),
-                );
+                        .to_string()
+                });
                 form.confirm_replace = true;
                 self.state.mcp_pair = Some(form);
             }
@@ -1320,17 +1327,62 @@ impl App {
         let (address, scope) =
             RemoteEndpoint::parse_address(form.address.trim()).map_err(McpSave::Failed)?;
         let port = parse_port(&form.port).map_err(McpSave::Failed)?;
-        let key = SharingKey::parse_for(form.key.trim(), PairingRole::Ai)
-            .map_err(|error| McpSave::Failed(format!("sharing key: {error}")))?;
         let socket = ShareBind::with_scope(address, port, scope).socket_addr();
-        let paired = key.paired_with(socket).map_err(|_| {
-            McpSave::Failed(format!(
-                "this sharing key is for {}, not {}",
-                key.host_name(),
-                address
-            ))
-        })?;
-        let endpoint = RemoteEndpoint::from_socket_addr(paired.address).canonical();
+        let text = form.key.trim();
+        let (endpoint, paired, secret) = if let Ok(compact) = CompactKey::decode(text) {
+            let endpoint = RemoteEndpoint::with_scope(address, port, scope).canonical();
+            // Reuse the verified enrollment while the key is unchanged, so
+            // confirming never re-dials; any edit cleared it.
+            let enrolled = match (&form.enrollment, &form.enrollment_key) {
+                (Some(enrolled), Some(key)) if key == text => enrolled.clone(),
+                _ => {
+                    let enrolled = serial_nexus_client::enroll_compact_ai(
+                        endpoint,
+                        &compact,
+                        Duration::from_secs(5),
+                    )
+                    .map_err(|error| McpSave::Failed(format!("not paired: {error}")))?;
+                    let reported: std::net::IpAddr =
+                        enrolled.host.host_name.parse().map_err(|_| {
+                            McpSave::Failed("the host reported an invalid address".to_string())
+                        })?;
+                    if RemoteEndpoint::canonical_ip(reported)
+                        != RemoteEndpoint::canonical_ip(address)
+                    {
+                        return Err(McpSave::Failed(
+                            "this host is reachable at a different address; compact enrollment does not support that — use the long key"
+                                .to_string(),
+                        ));
+                    }
+                    form.enrollment = Some(enrolled.clone());
+                    form.enrollment_key = Some(text.to_string());
+                    enrolled
+                }
+            };
+            // Explicit consent for both a new and a replacing entry.
+            if !form.confirm_replace {
+                return Err(McpSave::NeedsConfirmation);
+            }
+            let paired = PairedHost {
+                address: socket,
+                host_name: enrolled.host.host_name.clone(),
+                ca_cert_der_b64: enrolled.host.ca_cert_der_b64.clone(),
+                host_cert_fingerprint_sha256: enrolled.host.host_cert_fingerprint_sha256.clone(),
+            };
+            (endpoint, paired, enrolled.secret)
+        } else {
+            let key = SharingKey::parse_for(text, PairingRole::Ai)
+                .map_err(|error| McpSave::Failed(format!("sharing key: {error}")))?;
+            let paired = key.paired_with(socket).map_err(|_| {
+                McpSave::Failed(format!(
+                    "this sharing key is for {}, not {}",
+                    key.host_name(),
+                    address
+                ))
+            })?;
+            let endpoint = RemoteEndpoint::from_socket_addr(paired.address).canonical();
+            (endpoint, paired, key.secret().clone())
+        };
         let path = self
             .peers_path
             .clone()
@@ -1349,19 +1401,12 @@ impl App {
                 Err(error) => return Err(McpSave::Failed(error.to_string())),
             }
         }
-        let outcome = serial_nexus_client::save_peer(
-            &path,
-            endpoint,
-            paired,
-            key.secret().clone(),
-            form.confirm_replace,
-        )
-        .map_err(|error| McpSave::Failed(error.to_string()))?;
+        let outcome =
+            serial_nexus_client::save_peer(&path, endpoint, paired, secret, form.confirm_replace)
+                .map_err(|error| McpSave::Failed(error.to_string()))?;
         Ok((endpoint, path, outcome))
     }
 
-    /// Insert pasted text where the current view takes typing. In the stream
-    /// it goes to the shown device exactly as typed keys would.
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.prompt.is_some() {
             for ch in text.chars() {
@@ -1393,40 +1438,20 @@ impl App {
         }
     }
 
-    /// Put one complete sharing key, unwrapped, on the terminal's clipboard.
-    /// The Share page's key rows are hard-wrapped, so selecting them would add
-    /// line breaks; this is the private, user-directed way to move the exact
-    /// string. The event loop writes the OSC 52 sequence and clears this.
     pub fn copy_pairing_key(&mut self, role: PairingRole) {
-        let Some(pairing) = &self.state.sharing.pairing else {
-            self.state
-                .set_notice(Notice::error("sharing is off: start it to copy a key"));
-            return;
-        };
-        let secret = match role {
-            PairingRole::Human => &pairing.human,
-            PairingRole::Ai => &pairing.ai,
-        };
-        let label = match role {
-            PairingRole::Human => "human terminal key",
-            PairingRole::Ai => "MCP/AI key",
-        };
         let fallback = match role {
             PairingRole::Human => "Show human key",
             PairingRole::Ai => "Show MCP/AI key",
         };
-        match SharingKey::encode(&pairing.host, secret) {
-            Ok(key) => {
-                self.state.clipboard_copy = Some(ClipboardCopy { label, key });
+        match self.build_pairing_key(role) {
+            Ok(copy) => {
+                let label = copy.label;
+                self.state.clipboard_copy = Some(copy);
                 self.state.info(format!(
                     "copy requested for the {label}; if unavailable, activate [ {fallback} ]"
                 ));
             }
-            Err(error) => {
-                self.state.set_notice(Notice::error(format!(
-                    "the {label} could not be built: {error}"
-                )));
-            }
+            Err(error) => self.state.set_notice(Notice::error(error)),
         }
     }
 
@@ -1445,9 +1470,6 @@ impl App {
         let Some(key) = self.pairing_key(role) else {
             return;
         };
-        // The copy view uses the whole terminal, not the stream pane, so the
-        // fit decision uses the whole terminal too. Outside a TTY (unit
-        // tests) fall back to the stored dimensions.
         let (columns, rows) = crossterm::terminal::size()
             .map(|(columns, rows)| (columns as usize, rows as usize))
             .unwrap_or((self.state.cols(), self.state.rows()));
@@ -1463,28 +1485,40 @@ impl App {
     }
 
     fn pairing_key(&mut self, role: PairingRole) -> Option<ClipboardCopy> {
-        let Some(pairing) = &self.state.sharing.pairing else {
-            self.state
-                .set_notice(Notice::error("sharing is off: start it to show a key"));
-            return None;
-        };
-        let secret = match role {
-            PairingRole::Human => &pairing.human,
-            PairingRole::Ai => &pairing.ai,
-        };
-        let label = match role {
-            PairingRole::Human => "human terminal key",
-            PairingRole::Ai => "MCP/AI key",
-        };
-        match SharingKey::encode(&pairing.host, secret) {
-            Ok(key) => Some(ClipboardCopy { label, key }),
+        match self.build_pairing_key(role) {
+            Ok(copy) => Some(copy),
             Err(error) => {
-                self.state.set_notice(Notice::error(format!(
-                    "the {label} could not be built: {error}"
-                )));
+                self.state.set_notice(Notice::error(error));
                 None
             }
         }
+    }
+
+    /// The key shown and copied for the current display format: compact by
+    /// default, the long `snx1` key when Long is selected.
+    fn build_pairing_key(&self, role: PairingRole) -> Result<ClipboardCopy, String> {
+        let pairing = self
+            .state
+            .sharing
+            .pairing
+            .as_ref()
+            .ok_or_else(|| "sharing is off: start it to show a key".to_string())?;
+        let (label, key) = if self.state.pairing_long {
+            let secret = match role {
+                PairingRole::Human => &pairing.human,
+                PairingRole::Ai => &pairing.ai,
+            };
+            let label = "long sharing key";
+            let key = SharingKey::encode(&pairing.host, secret)
+                .map_err(|error| format!("the {label} could not be built: {error}"))?;
+            (label, key)
+        } else {
+            match role {
+                PairingRole::Human => ("compact human key", pairing.compact_human.encode()),
+                PairingRole::Ai => ("compact MCP/AI key", pairing.compact_ai.encode()),
+            }
+        };
+        Ok(ClipboardCopy { label, key })
     }
 
     /// Show or hide the older host fields on the Share page.
@@ -1586,7 +1620,53 @@ impl App {
             crate::state::ShareRow::CopyAi => self.copy_pairing_key(PairingRole::Ai),
             crate::state::ShareRow::ShowHuman => self.show_pairing_key(PairingRole::Human),
             crate::state::ShareRow::ShowAi => self.show_pairing_key(PairingRole::Ai),
+            crate::state::ShareRow::KeyFormat => {
+                self.state.pairing_long = !self.state.pairing_long;
+                self.state.pairing_scroll = 0;
+            }
+            crate::state::ShareRow::RefreshKeys => self.share_refresh_keys(),
             crate::state::ShareRow::Advanced => self.toggle_pairing_advanced(),
+        }
+    }
+
+    /// Refresh keys: confirm, then rotate all compact + long credentials and
+    /// TLS material. Cancel or a definite failure keeps the old session; an
+    /// unknown outcome stops sharing rather than showing stale keys.
+    fn share_refresh_keys(&mut self) {
+        if self.state.share_confirm != Some(crate::state::ShareConfirm::Refresh) {
+            self.state.share_confirm = Some(crate::state::ShareConfirm::Refresh);
+            self.state.share_error = None;
+            return;
+        }
+        self.state.share_confirm = None;
+        match self.client.rotate_share_keys() {
+            Ok(info) => {
+                self.state.sharing.pairing = Some(info);
+                self.state.share_error = None;
+                self.state.set_notice(Notice::info(
+                    "keys refreshed: both compact keys, both long credentials and TLS material changed; remote clients were disconnected",
+                ));
+                self.sync_share_status();
+            }
+            Err(error) => {
+                let uncertain = matches!(
+                    error,
+                    serial_nexus_client::ClientError::Timeout(_)
+                        | serial_nexus_client::ClientError::Disconnected(_)
+                        | serial_nexus_client::ClientError::Io(_)
+                );
+                if uncertain {
+                    let _ = self.client.stop_sharing();
+                    self.state.sharing.clear_session();
+                    self.state.share_error = Some(
+                        "the refresh outcome is unknown, so sharing was stopped; start again for fresh keys"
+                            .to_string(),
+                    );
+                } else {
+                    self.state.share_error = Some(format!("keys not refreshed: {error}"));
+                    self.sync_share_status();
+                }
+            }
         }
     }
 
@@ -2006,6 +2086,28 @@ impl App {
     fn connect_remote(&mut self, form: &ConnectForm) -> Result<(EndpointId, String), String> {
         let (address, scope) = RemoteEndpoint::parse_address(form.address.trim())?;
         let port = parse_port(&form.port)?;
+        if form.mode == FormMode::Key {
+            if let Ok(compact) = CompactKey::decode(form.key.trim()) {
+                let endpoint = RemoteEndpoint::with_scope(address, port, scope).canonical();
+                let remote_client =
+                    RemoteClient::connect_compact(endpoint, &compact, Duration::from_secs(5))
+                        .map_err(|error| format!("not connected: {error}"))?;
+                let id = EndpointId(self.next_endpoint);
+                self.next_endpoint += 1;
+                let label = format!("Remote {endpoint}");
+                let (events, critical_event_overflow) =
+                    remote_client.subscribe_bounded_with_overflow(1024);
+                self.remotes.push(RemoteLink {
+                    id,
+                    endpoint,
+                    client: remote_client,
+                    events,
+                    critical_event_overflow,
+                    expected_closes: HashSet::new(),
+                });
+                return Ok((id, label));
+            }
+        }
         let (paired, secret) = match form.mode {
             FormMode::Key => {
                 let key = SharingKey::parse_for(form.key.trim(), PairingRole::Human)

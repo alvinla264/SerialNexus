@@ -13,13 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
+use ring::rand::SecureRandom;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serial_nexus_protocol::share::tlsio;
 use serial_nexus_protocol::{
-    decode_bytes, encode_bytes, encode_frame, DeviceRef, DeviceStatus, DevicesResult, Event,
-    FrameDecoder, OpenParams, OpenResult, PairedHost, PairingRole, PairingSecret, ReadParams,
-    ReadResult, RemoteAuth, RemoteAuthResult, Request, RequestMessage, ResponseData, ServerMessage,
-    WaitSpec, WriteParams, WriteResult, SHARE_PROTOCOL_VERSION,
+    classify_remote_frame, compact_client_tag, compact_transcript, decode_bytes, encode_bytes,
+    encode_frame, tags_equal, CompactConfirm, CompactEnrolled, CompactErrorCode, CompactFrame,
+    CompactHello, CompactKey, CompactPurpose, CompactRole, DeviceRef, DeviceStatus, DevicesResult,
+    Event, FrameDecoder, OpenParams, OpenResult, PairedHost, PairingRole, PairingSecret,
+    ReadParams, ReadResult, RemoteAuth, RemoteAuthResult, Request, RequestMessage, ResponseData,
+    ServerMessage, WaitSpec, WriteParams, WriteResult, SHARE_PROTOCOL_VERSION,
 };
 
 use crate::ClientError;
@@ -312,45 +315,38 @@ impl RemoteClient {
         }
 
         let pairing_fingerprint = pairing_fingerprint(endpoint, paired, secret);
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let subscribers: EventSubscribers = Arc::new(Mutex::new(Vec::new()));
-        let connected = Arc::new(AtomicBool::new(true));
-        let (outgoing, outgoing_rx) = unbounded::<Vec<u8>>();
-        let drop_handle = tcp.try_clone()?;
+        finish_connection(connection, tcp, decoder, auth, pairing_fingerprint, timeout)
+    }
 
-        {
-            let pending = Arc::clone(&pending);
-            let subscribers = Arc::clone(&subscribers);
-            let connected = Arc::clone(&connected);
-            std::thread::Builder::new()
-                .name("serial-nexus-remote-reader".into())
-                .spawn(move || {
-                    connection_loop(
-                        connection,
-                        tcp,
-                        outgoing_rx,
-                        decoder,
-                        pending,
-                        subscribers,
-                        connected,
-                    )
-                })
-                .map_err(|error| ClientError::Disconnected(error.to_string()))?;
+    /// Connect with a compact key: TLS 1.3 only, exporter-bound mutual proof,
+    /// no certificate trust anchor (the host proof is the authentication).
+    pub fn connect_compact(
+        endpoint: RemoteEndpoint,
+        key: &CompactKey,
+        timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        let (connection, tcp, decoder, auth) = compact_handshake(
+            endpoint,
+            key,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            timeout,
+        )?;
+        let auth: RemoteAuthResult =
+            serde_json::from_slice(&auth).map_err(|error| ClientError::Protocol(error.into()))?;
+        if auth.protocol != SHARE_PROTOCOL_VERSION {
+            return Err(ClientError::UnsupportedProtocol {
+                core: auth.protocol,
+                client: SHARE_PROTOCOL_VERSION,
+            });
         }
-
-        Ok(Self {
-            inner: Arc::new(Inner {
-                outgoing,
-                pending,
-                subscribers,
-                connected,
-                tcp: drop_handle,
-                auth,
-                pairing_fingerprint,
-                next_id: AtomicU64::new(1),
-                request_timeout: timeout,
-            }),
-        })
+        if auth.role != PairingRole::Human {
+            return Err(ClientError::Authentication(
+                "the host did not authenticate this compact key as human".into(),
+            ));
+        }
+        let fingerprint = compact_fingerprint(endpoint);
+        finish_connection(connection, tcp, decoder, auth, fingerprint, timeout)
     }
 
     pub fn auth(&self) -> &RemoteAuthResult {
@@ -701,6 +697,286 @@ fn send_event_to_subscribers(subscribers: &EventSubscribers, event: Event) {
                 Err(TrySendError::Disconnected(_)) => false,
             },
         );
+}
+
+/// The private accept-any-certificate verifier. It is reachable only from the
+/// compact entry points; `connect_to` keeps the CA + pin path unchanged.
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn compact_fingerprint(endpoint: RemoteEndpoint) -> [u8; 32] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"SerialNexus compact fingerprint v1");
+    context.update(endpoint.to_string().as_bytes());
+    let digest = context.finish();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(digest.as_ref());
+    output
+}
+
+fn finish_connection(
+    connection: rustls::Connection,
+    tcp: TcpStream,
+    decoder: FrameDecoder,
+    auth: RemoteAuthResult,
+    pairing_fingerprint: [u8; 32],
+    timeout: Duration,
+) -> Result<RemoteClient, ClientError> {
+    let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+    let subscribers: EventSubscribers = Arc::new(Mutex::new(Vec::new()));
+    let connected = Arc::new(AtomicBool::new(true));
+    let (outgoing, outgoing_rx) = unbounded::<Vec<u8>>();
+    let drop_handle = tcp.try_clone()?;
+    {
+        let pending = Arc::clone(&pending);
+        let subscribers = Arc::clone(&subscribers);
+        let connected = Arc::clone(&connected);
+        std::thread::Builder::new()
+            .name("serial-nexus-remote-reader".into())
+            .spawn(move || {
+                connection_loop(
+                    connection,
+                    tcp,
+                    outgoing_rx,
+                    decoder,
+                    pending,
+                    subscribers,
+                    connected,
+                )
+            })
+            .map_err(|error| ClientError::Disconnected(error.to_string()))?;
+    }
+    Ok(RemoteClient {
+        inner: Arc::new(Inner {
+            outgoing,
+            pending,
+            subscribers,
+            connected,
+            tcp: drop_handle,
+            auth,
+            pairing_fingerprint,
+            next_id: AtomicU64::new(1),
+            request_timeout: timeout,
+        }),
+    })
+}
+
+/// Read one compact frame within the one absolute deadline, mapping a host
+/// error frame to a final client error (no retry, no fallback).
+fn read_compact_frame(
+    connection: &mut rustls::Connection,
+    tcp: &mut TcpStream,
+    decoder: &mut FrameDecoder,
+    deadline: Instant,
+) -> Result<CompactFrame, ClientError> {
+    let body = loop {
+        if let Some(body) = decoder.next_frame()? {
+            break body;
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::Authentication(
+                "the host did not answer the compact exchange in time".into(),
+            ));
+        }
+        match tlsio::pump(connection, tcp, decoder) {
+            Ok(tlsio::TlsRead::Closed) => {
+                return Err(ClientError::Authentication(
+                    "the host closed the connection during the compact exchange".into(),
+                ))
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(ClientError::Authentication(format!(
+                    "compact exchange failed: {error}"
+                )))
+            }
+        }
+    };
+    let Some(frame) = classify_remote_frame(&body)
+        .map_err(|_| ClientError::Authentication("invalid compact frame".into()))?
+    else {
+        return Err(ClientError::Authentication(
+            "the host did not answer with a compact frame".into(),
+        ));
+    };
+    if let CompactFrame::Error(error) = &frame {
+        return Err(match error.code {
+            CompactErrorCode::Paused => ClientError::Authentication(format!(
+                "compact pairing is paused; try again in {} s",
+                error.retry_after_seconds.unwrap_or(60)
+            )),
+            CompactErrorCode::Refused => ClientError::Authentication(
+                "the host refused the compact key; check the key and address".into(),
+            ),
+            CompactErrorCode::Unsupported => {
+                ClientError::Authentication("the host does not support compact pairing".into())
+            }
+        });
+    }
+    Ok(frame)
+}
+
+fn write_compact(
+    connection: &mut rustls::Connection,
+    tcp: &mut TcpStream,
+    message: &impl serde::Serialize,
+    deadline: Instant,
+) -> Result<(), ClientError> {
+    let frame = encode_frame(message)?;
+    tlsio::write_frame(connection, tcp, &frame, deadline)
+        .map_err(|error| ClientError::Authentication(format!("compact write failed: {error}")))
+}
+
+/// The compact handshake. Returns the still-open connection, its decoder, the
+/// authenticated payload octets and the client id the host reported.
+fn compact_handshake(
+    endpoint: RemoteEndpoint,
+    key: &CompactKey,
+    role: CompactRole,
+    purpose: CompactPurpose,
+    timeout: Duration,
+) -> Result<(rustls::Connection, TcpStream, FrameDecoder, Vec<u8>), ClientError> {
+    endpoint.validate().map_err(ClientError::EndpointMismatch)?;
+    let address = endpoint.canonical().socket_addr();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ClientError::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    // Every compact connection is a full handshake.
+    config.resumption = rustls::client::Resumption::disabled();
+    let server_name = ServerName::IpAddress(RemoteEndpoint::canonical_ip(endpoint.address).into());
+    let mut tcp = TcpStream::connect_timeout(&address, timeout)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
+    tcp.set_write_timeout(Some(Duration::from_millis(50)))?;
+    let mut connection = rustls::Connection::Client(
+        rustls::ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|error| ClientError::Tls(error.to_string()))?,
+    );
+    let deadline = Instant::now() + timeout;
+    let mut decoder = FrameDecoder::new();
+    tlsio::handshake(&mut connection, &mut tcp, deadline, &mut decoder)
+        .map_err(|error| ClientError::Tls(format!("TLS handshake failed: {error}")))?;
+    if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+        return Err(ClientError::Tls("compact pairing requires TLS 1.3".into()));
+    }
+    let ekm = connection
+        .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
+        .map_err(|error| ClientError::Tls(format!("no exporter: {error}")))?;
+
+    let mut nc = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nc)
+        .map_err(|_| ClientError::Authentication("no system randomness".into()))?;
+    let hello = CompactHello::new(nc, role, purpose, None);
+    write_compact(&mut connection, &mut tcp, &hello, deadline)?;
+    let challenge = match read_compact_frame(&mut connection, &mut tcp, &mut decoder, deadline)? {
+        CompactFrame::Challenge(challenge) => challenge,
+        _ => {
+            return Err(ClientError::Authentication(
+                "the host did not send a compact challenge".into(),
+            ))
+        }
+    };
+    let ns = challenge.nonce().ok_or_else(|| {
+        ClientError::Authentication("the host sent an invalid compact nonce".into())
+    })?;
+    let transcript = compact_transcript(role, purpose, &nc, &ns, &ekm);
+    let client_tag = compact_client_tag(key, role, purpose, &transcript);
+    let confirm = CompactConfirm::new(client_tag);
+    write_compact(&mut connection, &mut tcp, &confirm, deadline)?;
+    let result = match read_compact_frame(&mut connection, &mut tcp, &mut decoder, deadline)? {
+        CompactFrame::Result(result) => result,
+        _ => {
+            return Err(ClientError::Authentication(
+                "the host did not send a compact result".into(),
+            ))
+        }
+    };
+    let host_tag = result.tag().ok_or_else(|| {
+        ClientError::Authentication("the host sent an invalid compact tag".into())
+    })?;
+    let payload = result
+        .payload()
+        .and_then(|payload| payload)
+        .ok_or_else(|| ClientError::Authentication("the host sent no payload".into()))?;
+    // Verify before parsing or trusting anything in the payload.
+    let expected = serial_nexus_protocol::compact_host_tag(
+        key,
+        role,
+        purpose,
+        &transcript,
+        &client_tag,
+        &payload,
+    );
+    if !tags_equal(&host_tag, &expected) {
+        return Err(ClientError::HostRejected(
+            "the compact host proof did not verify".into(),
+        ));
+    }
+    Ok((connection, tcp, decoder, payload))
+}
+
+/// Enroll this terminal as an AI peer with a compact key. Returns the verified
+/// host information and the normal session AI credential; nothing is saved.
+pub fn enroll_compact_ai(
+    endpoint: RemoteEndpoint,
+    key: &CompactKey,
+    timeout: Duration,
+) -> Result<CompactEnrolled, ClientError> {
+    let (_connection, _tcp, _decoder, payload) = compact_handshake(
+        endpoint,
+        key,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        timeout,
+    )?;
+    let enrolled: CompactEnrolled =
+        serde_json::from_slice(&payload).map_err(|error| ClientError::Protocol(error.into()))?;
+    enrolled.validate().map_err(|_| {
+        ClientError::Authentication("the host sent an invalid compact enrollment".into())
+    })?;
+    Ok(enrolled)
 }
 
 fn pairing_fingerprint(

@@ -268,6 +268,21 @@ fn announce(
     generation: u32,
 ) -> Result<(SocketAddr, (String, String)), String> {
     let bind = wait_for_bind(tui)?;
+    // Compact keys are the default display; copy them before switching to the
+    // Long format for the legacy path coverage below.
+    let transcript = tui.raw_transcript().len();
+    click_text(tui, "[ Copy human key ]")?;
+    let compact_human = wait_for_new_copy(tui, transcript)?;
+    let transcript = tui.raw_transcript().len();
+    click_text(tui, "[ Copy MCP/AI key ]")?;
+    let compact_ai = wait_for_new_copy(tui, transcript)?;
+    serial_nexus_protocol::CompactKey::decode(&compact_human)
+        .map_err(|error| format!("the terminal copied an invalid compact human key: {error}"))?;
+    serial_nexus_protocol::CompactKey::decode(&compact_ai)
+        .map_err(|error| format!("the terminal copied an invalid compact AI key: {error}"))?;
+
+    click_text(tui, "[ Format: Compact")?;
+    tui.wait_for_text("[ Format: Long", STEP)?;
     let transcript = tui.raw_transcript().len();
     click_text(tui, "[ Copy human key ]")?;
     let human = wait_for_copied_key(tui, "snx1.human.", transcript)?;
@@ -287,6 +302,8 @@ fn announce(
         port: bind.port(),
         human_key: human.clone(),
         ai_key: ai.clone(),
+        compact_human,
+        compact_ai,
     };
     let bytes = serde_json::to_vec(&announcement).map_err(|error| error.to_string())?;
     write_private(&announcement_path(state, generation), &bytes).map_err(io_error)?;
@@ -358,6 +375,20 @@ fn wait_for_copied_key(tui: &mut Tui, prefix: &str, since: usize) -> Result<Stri
             return Err(format!(
                 "the terminal never offered a {prefix} key for copying"
             ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+/// Wait for any new complete copy after `since` (the compact or long key).
+fn wait_for_new_copy(tui: &mut Tui, since: usize) -> Result<String, String> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let keys = copied_keys(&tui.raw_transcript()[since..]);
+        if let Some(key) = keys.first() {
+            return Ok(key.clone());
+        }
+        if Instant::now() >= deadline {
+            return Err("the terminal never asked to copy a key".to_string());
         }
         std::thread::sleep(Duration::from_millis(50));
     }

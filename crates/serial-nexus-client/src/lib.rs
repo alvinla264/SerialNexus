@@ -76,10 +76,10 @@ pub use gateway::{GatewayConfig, GatewayServer};
 pub use peers::{
     save_peer, PeerError, PeerSave, Peers, RemotePeer, MAX_PEERS_FILE_BYTES, PEERS_ENV,
 };
-pub use remote::{RemoteClient, RemoteEndpoint};
+pub use remote::{enroll_compact_ai, RemoteClient, RemoteEndpoint};
 pub use serial_nexus_protocol::{
-    paths, ClientInfo, ClientKind, ControlReleaseReason, ControlState, DeviceStatus, DeviceSummary,
-    ErrorBody, ErrorCode, Event, HistoryLine, Holder, Limits, OpenResult, PairedHost, PairingRole,
-    PairingSecret, ReadResult, Role, ShareBind, ShareSessionInfo, SharingSnapshot, Source,
-    WaitSpec, WriteResult, PROTOCOL_VERSION,
+    paths, ClientInfo, ClientKind, CompactEnrolled, CompactKey, CompactKeys, ControlReleaseReason,
+    ControlState, DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HistoryLine, Holder,
+    Limits, OpenResult, PairedHost, PairingRole, PairingSecret, ReadResult, Role, ShareBind,
+    ShareSessionInfo, SharingSnapshot, Source, WaitSpec, WriteResult, PROTOCOL_VERSION,
 };

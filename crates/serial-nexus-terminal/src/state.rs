@@ -99,6 +99,8 @@ pub enum ShareRow {
     CopyAi,
     ShowHuman,
     ShowAi,
+    KeyFormat,
+    RefreshKeys,
     Advanced,
 }
 
@@ -111,6 +113,9 @@ pub enum ShareConfirm {
     Stop,
     /// Replace the active listener after warning about remote disconnects/key rotation.
     Rebind,
+    /// Rotate every compact and long credential and TLS material, disconnecting
+    /// every remote client, while keeping the listener and allowlist.
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +682,11 @@ pub struct McpPairForm {
     /// Set when a typed character or paste into the AI key was invalid; saving
     /// is refused until the key is started again.
     pub key_invalid: bool,
+    /// A verified compact enrollment awaiting explicit save consent. Any edit
+    /// clears it, so confirming never re-dials.
+    pub enrollment: Option<serial_nexus_protocol::CompactEnrolled>,
+    /// The compact key string the enrollment was obtained with.
+    pub enrollment_key: Option<String>,
 }
 
 impl McpPairForm {
@@ -689,6 +699,8 @@ impl McpPairForm {
             error: None,
             confirm_replace: false,
             key_invalid: false,
+            enrollment: None,
+            enrollment_key: None,
         }
     }
 
@@ -710,6 +722,8 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
     /// Insert text as one action, strict for the AI key: a key is inserted
@@ -727,6 +741,8 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
     pub fn backspace(&mut self) {
@@ -739,6 +755,8 @@ impl McpPairForm {
         }
         self.error = None;
         self.confirm_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
     pub fn next_field(&mut self, delta: i32) {
@@ -937,6 +955,8 @@ pub struct AppState {
     pub mcp_pair: Option<McpPairForm>,
     /// Whether the Share page lists the older host fields as well.
     pub pairing_advanced: bool,
+    /// Show the Long `snx1` keys instead of the compact default.
+    pub pairing_long: bool,
     /// Selected row of the Share page.
     pub share_row: usize,
     /// Whether the Share page's address or port row is taking typed text.
@@ -993,6 +1013,7 @@ impl AppState {
             connect: None,
             mcp_pair: None,
             pairing_advanced: false,
+            pairing_long: false,
             share_row: 0,
             share_editing: false,
             share_error: None,
@@ -1369,10 +1390,12 @@ impl AppState {
             rows.push(ShareRow::Cancel);
         }
         if self.sharing.active {
+            rows.push(ShareRow::KeyFormat);
             rows.push(ShareRow::CopyHuman);
             rows.push(ShareRow::CopyAi);
             rows.push(ShareRow::ShowHuman);
             rows.push(ShareRow::ShowAi);
+            rows.push(ShareRow::RefreshKeys);
             rows.push(ShareRow::Advanced);
         }
         rows

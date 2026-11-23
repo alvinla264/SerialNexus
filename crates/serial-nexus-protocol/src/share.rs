@@ -309,6 +309,10 @@ pub struct ShareSessionInfo {
     pub host: PairedHost,
     pub human: PairingSecret,
     pub ai: PairingSecret,
+    /// Compact human key (22 base58 characters), shown by default.
+    pub compact_human: crate::compact::CompactKey,
+    /// Compact MCP/AI key (22 base58 characters), shown by default.
+    pub compact_ai: crate::compact::CompactKey,
 }
 
 /// Version of the single-string sharing key.
@@ -762,6 +766,11 @@ pub fn read_frame<R: Read>(reader: &mut R, max: usize) -> io::Result<Option<Vec<
 
 impl RemoteRequestMessage {
     pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        // A top-level `cx` after authentication is always fatal on both
+        // authenticated paths; the request parser is otherwise permissive.
+        if crate::compact::has_top_level_cx(body) {
+            return Err(ProtocolError::CompactAfterAuth);
+        }
         let message: RequestMessage = serde_json::from_slice(body)?;
         Ok(Self(message))
     }

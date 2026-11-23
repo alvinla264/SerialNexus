@@ -307,3 +307,20 @@ did not build.
 Record the gated commit (`git rev-parse HEAD`), the daemon version and whether
 it was rootless, the exit status, and the full `PASS` lines. This gate is tied
 to one exact head; if the head changes, run it again.
+
+## Compact-key coverage
+
+Beside the long-key steps, the gate now copies the Share page's default
+22-character compact keys and asserts across the two real containers:
+
+- a compact human key opens a real remote session;
+- a compact AI key performs the enrollment exchange and returns exactly the
+  session's normal long AI credential and host pin (which the real MCP server
+  then uses);
+- a wrong compact key is refused without echoing the key;
+- five wrong compact proofs pause only new compact pairing for 60 seconds,
+  while the rotated long session keeps working.
+
+The announcement carries both formats privately (mode 0600); neither format
+ever appears in a container log. The gate still does not cover a
+TLS-terminating relay, hardware or a physical LAN.

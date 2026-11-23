@@ -14,23 +14,24 @@ mod tls;
 use std::collections::BTreeMap;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, unbounded};
+use crossbeam_channel::{bounded, unbounded, Sender};
 use ring::rand::SecureRandom;
 use serial_nexus_protocol::share::tlsio;
 use serial_nexus_protocol::{
-    decode_bytes, encode_bytes, encode_frame, ErrorBody, ErrorCode, FrameDecoder, PairedHost,
-    PairingRole, PairingSecret, RemoteAuth, RemoteAuthResult, RemoteRequestMessage, ServerMessage,
-    ShareSessionInfo, ShareStartParams, SharedDevice, SharingSnapshot, MAX_REMOTE_CONNECTIONS,
+    classify_remote_frame, decode_bytes, encode_bytes, encode_frame, has_top_level_cx, CompactAuth,
+    CompactChallenge, CompactError, CompactFrame, CompactHello, CompactKeys, CompactResult,
+    ErrorBody, ErrorCode, FrameDecoder, PairedHost, PairingRole, PairingSecret, RemoteAuth,
+    RemoteAuthResult, RemoteRequestMessage, ResponseData, ServerMessage, ShareSessionInfo,
+    ShareStartParams, SharedDevice, SharingSnapshot, MAX_REMOTE_CONNECTIONS,
     MAX_REMOTE_FRAME_BYTES, MAX_SHARED_DEVICES, SHARE_PROTOCOL_VERSION,
 };
-use serial_nexus_protocol::{ClientKind, ResponseData};
 
 use crate::device::DeviceIdentity;
-use crate::engine::{Engine, PendingWrite, WriteStart};
+use crate::engine::{CompactAuthOutcome, Engine, PendingWrite, WriteStart};
 
 /// Bind a sharing listener with `SO_REUSEADDR`, so stopping and restarting a
 /// session on the same port works even while an old accepted socket is still
@@ -80,6 +81,7 @@ impl Default for ShareLimits {
     }
 }
 
+#[derive(Clone)]
 struct Credential {
     digest: [u8; 32],
     role: PairingRole,
@@ -112,6 +114,64 @@ impl Credential {
 
 struct RemoteSocket {
     stream: TcpStream,
+    authenticated: bool,
+    client_id: Option<u64>,
+}
+
+/// One consistent snapshot of a session's security material and epoch.
+///
+/// Readers take one `RwLock` read to get keys, credentials, compact keys and
+/// the epoch together; rotation swaps the whole value under the write lock.
+pub struct SessionKeys {
+    tls_config: Arc<rustls::ServerConfig>,
+    ca_cert_der: Vec<u8>,
+    host_cert_fingerprint_sha256: String,
+    human: Credential,
+    ai: Credential,
+    /// Raw credentials, retained for the owner's display and compact
+    /// enrollment. RAM only, never serialized.
+    human_secret: PairingSecret,
+    ai_secret: PairingSecret,
+    compact: CompactKeys,
+    auth: Arc<Mutex<CompactAuth>>,
+    pub(crate) epoch: u64,
+}
+
+impl SessionKeys {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn compact_keys(&self) -> &CompactKeys {
+        &self.compact
+    }
+
+    pub fn compact_auth(&self) -> Arc<Mutex<CompactAuth>> {
+        Arc::clone(&self.auth)
+    }
+
+    pub(crate) fn credential_role(&self, presented: &str) -> Option<PairingRole> {
+        if self.human.matches(presented) {
+            Some(self.human.role)
+        } else if self.ai.matches(presented) {
+            Some(self.ai.role)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn paired_host(&self, bind: SocketAddr) -> PairedHost {
+        PairedHost {
+            address: bind,
+            host_name: bind.ip().to_string(),
+            ca_cert_der_b64: encode_bytes(&self.ca_cert_der),
+            host_cert_fingerprint_sha256: self.host_cert_fingerprint_sha256.clone(),
+        }
+    }
+
+    pub(crate) fn ai_secret(&self) -> &PairingSecret {
+        &self.ai_secret
+    }
 }
 
 /// One entry in the session allowlist.
@@ -154,11 +214,7 @@ pub struct SharingSession {
     id: String,
     bind: SocketAddr,
     owner_client_id: u64,
-    tls_config: Arc<rustls::ServerConfig>,
-    ca_cert_der: Vec<u8>,
-    host_cert_fingerprint_sha256: String,
-    human: Credential,
-    ai: Credential,
+    keys: RwLock<SessionKeys>,
     state: Mutex<SessionState>,
     stop: AtomicBool,
     listener: Mutex<Option<TcpListener>>,
@@ -175,12 +231,18 @@ pub struct Prepared {
 
 /// Bind the listener and build the session's credentials and TLS material.
 ///
+/// `compact` and `auth` are supplied by the caller: a fresh start generates
+/// them; an endpoint handover passes the active session's keys and **the same**
+/// `Arc<Mutex<CompactAuth>>`, so cooldown state is shared rather than copied.
 /// Any failure here leaves sharing off: nothing is registered with the engine.
 pub fn prepare(
     owner_client_id: u64,
     params: &ShareStartParams,
     devices: Vec<DeviceIdentity>,
     limits: ShareLimits,
+    compact: CompactKeys,
+    auth: Arc<Mutex<CompactAuth>>,
+    epoch: u64,
 ) -> Result<Prepared, String> {
     params.bind.validate()?;
     if devices.len() > MAX_SHARED_DEVICES {
@@ -211,15 +273,44 @@ pub fn prepare(
     let mut allowlist = BTreeMap::new();
     insert_authorized_devices(&mut allowlist, devices);
 
-    let session = Arc::new(SharingSession {
-        id: session_id.clone(),
-        bind,
-        owner_client_id,
+    let keys = SessionKeys {
         tls_config: tls.server_config,
         ca_cert_der: tls.ca_cert_der,
         host_cert_fingerprint_sha256: tls.host_cert_fingerprint_sha256,
         human,
         ai,
+        human_secret: PairingSecret {
+            role: PairingRole::Human,
+            credential: human_credential.clone(),
+        },
+        ai_secret: PairingSecret {
+            role: PairingRole::Ai,
+            credential: ai_credential.clone(),
+        },
+        compact: compact.clone(),
+        auth,
+        epoch,
+    };
+    let info = ShareSessionInfo {
+        session_id: session_id.clone(),
+        bind,
+        host: keys.paired_host(bind),
+        human: PairingSecret {
+            role: PairingRole::Human,
+            credential: human_credential,
+        },
+        ai: PairingSecret {
+            role: PairingRole::Ai,
+            credential: ai_credential,
+        },
+        compact_human: compact.human,
+        compact_ai: compact.ai,
+    };
+    let session = Arc::new(SharingSession {
+        id: session_id,
+        bind,
+        owner_client_id,
+        keys: RwLock::new(keys),
         state: Mutex::new(SessionState {
             devices: allowlist,
             vacated: std::collections::BTreeSet::new(),
@@ -232,26 +323,39 @@ pub fn prepare(
         next_connection_id: AtomicU64::new(1),
         limits,
     });
+    Ok(Prepared { session, info })
+}
 
-    let info = ShareSessionInfo {
-        session_id,
-        bind,
-        host: PairedHost {
-            address: bind,
-            host_name: bind.ip().to_string(),
-            ca_cert_der_b64: encode_bytes(&session.ca_cert_der),
-            host_cert_fingerprint_sha256: session.host_cert_fingerprint_sha256.clone(),
-        },
-        human: PairingSecret {
+/// Generate a complete new set of session material (Refresh). All fallible
+/// work happens here, before any lock is taken; a failure changes nothing.
+pub fn build_session_keys(
+    session_id: &str,
+    bind: SocketAddr,
+    epoch: u64,
+    compact: CompactKeys,
+    auth: Arc<Mutex<CompactAuth>>,
+) -> Result<SessionKeys, String> {
+    let tls = tls::build(session_id, bind.ip())?;
+    let (human, human_credential) = Credential::generate(PairingRole::Human)?;
+    let (ai, ai_credential) = Credential::generate(PairingRole::Ai)?;
+    Ok(SessionKeys {
+        tls_config: tls.server_config,
+        ca_cert_der: tls.ca_cert_der,
+        host_cert_fingerprint_sha256: tls.host_cert_fingerprint_sha256,
+        human,
+        ai,
+        human_secret: PairingSecret {
             role: PairingRole::Human,
             credential: human_credential,
         },
-        ai: PairingSecret {
+        ai_secret: PairingSecret {
             role: PairingRole::Ai,
             credential: ai_credential,
         },
-    };
-    Ok(Prepared { session, info })
+        compact,
+        auth,
+        epoch,
+    })
 }
 
 fn mark_expired(state: &mut SessionState, expired: &mut Vec<String>) {
@@ -277,7 +381,7 @@ impl SharingSession {
     }
 
     pub fn tls_config(&self) -> Arc<rustls::ServerConfig> {
-        Arc::clone(&self.tls_config)
+        Arc::clone(&self.keys.read().expect("session keys").tls_config)
     }
 
     pub fn max_pending_writes(&self) -> usize {
@@ -288,15 +392,44 @@ impl SharingSession {
         self.stop.load(Ordering::SeqCst)
     }
 
-    /// The role of a presented credential, or `None` when it matches neither.
-    pub fn credential_role(&self, presented: &str) -> Option<PairingRole> {
-        if self.human.matches(presented) {
-            Some(self.human.role)
-        } else if self.ai.matches(presented) {
-            Some(self.ai.role)
-        } else {
-            None
+    /// One consistent snapshot of the session's security material.
+    pub fn read_keys(&self) -> std::sync::RwLockReadGuard<'_, SessionKeys> {
+        self.keys.read().expect("session keys")
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.keys.read().expect("session keys").epoch
+    }
+
+    /// A display-only snapshot of the material the owner may copy.
+    pub fn session_info(&self) -> ShareSessionInfo {
+        let keys = self.keys.read().expect("session keys");
+        ShareSessionInfo {
+            session_id: self.id.clone(),
+            bind: self.bind,
+            host: keys.paired_host(self.bind),
+            human: keys.human_secret.clone(),
+            ai: keys.ai_secret.clone(),
+            compact_human: keys.compact.human.clone(),
+            compact_ai: keys.compact.ai.clone(),
         }
+    }
+
+    /// Replace the whole security material atomically (manual Refresh).
+    /// Callers bump the epoch in `keys`; this never locks anything else.
+    pub fn replace_keys(&self, keys: SessionKeys) {
+        *self.keys.write().expect("session keys") = keys;
+    }
+
+    /// Reset the cooldown to a fresh object (Refresh). The new object is
+    /// installed with the keys, so no reader can see one without the other.
+    pub fn fresh_auth() -> Arc<Mutex<CompactAuth>> {
+        Arc::new(Mutex::new(CompactAuth::new()))
+    }
+
+    /// The role of a presented credential in one snapshot.
+    pub fn credential_role(&self, presented: &str) -> Option<PairingRole> {
+        self.read_keys().credential_role(presented)
     }
 
     /// Authorize a device path for this session and revalidate its identity.
@@ -551,10 +684,31 @@ impl SharingSession {
         if let Some(listener) = self.listener.lock().expect("listener lock").take() {
             drop(listener);
         }
-        let connections = self.connections.lock().expect("connections lock");
-        for connection in connections.values() {
-            let _ = connection.stream.shutdown(Shutdown::Both);
+        self.shutdown_connections();
+    }
+
+    /// Shut down and drain every remote TCP connection (authenticated and
+    /// pending) exactly once, releasing its reservation, and return the
+    /// engine client ids it had registered. Keeps the listener and the stop
+    /// flag: this is the transport half of a Refresh or handover revocation.
+    pub fn shutdown_connections(&self) -> Vec<u64> {
+        // Removal and the reservation decrement are one serialized operation
+        // under `connections`, in the `connections -> state` order.
+        let mut connections = self.connections.lock().expect("connections lock");
+        let mut state = self.state.lock().expect("share state lock");
+        let mut client_ids = Vec::new();
+        for (_, entry) in std::mem::take(&mut *connections) {
+            let _ = entry.stream.shutdown(Shutdown::Both);
+            if entry.authenticated {
+                state.authenticated = state.authenticated.saturating_sub(1);
+            } else {
+                state.pending = state.pending.saturating_sub(1);
+            }
+            if let Some(client_id) = entry.client_id {
+                client_ids.push(client_id);
+            }
         }
+        client_ids
     }
 
     fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -583,24 +737,36 @@ impl SharingSession {
         }
         state.pending += 1;
         let id = self.next_connection_id.fetch_add(1, Ordering::SeqCst);
-        connections.insert(id, RemoteSocket { stream: cloned });
+        connections.insert(
+            id,
+            RemoteSocket {
+                stream: cloned,
+                authenticated: false,
+                client_id: None,
+            },
+        );
         Some(id)
     }
 
-    fn mark_authenticated(&self) {
+    /// Mark one connection authenticated and remember its engine client id, so
+    /// a forced revocation can release occupancy even before unregistering.
+    pub fn mark_authenticated(&self, connection_id: u64, client_id: u64) {
+        let mut connections = self.connections.lock().expect("connections lock");
         let mut state = self.state.lock().expect("share state lock");
+        let Some(entry) = connections.get_mut(&connection_id) else {
+            return;
+        };
+        entry.authenticated = true;
+        entry.client_id = Some(client_id);
         state.pending = state.pending.saturating_sub(1);
         state.authenticated += 1;
     }
 
-    /// Release the slot. `authenticated` comes from the connection thread, so
-    /// no lock is held across the two counts.
-    fn connection_closed(&self, connection_id: u64, authenticated: bool) {
-        let removed = self
-            .connections
-            .lock()
-            .expect("connections lock")
-            .remove(&connection_id);
+    /// Release the slot. `authenticated` comes from the connection thread; a
+    /// connection already drained by a revocation is a no-op.
+    pub fn connection_closed(&self, connection_id: u64, authenticated: bool) {
+        let mut connections = self.connections.lock().expect("connections lock");
+        let removed = connections.remove(&connection_id);
         if removed.is_some() {
             let mut state = self.state.lock().expect("share state lock");
             if authenticated {
@@ -697,7 +863,7 @@ fn serve_connection(
     connection_id: u64,
 ) {
     let mut client_id = None;
-    let _ = run_connection(&engine, &session, &tcp, &mut client_id);
+    let _ = run_connection(&engine, &session, &tcp, connection_id, &mut client_id);
     // Close the transport before any blocking device cleanup, so stop can
     // always tear this peer down even if unregistering drains a writer.
     let _ = tcp.shutdown(Shutdown::Both);
@@ -715,6 +881,7 @@ fn run_connection(
     engine: &Arc<Engine>,
     session: &Arc<SharingSession>,
     tcp: &TcpStream,
+    connection_id: u64,
     client_id: &mut Option<u64>,
 ) -> Result<(), ()> {
     let mut tcp = tcp.try_clone().map_err(|_| ())?;
@@ -730,69 +897,95 @@ fn run_connection(
     tlsio::handshake(&mut connection, &mut tcp, handshake_deadline, &mut decoder)
         .map_err(|_| ())?;
 
-    // First frame: the pairing credential. The role comes from the credential.
-    let auth_deadline = Instant::now() + session.limits.auth_timeout;
-    let auth_body = loop {
-        if let Some(body) = decoder.next_frame().map_err(|_| ())? {
-            break body;
-        }
-        if Instant::now() >= auth_deadline || session.is_stopped() {
-            return Err(());
-        }
-        match tlsio::pump(&mut connection, &mut tcp, &mut decoder) {
-            Ok(tlsio::TlsRead::Closed) => return Err(()),
-            Ok(_) => {}
-            Err(_) => return Err(()),
-        }
-    };
-    let auth: RemoteAuth = serde_json::from_slice(&auth_body).map_err(|_| ())?;
-    if auth.protocol != SHARE_PROTOCOL_VERSION {
-        return Err(());
-    }
-    let Some(role) = session.credential_role(&auth.credential) else {
-        return Err(());
-    };
-    if session.is_stopped() {
-        return Err(());
-    }
-    let kind = match role {
-        PairingRole::Human => ClientKind::Human,
-        PairingRole::Ai => ClientKind::Ai,
-    };
-    let name = auth
-        .client
-        .as_ref()
-        .and_then(|client| client.name.as_deref())
-        .map(|name| name.chars().take(64).collect::<String>())
-        .or_else(|| Some("remote".to_string()));
-
     // Events are droppable for a slow remote peer (it can re-read history);
     // responses and waited-write answers use their own unbounded-by-limit path
     // so they are never dropped.
     let (events_tx, events_rx) = bounded::<ServerMessage>(1024);
     let (responses_tx, responses_rx) = unbounded::<ServerMessage>();
-    let id = engine.register_remote_client(events_tx.clone(), Arc::clone(session), kind, name);
-    *client_id = Some(id);
-    session.mark_authenticated();
+    let auth_deadline = Instant::now() + session.limits.auth_timeout;
 
-    let auth_result = RemoteAuthResult {
-        client_id: id,
-        protocol: SHARE_PROTOCOL_VERSION,
-        core_version: env!("CARGO_PKG_VERSION").to_string(),
-        role,
-        limits: engine.config().limits(),
-        max_frame_bytes: MAX_REMOTE_FRAME_BYTES,
-        max_pending_writes: session.max_pending_writes(),
-    };
-    let frame = encode_frame(&auth_result).map_err(|_| ())?;
-    let write_deadline = Instant::now() + session.limits.auth_timeout;
-    tlsio::write_frame(&mut connection, &mut tcp, &frame, write_deadline).map_err(|_| ())?;
+    let first_body = read_auth_frame(
+        session,
+        &mut connection,
+        &mut tcp,
+        &mut decoder,
+        auth_deadline,
+    )?;
+    let classified = classify_remote_frame(&first_body).map_err(|_| ())?;
+    match classified {
+        Some(CompactFrame::Hello(hello)) => {
+            match run_compact_exchange(
+                engine,
+                session,
+                &mut connection,
+                &mut tcp,
+                &mut decoder,
+                auth_deadline,
+                hello,
+                events_tx.clone(),
+                connection_id,
+                client_id,
+            )? {
+                CompactExchange::Session => {}
+                CompactExchange::Closed => return Ok(()),
+            }
+        }
+        // A compact frame in a later exchange position, or a compact frame
+        // whose type is not the hello the host expects, is fatal.
+        Some(_) => return Err(()),
+        None => {
+            let auth: RemoteAuth = serde_json::from_slice(&first_body).map_err(|_| ())?;
+            if auth.protocol != SHARE_PROTOCOL_VERSION {
+                return Err(());
+            }
+            let name = auth
+                .client
+                .as_ref()
+                .and_then(|client| client.name.as_deref())
+                .map(|name| name.chars().take(64).collect::<String>())
+                .or_else(|| Some("remote".to_string()));
+            let Some((id, role)) = engine.authenticate_legacy(
+                session,
+                connection_id,
+                &auth.credential,
+                events_tx.clone(),
+                name,
+            ) else {
+                return Err(());
+            };
+            *client_id = Some(id);
+            let result = RemoteAuthResult {
+                client_id: id,
+                protocol: SHARE_PROTOCOL_VERSION,
+                core_version: env!("CARGO_PKG_VERSION").to_string(),
+                role,
+                limits: engine.config().limits(),
+                max_frame_bytes: MAX_REMOTE_FRAME_BYTES,
+                max_pending_writes: session.max_pending_writes(),
+            };
+            let frame = encode_frame(&result).map_err(|_| ())?;
+            tlsio::write_frame(&mut connection, &mut tcp, &frame, auth_deadline).map_err(|_| ())?;
+        }
+    }
 
     let pending_writes = Arc::new(AtomicUsize::new(0));
+    let client_id = client_id.expect("authenticated remote connection");
     loop {
         while let Some(body) = decoder.next_frame().map_err(|_| ())? {
+            // A top-level `cx` after authentication is always fatal on both
+            // authenticated paths, before the permissive request parse.
+            if has_top_level_cx(&body) {
+                return Err(());
+            }
             let message = RemoteRequestMessage::decode(&body).map_err(|_| ())?;
-            handle_remote_request(engine, session, id, message, &responses_tx, &pending_writes);
+            handle_remote_request(
+                engine,
+                session,
+                client_id,
+                message,
+                &responses_tx,
+                &pending_writes,
+            );
         }
         while let Ok(message) = responses_rx.try_recv() {
             write_server_message(&mut connection, &mut tcp, &message)?;
@@ -810,6 +1003,127 @@ fn run_connection(
         }
     }
     Ok(())
+}
+
+/// Read one frame within the one absolute authentication deadline.
+fn read_auth_frame(
+    session: &Arc<SharingSession>,
+    connection: &mut rustls::Connection,
+    tcp: &mut TcpStream,
+    decoder: &mut FrameDecoder,
+    deadline: Instant,
+) -> Result<Vec<u8>, ()> {
+    loop {
+        if let Some(body) = decoder.next_frame().map_err(|_| ())? {
+            return Ok(body);
+        }
+        if Instant::now() >= deadline || session.is_stopped() {
+            return Err(());
+        }
+        match tlsio::pump(connection, tcp, decoder) {
+            Ok(tlsio::TlsRead::Closed) => return Err(()),
+            Ok(_) => {}
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+enum CompactExchange {
+    Session,
+    Closed,
+}
+
+/// The two-round compact exchange, all inside the one authentication deadline.
+#[allow(clippy::too_many_arguments)]
+fn run_compact_exchange(
+    engine: &Arc<Engine>,
+    session: &Arc<SharingSession>,
+    connection: &mut rustls::Connection,
+    tcp: &mut TcpStream,
+    decoder: &mut FrameDecoder,
+    deadline: Instant,
+    hello: CompactHello,
+    events: Sender<ServerMessage>,
+    connection_id: u64,
+    client_id: &mut Option<u64>,
+) -> Result<CompactExchange, ()> {
+    // The host refuses anything but TLS 1.3 on the compact path.
+    if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+        let error = CompactError::unsupported();
+        let frame = encode_frame(&error).map_err(|_| ())?;
+        let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
+        return Ok(CompactExchange::Closed);
+    }
+    let ekm = connection
+        .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
+        .map_err(|_| ())?;
+    // Fresh host nonce; refuse an all-zero draw (defence in depth).
+    let mut ns = [0u8; 16];
+    loop {
+        ring::rand::SystemRandom::new()
+            .fill(&mut ns)
+            .map_err(|_| ())?;
+        if ns != [0u8; 16] {
+            break;
+        }
+    }
+    let challenge = CompactChallenge::new(ns);
+    let frame = encode_frame(&challenge).map_err(|_| ())?;
+    tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
+
+    let body = read_auth_frame(session, connection, tcp, decoder, deadline)?;
+    let Some(CompactFrame::Confirm(confirm)) = classify_remote_frame(&body).map_err(|_| ())? else {
+        return Err(());
+    };
+    let client_tag = confirm.tag().ok_or(())?;
+    let name = hello
+        .name
+        .as_deref()
+        .map(|name| name.chars().take(64).collect::<String>())
+        .or_else(|| Some("remote".to_string()));
+    let outcome = engine.authenticate_compact(
+        session,
+        connection_id,
+        &hello,
+        &ns,
+        &ekm,
+        &client_tag,
+        events,
+        name,
+    );
+    match outcome {
+        CompactAuthOutcome::Session {
+            client_id: id,
+            host_tag,
+            payload,
+        } => {
+            *client_id = Some(id);
+            let result = CompactResult::new(host_tag, Some(&payload));
+            let frame = encode_frame(&result).map_err(|_| ())?;
+            tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
+            Ok(CompactExchange::Session)
+        }
+        CompactAuthOutcome::Enroll { host_tag, payload } => {
+            let result = CompactResult::new(host_tag, Some(&payload));
+            let frame = encode_frame(&result).map_err(|_| ())?;
+            tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
+            Ok(CompactExchange::Closed)
+        }
+        CompactAuthOutcome::Paused {
+            retry_after_seconds,
+        } => {
+            let error = CompactError::paused(retry_after_seconds);
+            let frame = encode_frame(&error).map_err(|_| ())?;
+            let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
+            Ok(CompactExchange::Closed)
+        }
+        CompactAuthOutcome::Refused => {
+            let error = CompactError::refused();
+            let frame = encode_frame(&error).map_err(|_| ())?;
+            let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
+            Ok(CompactExchange::Closed)
+        }
+    }
 }
 
 /// Keep a successful waited-write answer inside one remote frame by trimming

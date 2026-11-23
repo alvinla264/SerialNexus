@@ -38,6 +38,20 @@ between programs owned by the same user. Unpaired remote clients and other OS
 users are outside that trust and should not be able to access devices or change
 sharing.
 
+### Compact pairing keys
+
+The default 22-character compact keys are a group pre-shared secret, not an
+independently authenticated host identity. Any holder of a compact key can
+impersonate the host to another holder of the same key. A rogue enrollment can
+persist in a victim's `mcp-peers.json` after the legitimate host refreshes or
+stops; it has no expiration until that entry is deleted. These are accepted,
+documented limitations of the compact design, not vulnerabilities. The long
+`snx1` key's CA and certificate pin remains the option for an independently
+authenticated host. Five failed compact proofs pause new compact pairing for 60
+seconds; any LAN peer can trigger that pause. Compact keys are memory-only, and
+best-effort zeroisation is not a guarantee. See
+[LAN sharing](docs/sharing.md#compact-pairing-keys-default-display).
+
 Linux is the only supported platform. There is no tagged release yet; please
 report against `main` or the exact commit you tested and include its hash.
 

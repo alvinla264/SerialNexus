@@ -374,7 +374,8 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     let hints_height = if right.height >= 5 { 1 } else { 0 };
     let error_height = u16::from(
         (state.share_error.is_some()
-            || state.share_confirm == Some(crate::state::ShareConfirm::Rebind))
+            || state.share_confirm == Some(crate::state::ShareConfirm::Rebind)
+            || state.share_confirm == Some(crate::state::ShareConfirm::Refresh))
             && right.height >= 2,
     );
     let content_height = right
@@ -1099,20 +1100,20 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         lines.push(String::new());
         lines.push("  MCP (AI) credential:".to_string());
         lines.push(format!("    {}", pairing.ai.credential));
-    } else {
+    } else if state.pairing_long {
         match (
             SharingKey::encode(&pairing.host, &pairing.human),
             SharingKey::encode(&pairing.host, &pairing.ai),
         ) {
             (Ok(human), Ok(ai)) => {
                 lines.push(
-                    "Human terminal key (with the address and port, into another terminal's Connect form):"
+                    "Human terminal key (long snx1, independently authenticated host; with the address and port, into another terminal's Connect form):"
                         .to_string(),
                 );
                 lines.push(format!("  {human}"));
                 lines.push(String::new());
                 lines.push(
-                    "MCP/AI key (with the address and port, into this terminal's MCP pairing form):"
+                    "MCP/AI key (long snx1; with the address and port, into this terminal's MCP pairing form):"
                         .to_string(),
                 );
                 lines.push(format!("  {ai}"));
@@ -1122,6 +1123,18 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
                     .to_string(),
             ),
         }
+    } else {
+        lines.push(
+            "Human terminal key (compact, 22 characters; with the address and port, into another terminal's Connect form):"
+                .to_string(),
+        );
+        lines.push(format!("  {}", pairing.compact_human.encode()));
+        lines.push(String::new());
+        lines.push(
+            "MCP/AI key (compact, 22 characters; with the address and port, into this terminal's MCP pairing form):"
+                .to_string(),
+        );
+        lines.push(format!("  {}", pairing.compact_ai.encode()));
     }
     lines.push(String::new());
     if checked.is_empty() {
@@ -1143,6 +1156,15 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     );
     lines.push(
         "If the terminal ignores the clipboard escape (OSC 52 disabled), use a visible Show key button to display one key as a single soft-wrapped line: select that line, then press any key. Enlarge the pane first if it is too short for the whole line."
+            .to_string(),
+    );
+    lines.push(String::new());
+    lines.push(
+        "Compact keys expire only on Refresh keys or Stop sharing, not on a timer. Any holder of a compact key can impersonate this host to another holder of the same key (a compact key is a shared secret, not a host identity). An AI compact enrollment saved by someone else keeps working after this host refreshes or stops until that person deletes it. Use the Long format for an independently authenticated host."
+            .to_string(),
+    );
+    lines.push(
+        "Five failed compact attempts pause new compact pairing for 60 seconds; existing clients and long keys keep working."
             .to_string(),
     );
     if state.pairing_advanced {
@@ -1322,6 +1344,20 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             crate::state::ShareRow::CopyAi => format!("{marker} [ Copy MCP/AI key ]"),
             crate::state::ShareRow::ShowHuman => format!("{marker} [ Show human key ]"),
             crate::state::ShareRow::ShowAi => format!("{marker} [ Show MCP/AI key ]"),
+            crate::state::ShareRow::KeyFormat => {
+                if state.pairing_long {
+                    format!("{marker} [ Format: Long (snx1) ]")
+                } else {
+                    format!("{marker} [ Format: Compact (22 characters) ]")
+                }
+            }
+            crate::state::ShareRow::RefreshKeys => {
+                if state.share_confirm == Some(crate::state::ShareConfirm::Refresh) {
+                    format!("{marker} [ Confirm refresh ]")
+                } else {
+                    format!("{marker} [ Refresh keys ]  rotates all keys and disconnects clients")
+                }
+            }
             crate::state::ShareRow::Advanced => {
                 if state.pairing_advanced {
                     format!("{marker} [ Hide older host fields ]")
@@ -1382,12 +1418,15 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
     let mut error_shown = false;
     if let Some(error) = layout.error {
         let rebind_warning = state.share_confirm == Some(crate::state::ShareConfirm::Rebind);
+        let refresh_warning = state.share_confirm == Some(crate::state::ShareConfirm::Refresh);
         let text = state.share_error.as_deref().unwrap_or(if rebind_warning {
             "Remote clients disconnect; fresh long keys are issued."
+        } else if refresh_warning {
+            "Rotate both compact keys, both long credentials and TLS material, and disconnect every remote client?"
         } else {
             ""
         });
-        let style = if rebind_warning {
+        let style = if rebind_warning || refresh_warning {
             RStyle::default().fg(RColor::Black).bg(RColor::Yellow)
         } else {
             error_style
@@ -1740,7 +1779,7 @@ fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
         state,
         buffer,
         area,
-        " Configure MCP pairing · saved to mcp-peers.json ",
+        " Configure MCP pairing · pair with the host, then save to mcp-peers.json ",
         &fields,
         form.field,
         form.error.as_deref(),
@@ -2983,6 +3022,8 @@ mod tests {
                 role: PairingRole::Ai,
                 credential: "ai-test".into(),
             },
+            compact_human: serial_nexus_protocol::CompactKey::from_bytes([1u8; 16]),
+            compact_ai: serial_nexus_protocol::CompactKey::from_bytes([2u8; 16]),
         });
     }
 

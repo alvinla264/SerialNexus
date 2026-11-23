@@ -163,6 +163,12 @@ fn activate_share_button(tui: &mut TuiSession, needle: &str) {
 
 /// Open the Share page from the sidebar and press its explicit Start button.
 /// A dirty draft asks for one more confirmation, which this helper accepts.
+/// Switch the Share page from the compact default to the Long `snx1` keys.
+fn choose_long_keys(tui: &mut TuiSession) {
+    activate_share_button(tui, "[ Format: Compact");
+    tui.wait_for_text("[ Format: Long");
+}
+
 fn start_sharing(tui: &mut TuiSession) {
     tui.wait_for_text("[ Start sharing ]");
     click_text(tui, "[ Start sharing ]");
@@ -239,6 +245,7 @@ fn v_shows_a_whole_key_in_an_ordinary_80x24_split_pane() {
         text.contains("[ Start sharing ]")
     });
     start_sharing(&mut tui);
+    choose_long_keys(&mut tui);
     tui.wait_for_text("Human terminal key");
     activate_share_button(&mut tui, "[ Show human key ]");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -307,6 +314,7 @@ fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() 
         tui.text()
     );
     start_sharing(&mut tui);
+    choose_long_keys(&mut tui);
     tui.wait_for_text("Firewall and router settings");
     // The normal view shows two distinct, labelled sharing keys.
     tui.wait_for_text("Human terminal key");
@@ -710,6 +718,89 @@ fn an_ordinary_notice_clears_itself_in_the_real_terminal() {
             tui.text()
         );
         std::thread::sleep(Duration::from_millis(100));
+    }
+    tui.quit();
+}
+
+/// The Share page defaults to the two 22-character compact keys, copies them
+/// byte-exactly, offers the Long format, and Refresh asks first, then rotates
+/// while keeping the listener.
+#[test]
+fn the_share_page_shows_compact_keys_copies_them_and_refreshes_after_confirmation() {
+    let fixture = Fixture::new();
+    let path = fixture.device.path.clone();
+    let mut tui = fixture.tui();
+    tui.wait_for_text(&path);
+    open_settings(&mut tui);
+    check_device(&mut tui, &path);
+    set_port_zero(&mut tui);
+    tui.send(KEY_CTRL_S);
+    tui.wait_for_text("settings saved");
+    tui.send(KEY_CTRL_BRACKET);
+    tui.wait_for_text("focus: sidebar");
+    tui.send_text("s");
+    tui.wait_for_text("[ Start sharing ]");
+    start_sharing(&mut tui);
+    tui.wait_for_text("Human terminal key");
+    assert!(
+        !tui.text().contains("snx1.human."),
+        "compact keys are the default display"
+    );
+
+    activate_share_button(&mut tui, "[ Copy human key ]");
+    activate_share_button(&mut tui, "[ Copy MCP/AI key ]");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut compact;
+    loop {
+        compact = copied_keys(&tui.raw_transcript());
+        if compact.len() >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "both compact copies");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let human = compact[0].clone();
+    let ai = compact[1].clone();
+    assert_eq!(human.len(), 22, "Copy gives the exact 22 characters");
+    assert_eq!(ai.len(), 22);
+    assert_ne!(human, ai);
+    assert!(
+        human
+            .bytes()
+            .all(|b| b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&b)),
+        "compact keys use the base58 alphabet"
+    );
+
+    // Long format is a visible, selectable alternative.
+    activate_share_button(&mut tui, "[ Format: Compact");
+    tui.wait_for_text("[ Format: Long");
+    tui.wait_for_text("snx1.human.");
+    activate_share_button(&mut tui, "[ Format: Long");
+    tui.wait_for_text("[ Format: Compact");
+
+    // Refresh is a separate button with a clear confirmation.
+    activate_share_button(&mut tui, "[ Refresh keys ]");
+    tui.wait_for_text("Rotate both compact keys");
+    activate_share_button(&mut tui, "[ Confirm refresh ]");
+    tui.wait_for_text("keys refreshed");
+    tui.wait_for_text("focus: share");
+
+    // The rotated compact key differs from the one copied before.
+    let before = tui.raw_transcript().len();
+    activate_share_button(&mut tui, "[ Copy human key ]");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = copied_keys(&tui.raw_transcript()[before..]);
+        if let Some(key) = after.first() {
+            assert_ne!(key, &human, "Refresh rotated the human compact key");
+            assert_eq!(key.len(), 22);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refreshed key copies"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
     tui.quit();
 }

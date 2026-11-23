@@ -114,6 +114,7 @@ type:
 | --- | --- | --- |
 | `ShareStart(ShareStartParams)` | `ShareStarted(ShareSessionInfo)` | owner only, one active session |
 | `ShareStop` | `ShareStopped` | owner only |
+| `ShareRotateKeys` | `ShareStarted(ShareSessionInfo)` | owner only; Refresh rotates all compact + long + TLS material, disconnects clients, keeps the listener |
 | `ShareCheck(ShareDevicesParams)` | `Sharing(SharingSnapshot)` | owner only |
 | `ShareReplace(ShareDevicesParams)` | `Sharing(SharingSnapshot)` | owner only, atomic whole-list replacement |
 | `SharePrepare(ShareDevicesParams)` | `SharePrepared(SharePrepared)` | owner only, validates without changing |
@@ -312,3 +313,128 @@ local access after stop.
   sharing tests open a PTY in the core first. The injected-lister test covers
   the checked-but-never-opened enumerated path; the production rule
   (enumerated **or** open) is unchanged.
+
+## Compact pairing keys (default display)
+
+The Share page shows two **compact keys** by default: a human key and an
+MCP/AI key, each exactly **22 characters** of the Bitcoin base58 alphabet
+(`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`), encoding
+exactly 16 bytes (128 bits) of `ring::rand::SystemRandom` output. The encoding
+is a fixed-length big-endian integer in base 58, left-padded with `1`; the
+parser refuses any other length, padding, grouping, case folding or
+non-alphabet character. It never repairs a key. The compact key is **not** a
+truncated `snx1` long key.
+
+Select **Format: Compact / Long** on the Share page to show the long `snx1`
+keys instead. Each format has visible **Copy** and **Show** actions; Copy always
+copies the ungrouped 22 characters (or the whole long key), and Show prints the
+key as one selectable soft-wrapped line when OSC 52 is unavailable. Compact
+keys appear only on the Share page and in the two pairing forms; they are never
+written to settings, `mcp-peers.json`, logs, notices, error strings, device
+output or test proof artifacts.
+
+### Wire protocol
+
+A compact key authenticates a mutual HMAC-SHA256 proof inside the existing
+TLS 1.3 connection on the same listener; no new port or transport is added.
+The first length-prefixed JSON frame selects the path by a top-level `cx` key:
+
+```
+C→H  {"cx":"h","v":1,"role":"human"|"ai","purpose":"session"|"enroll",
+      "nc":"<16B canonical unpadded base64url>","name":"<≤64 chars>"}   ≤ 512B
+H→C  {"cx":"c","v":1,"ns":"<16B>"}                                      ≤ 256B
+C→H  {"cx":"p","v":1,"tag":"<32B>"}                                     ≤ 256B
+H→C  {"cx":"r","v":1,"tag":"<32B>","payload_b64":"<canonical base64url>"} ≤ 8KiB
+H→C  {"cx":"e","v":1,"code":"paused"|"refused"|"unsupported",
+      "retry_after_seconds":<0..3600, paused only>}                     ≤ 256B
+```
+
+Every compact struct is `deny_unknown_fields`; duplicate keys, unknown fields,
+a wrong `v`, non-canonical base64url, wrong field lengths or an over-bound
+frame close the connection. A compact frame is never retried as a legacy
+`RemoteAuth`, and the compact path never falls back to `snx1`. A top-level `cx`
+after authentication is fatal on both authenticated paths.
+
+Derivation (`HKDF-SHA256` + `HMAC-SHA256`, `ring`):
+
+```
+salt = "SNX2 compact key v1" || role
+prk  = HKDF-Extract(salt, key)
+k_c2h = HKDF-Expand(prk, "client-to-host" || purpose, 32)
+k_h2c = HKDF-Expand(prk, "host-to-client" || purpose, 32)
+ekm = TLS1.3 exporter("EXPORTER-Channel-Binding", context="", 32)
+transcript = "SNX2-COMPACT-AUTH-v1" || role || purpose || nc || ns || ekm
+client_tag = HMAC-SHA256(k_c2h, transcript)
+host_tag   = HMAC-SHA256(k_h2c, transcript || client_tag || SHA-256(payload))
+```
+
+`role` in the transcript is the **candidate** role the host tests; the
+client's claimed role is validated separately, so a human key claimed as AI is
+refused. Both candidates are always computed and compared in constant time.
+The client verifies `host_tag` before parsing or trusting any payload. TLS 1.3
+is required on both ends; the compact client disables session resumption.
+
+### Roles and enrollment
+
+| Key that verifies | claimed purpose | outcome |
+| --- | --- | --- |
+| human | `session` | normal human remote session |
+| AI | `enroll` | the host's `PairedHost` + the session's normal AI `PairingSecret`; no device access |
+| human | `enroll` | refused |
+| AI | `session` | refused |
+
+A compact human key connects directly with the entered address and port. A
+compact AI key used in the **MCP pairing form** performs an explicit,
+user-initiated enrollment exchange, validates the authenticated host address,
+CA and pin, and asks for save consent for both a new and a replacing entry
+before writing the owner-only `mcp-peers.json`. Only the normal long AI
+credential is stored; the compact key never is. The MCP server and the long
+`snx1` path are unchanged, and a long AI key pasted into the same form still
+saves without dialing.
+
+### Refresh keys
+
+**Refresh keys** is a separate Share-page button (keyboard and mouse). It asks
+for confirmation, then rotates **both compact keys, both long credentials and
+the TLS CA/leaf material**, resets the compact cooldown, disconnects every
+remote client (including pending connections) and releases their device
+occupancy, while keeping the same listener, session id, bind, checked devices
+and owner. A failed generation or a definite error changes nothing and keeps
+the old session. An unknown outcome stops sharing rather than showing stale
+keys. A prepared endpoint handover is invalidated by a Refresh. Compact keys do
+not expire on a timer; they stop working on Refresh, Stop, owner loss, core
+shutdown or crash.
+
+Endpoint handover keeps the compact keys and the cooldown state, rotates the
+long keys and TLS material, and disconnects clients. A failed or cancelled
+handover keeps the old listener, keys and clients.
+
+### Rate limiting
+
+Five failed compact proofs pause **new compact pairing** for 60 seconds. The
+counter covers both roles and every peer. A paused attempt neither counts nor
+extends the pause, and expiry is lazy (no timer thread). Existing sessions,
+long-key pairing, device I/O and the owner are unaffected. The pause state lives
+with the compact keys, survives endpoint handover, and is replaced on Refresh.
+Any LAN peer can burn five attempts and pause new compact pairings for a minute;
+this is defence in depth, not the security boundary (128-bit keys are). A
+failed compact attempt also keeps its shared connection slot until it closes,
+like the existing long-key path.
+
+### Security notes (also accepted residual risks)
+
+- A compact key is a **group pre-shared secret**, not a host identity. Any
+  holder of a compact key can impersonate the host to another holder of the
+  same key. The long key's CA + certificate pin is the independently
+  authenticated host option and remains available.
+- A **rogue AI enrollment** can give a victim a rogue host's CA and pin. That
+  saved trust has **no expiration**: the legitimate host's Refresh, Stop or
+  restart does not revoke it. It keeps working until the person deletes or
+  re-enrolls that peer entry. A PAKE would not remove this; only the long-key
+  host identity does.
+- The compact key names no host. Pasting it with the wrong address reaches a
+  host that cannot prove the key; the client refuses, and the wrong host gains
+  only a verifier, never the key. The 128-bit entropy makes offline guessing
+  infeasible.
+- Compact keys are memory-only on the host and in the terminal. Removing a key
+  from memory is best effort in Rust.

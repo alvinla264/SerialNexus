@@ -342,6 +342,7 @@ impl Backend {
             ))),
             Request::ShareStart(_)
             | Request::ShareStop
+            | Request::ShareRotateKeys
             | Request::ShareCheck(_)
             | Request::ShareReplace(_)
             | Request::SharePrepare(_)

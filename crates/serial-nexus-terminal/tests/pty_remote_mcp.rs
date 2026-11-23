@@ -1073,3 +1073,72 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
         "the pasted AI key reached the terminal transcript"
     );
 }
+
+/// A compact AI key performs the enrollment exchange in the MCP pairing form,
+/// asks for explicit save consent for a new entry, and stores only the normal
+/// long AI credential in the owner-only file (never the compact key).
+#[test]
+fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential() {
+    use support::tui::{KEY_ENTER, KEY_TAB};
+
+    let _guard = serial_test();
+    let (_host_core, host_socket) =
+        start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let device = SimulatedDevice::new();
+    let _lister = PortListerGuard::from_path(device.path.clone());
+    let owner = Client::connect_to_socket(&host_socket, ClientInfo::human("host-terminal"))
+        .expect("owner connects");
+    let info = owner
+        .start_sharing(
+            ShareBind::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            vec![device.path.clone()],
+        )
+        .expect("sharing starts");
+
+    let (_local_core, local_socket) =
+        start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let xdg = TempDir::new().expect("xdg");
+    let mut terminal = TuiSession::spawn(&local_socket, xdg.path(), 32, 110);
+    terminal.wait_for_text("focus: sidebar");
+    let gateway = local_socket.with_file_name("gateway.sock");
+    wait_until(Duration::from_secs(5), || gateway.exists());
+
+    let address = info.host.address.ip().to_string();
+    let port = info.host.address.port().to_string();
+    let compact = info.compact_ai.encode();
+
+    terminal.send_text("m");
+    terminal.wait_for_text("Configure MCP pairing");
+    terminal.send_text(&address);
+    terminal.send(KEY_TAB);
+    terminal.send_text(&port);
+    terminal.send(KEY_TAB);
+    terminal.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    terminal.send(KEY_ENTER);
+    terminal.wait_for_text("Save this MCP/AI pairing");
+
+    let peers_path = xdg.path().join("serial-nexus/mcp-peers.json");
+    assert!(
+        !peers_path.exists(),
+        "nothing is written before explicit save consent"
+    );
+
+    terminal.send(KEY_ENTER);
+    terminal.wait_for_text("MCP pairing saved");
+    let text = std::fs::read_to_string(&peers_path).expect("the pairing file exists");
+    assert!(
+        !text.contains(&compact),
+        "the compact key is never written to the pairing file"
+    );
+    assert!(
+        text.contains(&info.ai.credential),
+        "the normal session AI credential is stored"
+    );
+    let peers = serial_nexus_client::Peers::load(&peers_path).expect("load");
+    let endpoint =
+        serial_nexus_client::RemoteEndpoint::from_socket_addr(info.host.address).canonical();
+    assert_eq!(
+        peers.find(&endpoint).expect("entry").secret.role,
+        serial_nexus_protocol::PairingRole::Ai
+    );
+}

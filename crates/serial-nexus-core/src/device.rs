@@ -790,6 +790,56 @@ impl IoThreads {
     }
 }
 
+/// Quiescent I/O workers: created blocked, they perform no serial read or
+/// write until both have been activated. One `bounded(1)` channel per worker
+/// makes activation a broadcast and makes a worker that died before
+/// activation observable (`try_send` returns `Disconnected`).
+pub struct QuiescentIo {
+    io: Option<IoThreads>,
+    reader_activate: Option<Sender<()>>,
+    writer_activate: Option<Sender<()>>,
+    stop: Arc<AtomicBool>,
+    activated: bool,
+}
+
+impl QuiescentIo {
+    /// Release both workers. Fails if either died before activation; the
+    /// caller must then tear the device down, including any already-activated
+    /// worker (the normal stop/write-channel closure path).
+    pub fn activate(&mut self) -> io::Result<IoThreads> {
+        let reader = self
+            .reader_activate
+            .take()
+            .expect("activation is used once")
+            .try_send(());
+        let writer = self
+            .writer_activate
+            .take()
+            .expect("activation is used once")
+            .try_send(());
+        if reader.is_err() || writer.is_err() {
+            return Err(io::Error::other("an I/O worker exited before activation"));
+        }
+        self.activated = true;
+        Ok(self.io.take().expect("I/O threads are present"))
+    }
+}
+
+impl Drop for QuiescentIo {
+    fn drop(&mut self) {
+        // Abort or partial activation: stop both workers and let the write
+        // channel close; joins happen here, never under the share gate.
+        self.reader_activate.take();
+        self.writer_activate.take();
+        if !self.activated {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(io) = self.io.take() {
+            io.join();
+        }
+    }
+}
+
 /// Run the reader and writer threads for one open device.
 ///
 /// Reads are `O(50ms)` blocking so a stop flag is noticed promptly. Writes are
@@ -799,6 +849,34 @@ impl IoThreads {
 pub fn spawn_io(
     device_id: u64,
     path: &str,
+    read_port: Box<dyn serialport::SerialPort>,
+    write_port: Box<dyn serialport::SerialPort>,
+    write_rx: Receiver<WriteCommand>,
+    write_epoch: WriteEpoch,
+    remote_queued: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    events: Sender<DeviceEvent>,
+) -> io::Result<IoThreads> {
+    let mut quiescent = spawn_io_quiescent(
+        device_id,
+        path,
+        read_port,
+        write_port,
+        write_rx,
+        write_epoch,
+        remote_queued,
+        stop,
+        events,
+    )?;
+    quiescent.activate()
+}
+
+/// Create the two I/O workers blocked and I/O-free. The caller publishes the
+/// device, then calls [`QuiescentIo::activate`] in a short gated commit.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_io_quiescent(
+    device_id: u64,
+    path: &str,
     mut read_port: Box<dyn serialport::SerialPort>,
     mut write_port: Box<dyn serialport::SerialPort>,
     write_rx: Receiver<WriteCommand>,
@@ -806,13 +884,18 @@ pub fn spawn_io(
     remote_queued: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     events: Sender<DeviceEvent>,
-) -> io::Result<IoThreads> {
+) -> io::Result<QuiescentIo> {
     let name = path.to_string();
     let read_stop = Arc::clone(&stop);
     let read_events = events.clone();
+    let (reader_activate, reader_ready) = crossbeam_channel::bounded::<()>(1);
+    let (writer_activate, writer_ready) = crossbeam_channel::bounded::<()>(1);
     let reader = thread::Builder::new()
         .name(format!("serial-read-{device_id}"))
         .spawn(move || {
+            if reader_ready.recv().is_err() {
+                return;
+            }
             let mut buffer = [0u8; 4096];
             loop {
                 if read_stop.load(Ordering::SeqCst) {
@@ -853,6 +936,9 @@ pub fn spawn_io(
     let writer = thread::Builder::new()
         .name(format!("serial-write-{device_id}"))
         .spawn(move || {
+            if writer_ready.recv().is_err() {
+                return;
+            }
             // Drain every accepted write before exiting: a graceful close must
             // not silently drop bytes that already have a successful answer.
             // (On a device failure the write below reports the error.)
@@ -882,7 +968,13 @@ pub fn spawn_io(
         })
         .map_err(io::Error::other)?;
 
-    Ok(IoThreads { reader, writer })
+    Ok(QuiescentIo {
+        io: Some(IoThreads { reader, writer }),
+        reader_activate: Some(reader_activate),
+        writer_activate: Some(writer_activate),
+        stop,
+        activated: false,
+    })
 }
 
 fn is_transient(error: &io::Error) -> bool {

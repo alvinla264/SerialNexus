@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use serial_nexus_protocol::{
-    decode_bytes, ClientKind, ControlReleaseReason, ControlState, DeviceStatus, DeviceSummary,
-    ErrorBody, ErrorCode, Event, HelloParams, HelloResult, HistoryLine, Holder, OpenParams,
-    OpenResult, ReadParams, ReadResult, Request, ResponseData, Role, ServerMessage,
-    ShareCommitParams, ShareDevicesParams, SharePrepared, ShareRebindParams, ShareStartParams,
-    Source, WriteParams, WriteResult, MAX_SHARED_DEVICES, PROTOCOL_VERSION,
+    compact_client_tag, compact_host_tag, compact_transcript, decode_bytes, tags_equal, ClientKind,
+    CompactEnrolled, CompactHello, CompactKeys, CompactPurpose, CompactRole, ControlReleaseReason,
+    ControlState, DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HelloParams,
+    HelloResult, HistoryLine, Holder, OpenParams, OpenResult, PairingRole, ReadParams, ReadResult,
+    RemoteAuthResult, Request, ResponseData, Role, ServerMessage, ShareCommitParams,
+    ShareDevicesParams, SharePrepared, ShareRebindParams, ShareStartParams, Source, WriteParams,
+    WriteResult, MAX_REMOTE_FRAME_BYTES, MAX_SHARED_DEVICES, PROTOCOL_VERSION,
+    SHARE_PROTOCOL_VERSION,
 };
 
 use crate::config::CoreConfig;
@@ -18,6 +21,42 @@ use crate::device::{self, DeviceEvent, DeviceIdentity};
 use crate::enumerate;
 use crate::history::History;
 use crate::share::{self, ShareLimits, SharingSession};
+
+/// Outcome of the fresh-open gated commit.
+enum CommitOpen {
+    Done(Box<(ResponseData, Vec<Event>)>),
+    /// An instance appeared during preparation; join it instead.
+    RetryJoin(Box<(Device, device::QuiescentIo)>),
+    Failed(ErrorBody),
+}
+
+fn abort_prepared_open(mut device: Device, quiescent: device::QuiescentIo) {
+    // Drop the write sender so the writer can exit, then stop both workers and
+    // join them here, outside every shared lock.
+    device.write_tx = None;
+    device.stop.store(true, Ordering::SeqCst);
+    drop(device);
+    drop(quiescent);
+}
+
+/// Result of the compact authentication gated commit.
+pub enum CompactAuthOutcome {
+    /// A human compact proof authorized a session, already registered.
+    Session {
+        client_id: u64,
+        host_tag: [u8; 32],
+        payload: Vec<u8>,
+    },
+    /// An AI compact proof authorized enrollment (no engine client).
+    Enroll {
+        host_tag: [u8; 32],
+        payload: Vec<u8>,
+    },
+    /// New compact pairing is paused; send this bounded hint and close.
+    Paused { retry_after_seconds: u64 },
+    /// The proof did not verify, or the role/purpose matrix refused it.
+    Refused,
+}
 
 /// Result of preparing a write: either complete, or waiting off-thread.
 pub enum WriteStart {
@@ -54,6 +93,16 @@ struct ClientRecord {
     hello_done: bool,
     /// Set for remote sharing clients; never for local Unix-socket clients.
     remote: Option<Arc<SharingSession>>,
+    /// The `SessionKeys` epoch this remote verified against. Every gated
+    /// mutation requires it to equal the session's current epoch.
+    session_epoch: Option<u64>,
+}
+
+/// Cleanup produced by one atomic client detach. Resources are drained and
+/// events emitted by the caller, after any `share_gate` is released.
+struct ClientParts {
+    pub events: Vec<Event>,
+    pub(crate) removed_devices: Vec<Device>,
 }
 
 struct Attached {
@@ -183,6 +232,9 @@ pub struct Engine {
     /// A bound replacement listener waiting for the owner's durable settings
     /// publication and explicit commit. The old session remains live meanwhile.
     prepared_rebind: Mutex<Option<PreparedRebind>>,
+    /// One preparation lock per canonical device path, so a local and a remote
+    /// open of one path cannot both create an instance.
+    open_prepare: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 struct PreparedShare {
@@ -195,6 +247,10 @@ struct PreparedRebind {
     owner: u64,
     token: String,
     prepared: share::Prepared,
+    /// The source session and its epoch at prepare time; commit is refused
+    /// unless that exact session object is still active at that epoch.
+    source: Arc<SharingSession>,
+    source_epoch: u64,
 }
 
 impl Engine {
@@ -225,6 +281,7 @@ impl Engine {
             next_engine_token: AtomicU64::new(1),
             prepared_share: Mutex::new(None),
             prepared_rebind: Mutex::new(None),
+            open_prepare: Mutex::new(HashMap::new()),
         })
     }
 
@@ -284,6 +341,7 @@ impl Engine {
                 name: None,
                 hello_done: false,
                 remote: None,
+                session_epoch: None,
             },
         );
         self.client_count.fetch_add(1, Ordering::SeqCst);
@@ -296,7 +354,6 @@ impl Engine {
     /// Remove a connection: detach it from every device, release control it
     /// held, and close devices it was the last client of.
     pub fn unregister_client(&self, client_id: u64) {
-        let session = self.sharing_session();
         // The owning local terminal is the only reason sharing exists: when
         // its connection goes away, close the listener and every remote
         // session before anything else is torn down.
@@ -309,17 +366,23 @@ impl Engine {
         {
             self.stop_sharing();
         }
-        self.clients
-            .lock()
-            .expect("clients lock")
-            .remove(&client_id);
         self.dead_connections
             .lock()
             .expect("dead connections lock")
             .remove(&client_id);
-        let previous = self.client_count.fetch_sub(1, Ordering::SeqCst);
-        let remaining = previous.saturating_sub(1);
+        if let Some(parts) = self.detach_client_parts(client_id) {
+            self.finish_devices(parts.removed_devices);
+            self.emit(parts.events);
+        }
+    }
 
+    /// The one atomic claim-and-detach operation. Takes the client record and
+    /// releases its engine occupancy in one operation (`clients -> state`),
+    /// without `share_gate`, `sharing` or `dead_connections`. Returns the
+    /// events and device resources for the caller to finish after any gate.
+    fn detach_client_parts(&self, client_id: u64) -> Option<ClientParts> {
+        let mut clients = self.clients.lock().expect("clients lock");
+        clients.remove(&client_id)?;
         let mut events = Vec::new();
         let mut removed = Vec::new();
         let mut state = self.state.lock().expect("state lock");
@@ -357,8 +420,6 @@ impl Engine {
                         });
                     }
                 }
-                // This client can no longer receive a waited write's answer;
-                // release its waiters instead of leaving them until timeout.
                 let mut kept = Vec::new();
                 for waiter in std::mem::take(&mut device.waiters) {
                     if waiter.client_id == client_id {
@@ -375,6 +436,7 @@ impl Engine {
                 device.clients.is_empty()
             };
             if empty {
+                let session = self.sharing_session();
                 if let Some(device) = take_device_locked(
                     &mut state,
                     device_id,
@@ -386,13 +448,46 @@ impl Engine {
                 }
             }
         }
-        if remaining == 0 {
+        let previous = self.client_count.fetch_sub(1, Ordering::SeqCst);
+        if previous.saturating_sub(1) == 0 {
             state.grace_since = Some(Instant::now());
         }
+        // The claim lock is retained through occupancy detachment, so a
+        // concurrent Refresh cannot return while attachments are still live.
         drop(state);
-        // Release the serial handles before anyone is told the device closed.
-        self.finish_devices(removed);
-        self.emit(events);
+        drop(clients);
+        Some(ClientParts {
+            events,
+            removed_devices: removed,
+        })
+    }
+
+    /// The whole-session revocation transaction (§9.6), called with
+    /// `share_gate.write()` held. Drains connections and claims every
+    /// authenticated client of this session (including records whose socket
+    /// entry is already gone), returning cleanup for after the gate.
+    fn revoke_session_clients(&self, session: &Arc<SharingSession>) -> Vec<ClientParts> {
+        let drained = session.shutdown_connections();
+        let mut targets: HashSet<u64> = drained.into_iter().collect();
+        {
+            let clients = self.clients.lock().expect("clients lock");
+            for (id, record) in clients.iter() {
+                if record
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| Arc::ptr_eq(remote, session))
+                {
+                    targets.insert(*id);
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        for id in targets {
+            if let Some(part) = self.detach_client_parts(id) {
+                parts.push(part);
+            }
+        }
+        parts
     }
 
     // ---- requests ---------------------------------------------------------
@@ -432,6 +527,7 @@ impl Engine {
             Request::Status(device) => self.status(client_id, device.device_id),
             Request::ShareStart(params) => self.start_sharing(client_id, params),
             Request::ShareStop => self.stop_sharing_from_owner(client_id),
+            Request::ShareRotateKeys => self.rotate_shared_keys(client_id),
             Request::ShareCheck(params) => self.check_shared_devices(client_id, params),
             Request::ShareReplace(params) => self.replace_shared_devices(client_id, params),
             Request::SharePrepare(params) => self.prepare_shared_devices(client_id, params),
@@ -563,6 +659,19 @@ impl Engine {
         self.open_with_identity(client_id, params, None, None)
     }
 
+    fn path_prepare_lock(&self, port: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.open_prepare
+                .lock()
+                .expect("open prepare lock")
+                .entry(port.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Open or join a device: blocking preparation outside every shared lock,
+    /// then one short gated commit that publishes it and activates the
+    /// quiescent I/O workers.
     fn open_with_identity(
         &self,
         client_id: u64,
@@ -578,193 +687,329 @@ impl Engine {
         // Resolve aliases (symlinks, `..`) so two paths to one device join the
         // same open device instead of colliding at the OS level.
         let port = identity_path(&params.port);
-        let mut state = self.state.lock().expect("state lock");
-        let mut events = Vec::new();
+        let path_lock = self.path_prepare_lock(&port);
+        let _path_guard = path_lock.lock();
 
-        let existing_id = state
+        if let Some((result, events)) = self.commit_join(
+            client_id,
+            &port,
+            &params,
+            expected,
+            session.as_ref(),
+            remote,
+            kind,
+            name.clone(),
+        )? {
+            self.emit(events);
+            return Ok(result);
+        }
+
+        let baud = params.baud.unwrap_or(self.cfg.default_baud);
+        if baud == 0 || baud > 10_000_000 {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("baud rate {baud} is out of range"),
+            ));
+        }
+        // PRE-GATE PREPARATION: open the port and create quiescent workers that
+        // perform no serial I/O until the commit activates them.
+        let opened = device::open_serial_checked(&port, baud, expected).map_err(|error| {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+                std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+                _ => ErrorCode::DeviceFailed,
+            };
+            ErrorBody::new(code, format!("could not open {port}: {error}"))
+        })?;
+        let identity = opened.identity.clone();
+        let read_port = opened.port;
+        let write_port = read_port.try_clone().map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                format!("could not clone {port}: {error}"),
+            )
+        })?;
+        let device_id = {
+            let mut state = self.state.lock().expect("state lock");
+            let id = state.next_device_id;
+            state.next_device_id += 1;
+            id
+        };
+        // Local clients retain their historical unbounded queue; remote work is
+        // bounded by `remote_queued` before enqueue.
+        let (write_tx, write_rx) = crossbeam_channel::unbounded();
+        let write_epoch: device::WriteEpoch = Arc::new(AtomicU64::new(0));
+        let remote_queued = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let quiescent = device::spawn_io_quiescent(
+            device_id,
+            &port,
+            read_port,
+            write_port,
+            write_rx,
+            Arc::clone(&write_epoch),
+            Arc::clone(&remote_queued),
+            Arc::clone(&stop),
+            self.events_tx.clone(),
+        )
+        .map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                format!("could not start I/O for {port}: {error}"),
+            )
+        })?;
+        let device = Device {
+            id: device_id,
+            path: port.clone(),
+            baud,
+            history: History::new(self.cfg.history_max_lines, self.cfg.history_max_bytes),
+            tail: Vec::new(),
+            tail_seq: None,
+            clients: BTreeMap::new(),
+            control: None,
+            write_tx: Some(write_tx),
+            write_epoch,
+            remote_queued,
+            identity,
+            shared: None,
+            stop,
+            waiters: Vec::new(),
+            io: None,
+        };
+        match self.commit_fresh(
+            client_id,
+            device,
+            quiescent,
+            expected,
+            session.as_ref(),
+            remote,
+            kind,
+            name,
+            params.request_control,
+        ) {
+            CommitOpen::Done(done) => {
+                let (result, events) = *done;
+                self.emit(events);
+                Ok(result)
+            }
+            CommitOpen::RetryJoin(prepared) => {
+                let (device, quiescent) = *prepared;
+                abort_prepared_open(device, quiescent);
+                // An instance appeared while we prepared; join it instead.
+                let Some((result, events)) = self.commit_join(
+                    client_id,
+                    &port,
+                    &params,
+                    expected,
+                    session.as_ref(),
+                    remote,
+                    kind,
+                    None,
+                )?
+                else {
+                    return Err(ErrorBody::new(
+                        ErrorCode::DeviceFailed,
+                        format!("{port} changed while opening; try again"),
+                    ));
+                };
+                self.emit(events);
+                Ok(result)
+            }
+            CommitOpen::Failed(error) => Err(error),
+        }
+    }
+
+    /// Gated join of an existing instance. Returns `None` when the device is
+    /// not open, so the caller can prepare a fresh one.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_join(
+        &self,
+        client_id: u64,
+        port: &str,
+        params: &OpenParams,
+        expected: Option<&DeviceIdentity>,
+        session: Option<&Arc<SharingSession>>,
+        remote: bool,
+        kind: ClientKind,
+        name: Option<String>,
+    ) -> Result<Option<(ResponseData, Vec<Event>)>, ErrorBody> {
+        let gate = self.share_gate.read().expect("share gate");
+        if remote {
+            let Some(session) = session else {
+                return Err(Self::remote_denied());
+            };
+            if !self.remote_session_ok(client_id, session) {
+                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+            }
+        }
+        let mut state = self.state.lock().expect("state lock");
+        let Some(device_id) = state
             .devices
             .values()
             .find(|device| device.path == port)
-            .map(|device| device.id);
-
-        let device_id = match existing_id {
-            Some(device_id) => {
-                let device = state.devices.get_mut(&device_id).expect("device exists");
-                if let Some(expected) = expected {
-                    // The expected checked identity must be this exact open
-                    // instance, not merely a node now at the same path.
-                    if device.identity != *expected || !device.identity.still_valid() {
-                        return Err(ErrorBody::new(
-                            ErrorCode::DeviceFailed,
-                            "device changed since it was checked; check it again",
-                        ));
-                    }
-                }
-                if let Some(requested) = params.baud {
-                    if requested != device.baud {
-                        return Err(ErrorBody::new(
-                            ErrorCode::BaudConflict,
-                            format!(
-                                "{} is already open at {} baud, not {requested}",
-                                device.path, device.baud
-                            ),
-                        )
-                        .with_details(serde_json::json!({ "active_baud": device.baud })));
-                    }
-                }
-                if let Some(session) = session.as_ref() {
-                    let authorized = session
-                        .authorize(&device.path)
-                        .ok()
-                        .filter(|identity| device_matches_identity(device, identity));
-                    if remote && authorized.is_none() {
-                        return Err(ErrorBody::new(
-                            ErrorCode::DeviceFailed,
-                            "device is no longer shared; check it again",
-                        ));
-                    }
-                    device.shared = authorized;
-                }
-                attach(
-                    device,
-                    client_id,
-                    kind,
-                    name,
-                    params.request_control,
-                    &mut events,
-                );
-                device_id
-            }
-            None => {
-                let baud = params.baud.unwrap_or(self.cfg.default_baud);
-                if baud == 0 || baud > 10_000_000 {
+            .map(|device| device.id)
+        else {
+            return Ok(None);
+        };
+        let mut events = Vec::new();
+        {
+            let device = state.devices.get_mut(&device_id).expect("device exists");
+            if let Some(expected) = expected {
+                if device.identity != *expected || !device.identity.still_valid() {
                     return Err(ErrorBody::new(
-                        ErrorCode::BadRequest,
-                        format!("baud rate {baud} is out of range"),
+                        ErrorCode::DeviceFailed,
+                        "device changed since it was checked; check it again",
                     ));
                 }
-                let opened =
-                    device::open_serial_checked(&port, baud, expected).map_err(|error| {
-                        let code = match error.kind() {
-                            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
-                            std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-                            _ => ErrorCode::DeviceFailed,
-                        };
-                        ErrorBody::new(code, format!("could not open {port}: {error}"))
-                    })?;
-                let identity = opened.identity.clone();
-                let read_port = opened.port;
-                // Re-check that the authorization still exists after the open,
-                // while the engine state lock keeps a concurrent close/revoke
-                // from racing this device into service.
-                if let (Some(session), Some(expected)) = (session.as_ref(), expected) {
-                    let still_shared = session
-                        .authorize(&port)
-                        .map(|current| current == *expected)
-                        .unwrap_or(false);
-                    if !still_shared {
-                        return Err(ErrorBody::new(
-                            ErrorCode::DeviceFailed,
-                            "device is no longer shared; check it again",
-                        ));
-                    }
-                }
-                if let Some(session) = session.as_ref() {
-                    session.clear_vacated(&port);
-                }
-                let write_port = read_port.try_clone().map_err(|error| {
-                    ErrorBody::new(
-                        ErrorCode::Internal,
-                        format!("could not clone {port}: {error}"),
+            }
+            if let Some(requested) = params.baud {
+                if requested != device.baud {
+                    return Err(ErrorBody::new(
+                        ErrorCode::BaudConflict,
+                        format!(
+                            "{} is already open at {} baud, not {requested}",
+                            device.path, device.baud
+                        ),
                     )
-                })?;
-                let device_id = state.next_device_id;
-                state.next_device_id += 1;
-                // Local clients retain their historical unbounded queue; remote
-                // work is bounded by `remote_queued` before enqueue.
-                let (write_tx, write_rx) = crossbeam_channel::unbounded();
-                let write_epoch: device::WriteEpoch = Arc::new(AtomicU64::new(0));
-                let remote_queued = Arc::new(AtomicUsize::new(0));
-                let stop = Arc::new(AtomicBool::new(false));
-                let io = device::spawn_io(
-                    device_id,
-                    &port,
-                    read_port,
-                    write_port,
-                    write_rx,
-                    Arc::clone(&write_epoch),
-                    Arc::clone(&remote_queued),
-                    Arc::clone(&stop),
-                    self.events_tx.clone(),
-                )
-                .map_err(|error| {
-                    ErrorBody::new(
-                        ErrorCode::Internal,
-                        format!("could not start I/O for {port}: {error}"),
-                    )
-                })?;
-                let shared_identity = match session.as_ref() {
-                    Some(session) => session
-                        .authorize(&port)
-                        .ok()
-                        .filter(|allowed| *allowed == identity),
-                    None => None,
-                };
+                    .with_details(serde_json::json!({ "active_baud": device.baud })));
+                }
+            }
+            if let Some(session) = session {
+                let authorized = session
+                    .authorize(&device.path)
+                    .ok()
+                    .filter(|identity| device_matches_identity(device, identity));
+                if remote && authorized.is_none() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::DeviceFailed,
+                        "device is no longer shared; check it again",
+                    ));
+                }
+                device.shared = authorized;
+            }
+            attach(
+                device,
+                client_id,
+                kind,
+                name,
+                params.request_control,
+                &mut events,
+            );
+        }
+        let device = state.devices.get(&device_id).expect("device exists");
+        let result = self.open_result(device, client_id, kind);
+        drop(state);
+        drop(gate);
+        Ok(Some((result, events)))
+    }
+
+    /// The short gated commit for a freshly opened, quiescent device.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_fresh(
+        &self,
+        client_id: u64,
+        mut device: Device,
+        mut quiescent: device::QuiescentIo,
+        expected: Option<&DeviceIdentity>,
+        session: Option<&Arc<SharingSession>>,
+        remote: bool,
+        kind: ClientKind,
+        name: Option<String>,
+        request_control: bool,
+    ) -> CommitOpen {
+        let gate = self.share_gate.read().expect("share gate");
+        if remote {
+            let Some(session) = session else {
+                abort_prepared_open(device, quiescent);
+                return CommitOpen::Failed(Self::remote_denied());
+            };
+            if !self.remote_session_ok(client_id, session) {
+                abort_prepared_open(device, quiescent);
+                return CommitOpen::Failed(ErrorBody::new(
+                    ErrorCode::ShuttingDown,
+                    "sharing stopped",
+                ));
+            }
+        }
+        let mut state = self.state.lock().expect("state lock");
+        if state.devices.values().any(|open| open.path == device.path) {
+            return CommitOpen::RetryJoin(Box::new((device, quiescent)));
+        }
+        if let Some(expected) = expected {
+            if device.identity != *expected || !device.identity.still_valid() {
+                drop(state);
+                drop(gate);
+                abort_prepared_open(device, quiescent);
+                return CommitOpen::Failed(ErrorBody::new(
+                    ErrorCode::DeviceFailed,
+                    "device changed since it was checked; check it again",
+                ));
+            }
+        }
+        let authorized = match session {
+            Some(session) => session
+                .authorize(&device.path)
+                .ok()
+                .filter(|identity| device_matches_identity(&device, identity)),
+            None => None,
+        };
+        if session.is_some() && remote && authorized.is_none() {
+            drop(state);
+            drop(gate);
+            abort_prepared_open(device, quiescent);
+            return CommitOpen::Failed(ErrorBody::new(
+                ErrorCode::DeviceFailed,
+                "device is no longer shared; check it again",
+            ));
+        }
+        device.shared = authorized;
+        if let Some(session) = session {
+            session.clear_vacated(&device.path);
+        }
+        self.live_writes.lock().expect("live writes lock").insert(
+            device.id,
+            (device.path.clone(), Arc::clone(&device.write_epoch)),
+        );
+        let device_id = device.id;
+        let mut events = Vec::new();
+        state.devices.insert(device_id, device);
+        // Attach before activation, so a reader event finds the device and the
+        // client that may receive it.
+        let device = state.devices.get_mut(&device_id).expect("just inserted");
+        attach(device, client_id, kind, name, request_control, &mut events);
+        // Activate both workers (a broadcast on one bounded(1) channel each).
+        match quiescent.activate() {
+            Ok(io) => {
+                if let Some(device) = state.devices.get_mut(&device_id) {
+                    device.io = Some(io);
+                }
+            }
+            Err(_) => {
+                let removed = state.devices.remove(&device_id);
                 self.live_writes
                     .lock()
                     .expect("live writes lock")
-                    .insert(device_id, (port.clone(), Arc::clone(&write_epoch)));
-                let device = Device {
-                    id: device_id,
-                    path: port,
-                    baud,
-                    history: History::new(self.cfg.history_max_lines, self.cfg.history_max_bytes),
-                    tail: Vec::new(),
-                    tail_seq: None,
-                    clients: BTreeMap::new(),
-                    control: None,
-                    write_tx: Some(write_tx),
-                    write_epoch,
-                    remote_queued,
-                    identity,
-                    shared: shared_identity,
-                    stop,
-                    waiters: Vec::new(),
-                    io: Some(io),
-                };
-                state.devices.insert(device_id, device);
-                let device = state.devices.get_mut(&device_id).expect("just inserted");
-                if let Some(session) = session.as_ref() {
-                    let authorized = session
-                        .authorize(&device.path)
-                        .ok()
-                        .filter(|identity| device_matches_identity(device, identity));
-                    if remote && authorized.is_none() {
-                        let removed = state.devices.remove(&device_id);
-                        drop(state);
-                        if let Some(device) = removed {
-                            self.finish_devices(vec![device]);
-                        }
-                        return Err(ErrorBody::new(
-                            ErrorCode::DeviceFailed,
-                            "device is no longer shared; check it again",
-                        ));
-                    }
-                    device.shared = authorized;
+                    .remove(&device_id);
+                drop(state);
+                drop(gate);
+                if let Some(mut device) = removed {
+                    device.write_tx = None;
+                    device.stop.store(true, Ordering::SeqCst);
                 }
-                attach(
-                    device,
-                    client_id,
-                    kind,
-                    name,
-                    params.request_control,
-                    &mut events,
-                );
-                device_id
+                return CommitOpen::Failed(ErrorBody::new(
+                    ErrorCode::Internal,
+                    "an I/O worker exited before activation",
+                ));
             }
-        };
+        }
+        let device = state.devices.get(&device_id).expect("just inserted");
+        let result = self.open_result(device, client_id, kind);
+        drop(state);
+        drop(gate);
+        CommitOpen::Done(Box::new((result, events)))
+    }
 
-        let device = state.devices.get(&device_id).expect("device exists");
+    fn open_result(&self, device: &Device, client_id: u64, kind: ClientKind) -> ResponseData {
         let role = match kind {
             ClientKind::Human => Role::Human,
             _ if device
@@ -776,16 +1021,13 @@ impl Engine {
             }
             _ => Role::Reader,
         };
-        let result = OpenResult {
-            device_id,
+        ResponseData::Opened(OpenResult {
+            device_id: device.id,
             port: device.path.clone(),
             baud: device.baud,
             role,
             control: self.control_state(device),
-        };
-        drop(state);
-        self.emit(events);
-        Ok(ResponseData::Opened(result))
+        })
     }
 
     fn close(&self, client_id: u64, device_id: u64) -> Result<ResponseData, ErrorBody> {
@@ -799,27 +1041,6 @@ impl Engine {
 
     /// Remote close reports before draining: a disconnected peer must release
     /// its connection slot even if the last-detach writer is stalled.
-    fn close_remote(
-        self: &Arc<Self>,
-        client_id: u64,
-        device_id: u64,
-    ) -> Result<ResponseData, ErrorBody> {
-        let (events, removed) = self.close_parts(client_id, device_id)?;
-        if let Some(device) = removed {
-            let id = device.id;
-            let cleanup = DeviceCleanup {
-                device: Some(device),
-                engine: Arc::clone(self),
-                id,
-            };
-            let _ = std::thread::Builder::new()
-                .name(format!("serial-cleanup-{id}"))
-                .spawn(move || drop(cleanup));
-        }
-        self.emit(events);
-        Ok(ResponseData::Closed)
-    }
-
     fn close_parts(
         &self,
         client_id: u64,
@@ -974,6 +1195,7 @@ impl Engine {
         share_gate_held: bool,
     ) -> Result<WriteStart, ErrorBody> {
         let (kind, _name) = self.identity(client_id);
+        let remote = self.remote_scope(client_id).is_some();
         let data = decode_bytes(&params.data_b64)
             .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
         let bytes_written = data.len();
@@ -1021,7 +1243,6 @@ impl Engine {
             ));
         }
         refresh_control(device, client_id);
-        let remote = self.remote_scope(client_id).is_some();
         if remote && device.shared.is_none() {
             return Err(ErrorBody::new(
                 ErrorCode::DeviceFailed,
@@ -1709,8 +1930,22 @@ impl Engine {
         }
         let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         // Binding is synchronous: a failure here leaves sharing off.
-        let prepared = share::prepare(client_id, &params, identities, self.share_limits())
-            .map_err(|message| ErrorBody::new(ErrorCode::DeviceFailed, message))?;
+        let compact = CompactKeys::generate().map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                "could not generate compact pairing keys",
+            )
+        })?;
+        let prepared = share::prepare(
+            client_id,
+            &params,
+            identities,
+            self.share_limits(),
+            compact,
+            SharingSession::fresh_auth(),
+            1,
+        )
+        .map_err(|message| ErrorBody::new(ErrorCode::DeviceFailed, message))?;
         *guard = Some(Arc::clone(&prepared.session));
         if let Err(error) = share::spawn_listener(Arc::clone(self), Arc::clone(&prepared.session)) {
             guard.take();
@@ -1755,23 +1990,79 @@ impl Engine {
             .contains(&client_id)
     }
 
-    /// Stop sharing: close the listener, disconnect every remote client and
-    /// revoke the session's credentials.
+    /// Stop sharing: close the listener, disconnect every remote client,
+    /// release their engine occupancy and revoke the session's credentials.
     pub fn stop_sharing(&self) {
         // Hold the gate while revoking and stopping: a remote write admitted
         // concurrently either queued before the bump (and is dropped) or waits
         // here and then sees the stopped session.
-        let _gate = self.share_gate.write().expect("share gate");
+        let gate = self.share_gate.write().expect("share gate");
         *self.prepared_share.lock().expect("prepared share lock") = None;
         *self.prepared_rebind.lock().expect("prepared rebind lock") = None;
         // Queued, not-yet-started remote writes must not run after sharing
         // stops; bump every device's remote generation before disconnecting.
         self.revoke_remote_writes();
         let session = self.sharing.lock().expect("sharing lock").take();
+        let parts = match &session {
+            Some(session) => self.revoke_session_clients(session),
+            None => Vec::new(),
+        };
         if let Some(session) = session {
             session.stop();
         }
         self.clear_shared_instances();
+        drop(gate);
+        self.finish_client_parts(parts);
+    }
+
+    fn finish_client_parts(&self, parts: Vec<ClientParts>) {
+        for part in parts {
+            self.finish_devices(part.removed_devices);
+            self.emit(part.events);
+        }
+    }
+
+    /// Manual Refresh: rotate both compact keys, both long credentials and the
+    /// TLS material, reset the cooldown, and revoke every remote client, all
+    /// while keeping the same listener, session identity, bind, allowlist and
+    /// owner. All fallible generation happens before the write gate.
+    fn rotate_shared_keys(&self, client_id: u64) -> Result<ResponseData, ErrorBody> {
+        let session = self.active_owner_session(client_id)?;
+        let compact = CompactKeys::generate().map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                "could not generate compact pairing keys",
+            )
+        })?;
+        let mut keys = share::build_session_keys(
+            session.id(),
+            session.bind(),
+            0,
+            compact,
+            SharingSession::fresh_auth(),
+        )
+        .map_err(|message| {
+            ErrorBody::new(
+                ErrorCode::DeviceFailed,
+                format!("could not rotate keys: {message}"),
+            )
+        })?;
+        let gate = self.share_gate.write().expect("share gate");
+        // Read the current epoch and bump it in the same critical section that
+        // installs the new material.
+        keys.epoch = session.epoch() + 1;
+        // A handover prepared before the rotate must never be committed after.
+        *self.prepared_share.lock().expect("prepared share lock") = None;
+        *self.prepared_rebind.lock().expect("prepared rebind lock") = None;
+        self.revoke_remote_writes();
+        // Swap all material (and a fresh cooldown) and bump the epoch in one
+        // critical section; no reader can see new keys with the old epoch.
+        session.replace_keys(keys);
+        let parts = self.revoke_session_clients(&session);
+        let info = session.session_info();
+        drop(gate);
+        self.finish_client_parts(parts);
+        Ok(ResponseData::ShareStarted(info))
     }
 
     fn revoke_remote_writes(&self) {
@@ -1910,8 +2201,27 @@ impl Engine {
             devices: params.devices,
             expected: params.expected,
         };
-        let prepared = share::prepare(client_id, &share_params, identities, self.share_limits())
-            .map_err(|message| ErrorBody::new(ErrorCode::DeviceFailed, message))?;
+        // The replacement keeps the active session's compact keys and the
+        // SAME cooldown object; only the long credentials and TLS material are
+        // fresh.
+        let (compact, auth, source_epoch) = {
+            let keys = active.read_keys();
+            (
+                keys.compact_keys().clone(),
+                keys.compact_auth(),
+                keys.epoch(),
+            )
+        };
+        let prepared = share::prepare(
+            client_id,
+            &share_params,
+            identities,
+            self.share_limits(),
+            compact,
+            auth,
+            source_epoch + 1,
+        )
+        .map_err(|message| ErrorBody::new(ErrorCode::DeviceFailed, message))?;
         let token = format!(
             "rebind-{}",
             self.next_engine_token.fetch_add(1, Ordering::SeqCst)
@@ -1921,6 +2231,8 @@ impl Engine {
             owner: client_id,
             token: token.clone(),
             prepared,
+            source: Arc::clone(&active),
+            source_epoch,
         });
         Ok(ResponseData::SharePrepared(SharePrepared {
             token,
@@ -1970,6 +2282,14 @@ impl Engine {
             }
             slot.take().expect("checked prepared replacement")
         };
+        // The prepared replacement is bound to the source session identity and
+        // its epoch; a rotate or another handover in between invalidates it.
+        if !Arc::ptr_eq(&prepared.source, &old) || prepared.source_epoch != old.epoch() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the prepared replacement is stale; save again",
+            ));
+        }
         // Ensure the listener worker exists before the old session is touched.
         // It cannot accept until after the engine has switched sessions.
         let activate =
@@ -1985,14 +2305,17 @@ impl Engine {
         // writes, shut down old remote clients, publish the new session, then
         // release its accept loop so no peer can observe a half-installed ACL.
         self.revoke_remote_writes();
+        let parts = self.revoke_session_clients(&old);
         old.stop();
         self.clear_shared_instances();
         let new_session = Arc::clone(&prepared.prepared.session);
         *current = Some(Arc::clone(&new_session));
         drop(current);
+        drop(_gate);
         self.refresh_shared_instances(&new_session);
         let _ = activate.send(());
         drop(dead);
+        self.finish_client_parts(parts);
         Ok(ResponseData::ShareStarted(prepared.prepared.info))
     }
 
@@ -2101,6 +2424,7 @@ impl Engine {
         session: Arc<SharingSession>,
         kind: ClientKind,
         name: Option<String>,
+        session_epoch: Option<u64>,
     ) -> u64 {
         let id = self.next_client_id.fetch_add(1, Ordering::SeqCst);
         self.clients.lock().expect("clients lock").insert(
@@ -2111,6 +2435,7 @@ impl Engine {
                 name,
                 hello_done: true,
                 remote: Some(session),
+                session_epoch,
             },
         );
         self.client_count.fetch_add(1, Ordering::SeqCst);
@@ -2118,6 +2443,179 @@ impl Engine {
             state.grace_since = None;
         }
         id
+    }
+
+    /// True when this session object is still the engine's active session.
+    fn is_active_session(&self, session: &Arc<SharingSession>) -> bool {
+        self.sharing
+            .lock()
+            .expect("sharing lock")
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, session))
+    }
+
+    /// The §9.5 admission checks for a remote request, under `share_gate.read()`:
+    /// active session identity, not stopped, and captured epoch equality.
+    fn remote_session_ok(&self, client_id: u64, session: &Arc<SharingSession>) -> bool {
+        if session.is_stopped() || !self.is_active_session(session) {
+            return false;
+        }
+        let captured = self
+            .clients
+            .lock()
+            .expect("clients lock")
+            .get(&client_id)
+            .and_then(|record| record.session_epoch);
+        captured == Some(session.epoch())
+    }
+
+    /// Verify a legacy `RemoteAuth` credential and register the client in one
+    /// gated commit against one `SessionKeys` snapshot.
+    pub fn authenticate_legacy(
+        &self,
+        session: &Arc<SharingSession>,
+        connection_id: u64,
+        credential: &str,
+        events: Sender<ServerMessage>,
+        name: Option<String>,
+    ) -> Option<(u64, PairingRole)> {
+        let _gate = self.share_gate.read().expect("share gate");
+        if session.is_stopped() || !self.is_active_session(session) {
+            return None;
+        }
+        let keys = session.read_keys();
+        let role = keys.credential_role(credential)?;
+        let kind = match role {
+            PairingRole::Human => ClientKind::Human,
+            PairingRole::Ai => ClientKind::Ai,
+        };
+        let id = self.register_remote_client(
+            events,
+            Arc::clone(session),
+            kind,
+            name,
+            Some(keys.epoch()),
+        );
+        session.mark_authenticated(connection_id, id);
+        Some((id, role))
+    }
+
+    /// The compact authentication gated commit (§6.5/§9.5): one
+    /// `SessionKeys` snapshot, the dedicated `CompactAuth` critical section,
+    /// and registration before the gate is released.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_compact(
+        &self,
+        session: &Arc<SharingSession>,
+        connection_id: u64,
+        hello: &CompactHello,
+        ns: &[u8; 16],
+        ekm: &[u8; 32],
+        client_tag: &[u8; 32],
+        events: Sender<ServerMessage>,
+        name: Option<String>,
+    ) -> CompactAuthOutcome {
+        let _gate = self.share_gate.read().expect("share gate");
+        if session.is_stopped() || !self.is_active_session(session) {
+            return CompactAuthOutcome::Refused;
+        }
+        let Some(nc) = hello.nonce() else {
+            return CompactAuthOutcome::Refused;
+        };
+        let keys = session.read_keys();
+        let auth = keys.compact_auth();
+        let purpose = hello.purpose;
+        let now = Instant::now();
+        let mut auth = auth.lock().expect("compact auth lock");
+        if let Some(retry_after_seconds) = auth.pause_remaining(now) {
+            return CompactAuthOutcome::Paused {
+                retry_after_seconds,
+            };
+        }
+        // The transcript hashes the CANDIDATE role being tested, not the
+        // client's claim (§6.4); the claim is validated separately below.
+        let mut matched = None;
+        let mut matches = 0u8;
+        let mut matched_transcript = None;
+        for role in [CompactRole::Human, CompactRole::Ai] {
+            let transcript = compact_transcript(role, purpose, &nc, ns, ekm);
+            let key = keys.compact_keys().for_role(role);
+            let candidate = compact_client_tag(key, role, purpose, &transcript);
+            if tags_equal(&candidate, client_tag) {
+                matched = Some(role);
+                matched_transcript = Some(transcript);
+                matches = matches.saturating_add(1);
+            }
+        }
+        let transcript = matched_transcript
+            .unwrap_or_else(|| compact_transcript(CompactRole::Human, purpose, &nc, ns, ekm));
+        if matches != 1 {
+            // Zero: one failed proof. Two: fatal internal error, never a key.
+            let paused = auth.record_failure(now);
+            if paused {
+                return CompactAuthOutcome::Paused {
+                    retry_after_seconds: serial_nexus_protocol::COMPACT_PAUSE_SECS,
+                };
+            }
+            return CompactAuthOutcome::Refused;
+        }
+        let matched = matched.expect("exactly one match");
+        // The claim is validated separately and is not in the transcript, so
+        // this explicit refusal is mandatory.
+        if matched != hello.role {
+            return CompactAuthOutcome::Refused;
+        }
+        let allowed = matches!(
+            (matched, purpose),
+            (CompactRole::Human, CompactPurpose::Session)
+                | (CompactRole::Ai, CompactPurpose::Enroll)
+        );
+        if !allowed {
+            return CompactAuthOutcome::Refused;
+        }
+        auth.record_success();
+        drop(auth);
+        let key = keys.compact_keys().for_role(matched);
+        match purpose {
+            CompactPurpose::Session => {
+                let kind = ClientKind::Human;
+                let id = self.register_remote_client(
+                    events,
+                    Arc::clone(session),
+                    kind,
+                    name,
+                    Some(keys.epoch()),
+                );
+                session.mark_authenticated(connection_id, id);
+                let result = RemoteAuthResult {
+                    client_id: id,
+                    protocol: SHARE_PROTOCOL_VERSION,
+                    core_version: env!("CARGO_PKG_VERSION").to_string(),
+                    role: PairingRole::Human,
+                    limits: self.cfg.limits(),
+                    max_frame_bytes: MAX_REMOTE_FRAME_BYTES,
+                    max_pending_writes: session.max_pending_writes(),
+                };
+                let payload = serde_json::to_vec(&result).expect("auth result serializes");
+                let host_tag =
+                    compact_host_tag(key, matched, purpose, &transcript, client_tag, &payload);
+                CompactAuthOutcome::Session {
+                    client_id: id,
+                    host_tag,
+                    payload,
+                }
+            }
+            CompactPurpose::Enroll => {
+                let enrolled = CompactEnrolled {
+                    host: keys.paired_host(session.bind()),
+                    secret: keys.ai_secret().clone(),
+                };
+                let payload = serde_json::to_vec(&enrolled).expect("enrollment serializes");
+                let host_tag =
+                    compact_host_tag(key, matched, purpose, &transcript, client_tag, &payload);
+                CompactAuthOutcome::Enroll { host_tag, payload }
+            }
+        }
     }
 
     /// Revalidate an open instance against the current session and expire it
@@ -2254,16 +2752,45 @@ impl Engine {
                 "not an authenticated remote client",
             ));
         };
-        if session.is_stopped() {
-            return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
-        }
         if self.is_shutting_down() && !matches!(request, Request::Ping) {
             return Err(ErrorBody::new(
                 ErrorCode::ShuttingDown,
                 "core is shutting down",
             ));
         }
-        match request {
+        // `Open` may block on the serial port, so it authorizes under the gate
+        // and commits later; every other request completes its gated mutation
+        // here and performs no blocking I/O.
+        if let Request::Open(params) = request {
+            let gate = self.share_gate.read().expect("share gate");
+            if !self.remote_session_ok(client_id, &session) {
+                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+            }
+            let identity = match session.authorize(&params.port) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    let _ = self.revoke_path_everywhere_under_gate(&params.port, &session, true);
+                    drop(gate);
+                    return Err(Self::remote_denied());
+                }
+            };
+            drop(gate);
+            return self.open_with_identity(
+                client_id,
+                OpenParams {
+                    port: identity.canonical.clone(),
+                    ..params
+                },
+                Some(&identity),
+                Some(&session),
+            );
+        }
+
+        let gate = self.share_gate.read().expect("share gate");
+        if !self.remote_session_ok(client_id, &session) {
+            return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+        }
+        let result = match request {
             Request::Ping => Ok(ResponseData::Pong),
             Request::ListDevices => {
                 let mut devices = self.list_devices();
@@ -2271,7 +2798,9 @@ impl Engine {
                 devices.devices.retain(|device| match device.device_id {
                     // An open instance is visible only if it was authorized
                     // for sharing when it opened.
-                    Some(device_id) => self.revalidate_shared_instance(device_id, &session),
+                    Some(device_id) => {
+                        self.revalidate_shared_instance_under_gate(device_id, &session)
+                    }
                     None => {
                         if session.authorize(&device.path).is_ok() {
                             true
@@ -2282,50 +2811,60 @@ impl Engine {
                     }
                 });
                 for path in expired_paths {
-                    let _ = self.revoke_path_everywhere(&path, &session, true, false);
+                    let _ = self.revoke_path_everywhere_under_gate(&path, &session, true);
                 }
-                // Identity tokens are owner-only pinning data. A remote sees
-                // which checked devices it may use, never how many other nodes
-                // the host has pinned.
+                // Identity tokens are owner-only pinning data.
                 for device in &mut devices.devices {
                     device.identity = None;
                 }
                 Ok(ResponseData::Devices(devices))
             }
-            Request::Open(params) => {
-                let identity = match session.authorize(&params.port) {
-                    Ok(identity) => identity,
-                    Err(_) => {
-                        self.detach_remote_path(
-                            &params.port,
-                            &session,
-                            "device is no longer shared",
-                        );
-                        return Err(Self::remote_denied());
-                    }
-                };
-                self.open_with_identity(
-                    client_id,
-                    OpenParams {
-                        port: identity.canonical.clone(),
-                        ..params
-                    },
-                    Some(&identity),
-                    Some(&session),
-                )
-            }
             Request::Close(device) => {
-                self.authorize_remote_device(&session, device.device_id)?;
-                self.close_remote(client_id, device.device_id)
+                if self
+                    .authorize_remote_device_only(&session, device.device_id)
+                    .is_err()
+                {
+                    self.revalidate_shared_instance_under_gate(device.device_id, &session);
+                    Err(Self::remote_denied())
+                } else {
+                    match self.close_parts(client_id, device.device_id) {
+                        Ok((events, removed)) => {
+                            drop(gate);
+                            if let Some(device) = removed {
+                                // Remote close returns before the serial drain,
+                                // so the peer's slot is reusable at once.
+                                self.cleanup_devices_async(vec![device]);
+                            }
+                            self.emit(events);
+                            return Ok(ResponseData::Closed);
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
             }
             Request::Read(params) => {
-                self.authorize_remote_device(&session, params.device_id)?;
-                self.handle(client_id, Request::Read(params))
+                if self
+                    .authorize_remote_device_only(&session, params.device_id)
+                    .is_err()
+                {
+                    self.revalidate_shared_instance_under_gate(params.device_id, &session);
+                    Err(Self::remote_denied())
+                } else {
+                    self.handle(client_id, Request::Read(params))
+                }
             }
             Request::Status(device) => {
-                self.authorize_remote_device(&session, device.device_id)?;
-                self.handle(client_id, Request::Status(device))
+                if self
+                    .authorize_remote_device_only(&session, device.device_id)
+                    .is_err()
+                {
+                    self.revalidate_shared_instance_under_gate(device.device_id, &session);
+                    Err(Self::remote_denied())
+                } else {
+                    self.handle(client_id, Request::Status(device))
+                }
             }
+            Request::Open(_) => unreachable!("handled above"),
             Request::Write(_) => Err(ErrorBody::new(
                 ErrorCode::Internal,
                 "writes are authorized separately",
@@ -2336,6 +2875,7 @@ impl Engine {
             )),
             Request::ShareStart(_)
             | Request::ShareStop
+            | Request::ShareRotateKeys
             | Request::ShareCheck(_)
             | Request::ShareReplace(_)
             | Request::SharePrepare(_)
@@ -2348,7 +2888,9 @@ impl Engine {
                 ErrorCode::PermissionDenied,
                 "sharing is controlled only by the local owner",
             )),
-        }
+        };
+        drop(gate);
+        result
     }
 
     /// Validate a remote write's device before it is queued.
@@ -2367,7 +2909,7 @@ impl Engine {
                 "not an authenticated remote client",
             ));
         };
-        if session.is_stopped() {
+        if session.is_stopped() || !self.remote_session_ok(client_id, &session) {
             return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
         }
         if let Err(error) = self.authorize_remote_device_only(&session, params.device_id) {
@@ -2437,41 +2979,6 @@ impl Engine {
         ids
     }
 
-    fn detach_remote_path(&self, path: &str, session: &SharingSession, reason: &str) {
-        let _gate = self.share_gate.read().expect("share gate");
-        if session.is_stopped() {
-            return;
-        }
-        let target = identity_path(path);
-        let ids: Vec<u64> = self
-            .state
-            .lock()
-            .expect("state lock")
-            .devices
-            .iter()
-            .filter(|(_, device)| device.path == target || device.path == path)
-            .map(|(id, _)| *id)
-            .collect();
-        // A device may already have left the open map and still be draining.
-        {
-            let live = self.live_writes.lock().expect("live writes lock");
-            for (registered, epoch) in live.values() {
-                if *registered == target || *registered == path {
-                    epoch.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-        if ids.is_empty() {
-            return;
-        }
-        for id in &ids {
-            self.revalidate_shared_instance_under_gate(*id, session);
-        }
-        let removed = self.begin_detach_remote_clients(&ids, session, reason, true);
-        drop(_gate);
-        self.finish_devices(removed);
-    }
-
     fn remote_denied() -> ErrorBody {
         ErrorBody::new(
             ErrorCode::PermissionDenied,
@@ -2498,22 +3005,6 @@ impl Engine {
             .authorize(&path)
             .map(|_| ())
             .map_err(|_| Self::remote_denied())
-    }
-
-    fn authorize_remote_device(
-        &self,
-        session: &SharingSession,
-        device_id: u64,
-    ) -> Result<(), ErrorBody> {
-        match self.authorize_remote_device_only(session, device_id) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // A changed device revokes access and fails remote work now.
-                self.revalidate_shared_instance(device_id, session);
-                self.detach_remote_clients(&[device_id], session, "device is no longer shared");
-                Err(error)
-            }
-        }
     }
 
     /// Detach remote clients from these devices and fail their pending waits,
@@ -3027,12 +3518,28 @@ mod identity_tests {
             devices: Vec::new(),
             expected: Default::default(),
         };
-        let old = share::prepare(1, &params, Vec::new(), ShareLimits::default())
-            .expect("old session")
-            .session;
-        let replacement = share::prepare(1, &params, Vec::new(), ShareLimits::default())
-            .expect("replacement session")
-            .session;
+        let old = share::prepare(
+            1,
+            &params,
+            Vec::new(),
+            ShareLimits::default(),
+            CompactKeys::generate().expect("compact"),
+            SharingSession::fresh_auth(),
+            1,
+        )
+        .expect("old session")
+        .session;
+        let replacement = share::prepare(
+            1,
+            &params,
+            Vec::new(),
+            ShareLimits::default(),
+            CompactKeys::generate().expect("compact"),
+            SharingSession::fresh_auth(),
+            1,
+        )
+        .expect("replacement session")
+        .session;
         *engine.sharing.lock().expect("sharing lock") = Some(Arc::clone(&replacement));
 
         let old_id = engine.register_remote_client(
@@ -3040,12 +3547,14 @@ mod identity_tests {
             Arc::clone(&old),
             ClientKind::Human,
             Some("old".into()),
+            Some(1),
         );
         let replacement_id = engine.register_remote_client(
             unbounded().0,
             Arc::clone(&replacement),
             ClientKind::Human,
             Some("replacement".into()),
+            Some(1),
         );
         let identity = DeviceIdentity::capture("/dev/null").expect("device identity");
         let mut clients = BTreeMap::new();

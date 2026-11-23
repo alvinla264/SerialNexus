@@ -707,9 +707,11 @@ dependencies = [
  "base64",
  "libc",
  "nix 0.29.0",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
 ]
 

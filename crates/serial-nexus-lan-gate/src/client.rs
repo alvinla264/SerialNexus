@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serial_nexus_client::{
     save_peer, ClientError, PairingRole, RemoteClient, RemoteEndpoint, WaitSpec,
 };
-use serial_nexus_protocol::{PairingSecret, SharingKey};
+use serial_nexus_protocol::{CompactKey, PairingSecret, SharingKey};
 
 use crate::exchange::{
     acknowledgement_path, announcement_path, command_path, completion_path, ensure_private_dir,
@@ -65,7 +65,46 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     let human_key = parse_key(&announcement.human_key, PairingRole::Human)?;
     let ai_key = parse_key(&announcement.ai_key, PairingRole::Ai)?;
     let mut steps = Steps::new();
+    let compact_human_key = CompactKey::decode(&announcement.compact_human)
+        .map_err(|error| format!("invalid compact human key: {error}"))?;
+    let compact_ai_key = CompactKey::decode(&announcement.compact_ai)
+        .map_err(|error| format!("invalid compact AI key: {error}"))?;
 
+    // 0. Compact keys: a human session directly, and AI enrollment that
+    // returns the normal long AI credential, both across the real containers.
+    let _compact_human = steps.step(
+        "compact human key session",
+        (|| -> Result<RemoteClient, String> {
+            let client = RemoteClient::connect_compact(endpoint, &compact_human_key, STEP)
+                .map_err(|error| format!("compact human connect: {error}"))?;
+            if client.role() != PairingRole::Human {
+                return Err("the compact human key did not pair as human".to_string());
+            }
+            Ok(client)
+        })(),
+    )?;
+    steps.step(
+        "compact AI enrollment returns the long AI credential",
+        (|| -> Result<(), String> {
+            let enrolled = serial_nexus_client::enroll_compact_ai(endpoint, &compact_ai_key, STEP)
+                .map_err(|error| format!("compact enrollment: {error}"))?;
+            if enrolled.secret.role != PairingRole::Ai {
+                return Err("enrollment returned a non-AI credential".to_string());
+            }
+            if enrolled.secret.credential != ai_key.secret().credential {
+                return Err("enrollment returned a different AI credential".to_string());
+            }
+            if enrolled.host.host_cert_fingerprint_sha256
+                != human_key
+                    .paired_with(endpoint.socket_addr())
+                    .map_err(|e| e.to_string())?
+                    .host_cert_fingerprint_sha256
+            {
+                return Err("enrollment returned a different host pin".to_string());
+            }
+            Ok(())
+        })(),
+    )?;
     // 1. Real separate-container TLS, host authentication and role selection.
     let human = steps.step(
         "TLS host authentication and role from credential",
@@ -270,6 +309,25 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         })(),
     )?;
 
+    // 7a. A wrong compact key is refused without echoing it.
+    steps.step(
+        "wrong compact key refused",
+        (|| -> Result<(), String> {
+            let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
+            let error = match RemoteClient::connect_compact(endpoint, &wrong, STEP) {
+                Ok(_) => return Err("a wrong compact key was accepted".to_string()),
+                Err(error) => error.to_string(),
+            };
+            if !error.contains("authentication failed") {
+                return Err(format!("a wrong compact key failed differently: {error}"));
+            }
+            if error.contains(&wrong.encode()) {
+                return Err("the error echoed the compact key".to_string());
+            }
+            Ok(())
+        })(),
+    )?;
+
     // 8. A wrong pinned host certificate is refused.
     steps.step(
         "wrong host pin refused",
@@ -370,6 +428,30 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 .map_err(|error| format!("rotated MCP list_devices: {error}"))?;
             if listed.is_error || !listed.text.contains(&new_path) {
                 return Err("the rotated AI key did not reach the new session".to_string());
+            }
+
+            // Compact cooldown: five failed proofs pause only new compact
+            // pairing; the rotated long sessions above keep working.
+            let second_compact = CompactKey::decode(&second.compact_human)
+                .map_err(|error| format!("invalid rotated compact key: {error}"))?;
+            let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
+            let mut last = String::new();
+            for _ in 0..5 {
+                last = match RemoteClient::connect_compact(second_endpoint, &wrong, STEP) {
+                    Ok(_) => return Err("a wrong compact key was accepted".to_string()),
+                    Err(error) => error.to_string(),
+                };
+            }
+            if !last.contains("paused") {
+                return Err(format!("five failures did not pause: {last}"));
+            }
+            let paused = match RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
+            {
+                Ok(_) => return Err("compact pairing was not paused".to_string()),
+                Err(error) => error.to_string(),
+            };
+            if !paused.contains("paused") {
+                return Err(format!("the correct key was not paused: {paused}"));
             }
 
             // Attach the rotated MCP session, so the shutdown check later
@@ -1020,6 +1102,8 @@ mod tests {
             port: 0,
             human_key: String::new(),
             ai_key: String::new(),
+            compact_human: String::new(),
+            compact_ai: String::new(),
         };
         assert!(endpoint_of(&announcement).is_err());
         announcement.port = 7331;

@@ -11,7 +11,9 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+pub mod compact;
 pub mod share;
+pub use compact::*;
 pub use share::*;
 
 /// Version of the client/core protocol.
@@ -53,6 +55,8 @@ pub enum ProtocolError {
     BadBase64(String),
     #[error("empty message")]
     Empty,
+    #[error("compact frame after authentication")]
+    CompactAfterAuth,
 }
 
 /// Who a client is. The core uses this to decide whether writes need control.
@@ -132,6 +136,9 @@ pub enum Request {
     /// Stop sharing, disconnect every remote client and revoke credentials.
     /// Local owner only.
     ShareStop,
+    /// Rotate both compact keys, both long credentials and the TLS material,
+    /// disconnect every remote client and keep the listener. Local owner only.
+    ShareRotateKeys,
     /// Add detected devices to the owner's session allowlist. Local owner only.
     ShareCheck(ShareDevicesParams),
     /// Replace the whole allowlist atomically. Local owner only.

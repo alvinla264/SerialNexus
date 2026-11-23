@@ -162,10 +162,30 @@ LAN sharing and remote-client terms (the core contract is in
   human key and an MCP/AI key are distinct and cannot be used for the other
   role. A key is password-equivalent: memory-only in the receiving terminal,
   never logged or sent to a device, and stale keys fail once sharing restarts.
+- **Compact key**: a 22-character, case-sensitive base58 string holding exactly
+  128 bits of CSPRNG output. It is a pre-shared secret that authenticates a
+  mutual HMAC proof inside the existing TLS 1.3 connection, bound to that
+  connection's exporter. It is not a truncated long key. The Share page shows
+  one **compact human key** and one **compact MCP/AI key** by default; keys
+  appear only there and in the two pairing forms, never in notices or logs.
+- **Compact session**: a human compact key authorises a normal remote session
+  directly. **Compact enrollment** is the AI compact key's exchange, which
+  returns the session's normal long AI credential plus the paired host; it
+  grants no device access by itself.
 - **Human key** and **MCP/AI key**: the two sharing keys the **Share page**
   shows while sharing is active. The human key goes with the address and port
   into another terminal's **Connect form**; the AI key goes with them into the
-  **MCP pairing form**.
+  **MCP pairing form**. The default display is compact; the **Long format**
+  shows the `snx1` keys, whose CA and certificate pin independently
+  authenticate the host.
+- **Refresh keys**: the Share page's explicit, confirmed action that rotates
+  both compact keys, both long credentials and the TLS material, resets the
+  compact cooldown and disconnects every remote client while keeping the
+  listener, session id, checked devices and owner. Compact keys never expire on
+  a timer; they stop working on Refresh, Stop, owner loss or crash.
+- **Compact cooldown**: five failed compact proofs pause *new compact pairing*
+  for 60 seconds. It never disconnects existing clients and never affects long
+  keys; it survives an endpoint handover and is replaced on Refresh.
 - **Share page**: the owner-only right-pane view (`s`/`p` or the sidebar's
   Share button) with the address, port, device checklist and explicit Start and
   Stop buttons. Opening the page selects nothing on the network; Start with an
