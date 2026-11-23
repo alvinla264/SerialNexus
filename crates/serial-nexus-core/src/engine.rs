@@ -2652,8 +2652,12 @@ impl Engine {
     /// Revalidate an open instance against the current session and expire it
     /// if its node is no longer the authorized one.
     fn revalidate_shared_instance(&self, device_id: u64, session: &SharingSession) -> bool {
-        let _gate = self.share_gate.read().expect("share gate");
-        self.revalidate_shared_instance_under_gate(device_id, session)
+        let gate = self.share_gate.read().expect("share gate");
+        let result = self.revalidate_shared_instance_under_gate(device_id, session);
+        drop(gate);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
+        result
     }
 
     /// Revalidate while the caller already holds `share_gate` (read or write).
@@ -2756,7 +2760,8 @@ impl Engine {
                 );
                 let _ = event;
             }
-            session.clear_vacated(&path);
+            // Keep the vacated mark until the device is reopened: the
+            // deferred DeviceClosed event is filtered by it after the gate.
         }
         false
     }
@@ -2987,8 +2992,13 @@ impl Engine {
         if share_gate_held {
             self.revoke_path_everywhere_under_gate(path, session, revalidate_instances)
         } else {
-            let _gate = self.share_gate.read().expect("share gate");
-            self.revoke_path_everywhere_under_gate(path, session, revalidate_instances)
+            let gate = self.share_gate.read().expect("share gate");
+            let result =
+                self.revoke_path_everywhere_under_gate(path, session, revalidate_instances);
+            drop(gate);
+            self.flush_pending_events();
+            self.flush_pending_cleanup();
+            result
         }
     }
 
@@ -3070,6 +3080,8 @@ impl Engine {
         let removed = self.begin_detach_remote_clients(device_ids, session, reason, true);
         drop(gate);
         self.finish_devices(removed);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
     }
 
     /// Revoke and detach remote clients without waiting for serial I/O
