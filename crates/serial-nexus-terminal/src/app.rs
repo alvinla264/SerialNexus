@@ -2107,6 +2107,15 @@ impl App {
         if form.mode == FormMode::Key {
             if let Ok(compact) = CompactKey::decode(ascii_trim(&form.key)) {
                 let endpoint = RemoteEndpoint::with_scope(address, port, scope).canonical();
+                // Reuse a live connection only when the endpoint AND the key
+                // match; a same-key reconnect must not destroy sessions.
+                if let Some(link) = self.remotes.iter().find(|link| {
+                    link.endpoint == endpoint
+                        && link.client.is_connected()
+                        && link.client.matches_compact_pairing(endpoint, &compact)
+                }) {
+                    return Ok((link.id, format!("Remote {endpoint}")));
+                }
                 let remote_client =
                     RemoteClient::connect_compact(endpoint, &compact, Duration::from_secs(5))
                         .map_err(|error| format!("not connected: {error}"))?;

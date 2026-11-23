@@ -926,7 +926,7 @@ impl Engine {
                 return Err(Self::remote_denied());
             };
             if !self.remote_session_ok(client_id, session) {
-                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+                return Err(Self::remote_denied());
             }
         }
         let mut state = self.state.lock().expect("state lock");
@@ -1015,10 +1015,7 @@ impl Engine {
                 // Joins happen outside the gate.
                 drop(gate);
                 abort_prepared_open(device, quiescent);
-                return CommitOpen::Failed(ErrorBody::new(
-                    ErrorCode::ShuttingDown,
-                    "sharing stopped",
-                ));
+                return CommitOpen::Failed(Self::remote_denied());
             }
         }
         let mut state = self.state.lock().expect("state lock");
