@@ -388,8 +388,35 @@ pub struct CompactError {
     cx: CxError,
     pub v: u32,
     pub code: CompactErrorCode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_retry_after"
+    )]
     pub retry_after_seconds: Option<u64>,
+}
+
+fn deserialize_retry_after<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct RetryVisitor;
+    impl<'de> serde::de::Visitor<'de> for RetryVisitor {
+        type Value = Option<u64>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a positive retry hint, or no field at all")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Err(E::custom("retry_after_seconds must be a number, not null"))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Err(E::custom("retry_after_seconds must be a number, not null"))
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, inner: D2) -> Result<Self::Value, D2::Error> {
+            u64::deserialize(inner).map(Some)
+        }
+    }
+    deserializer.deserialize_option(RetryVisitor)
 }
 
 /// Authenticated enrollment payload: the normal session AI credential plus the
@@ -724,9 +751,10 @@ pub fn classify_remote_frame(body: &[u8]) -> Result<Option<CompactFrame>, Compac
     // for data, authorization or re-serialisation.
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        // A frame that is not JSON at all falls through to the legacy parser,
-        // which will also fail. It cannot be a compact frame.
-        Err(_) => return Ok(None),
+        // A parsing failure does not prove the frame lacks `cx`: serde_json
+        // can reject a number for `Value` while the permissive legacy parser
+        // skips it as an unknown field. Fail closed rather than fall back.
+        Err(_) => return Err(CompactFrameError),
     };
     let Some(object) = value.as_object() else {
         return Ok(None);
@@ -1144,6 +1172,26 @@ mod tests {
             client,
             compact_client_tag(&key, CompactRole::Human, CompactPurpose::Session, &other)
         );
+    }
+
+    #[test]
+    fn a_value_parse_failure_never_falls_back_to_legacy() {
+        // serde_json::Value rejects 1e400, while the permissive legacy parser
+        // can skip it as an unknown field. The dispatcher must fail closed.
+        let hybrid = br#"{"cx":"h","v":1,"credential":"x","protocol":1,"ignored":1e400}"#;
+        assert!(serde_json::from_slice::<serde_json::Value>(hybrid).is_err());
+        assert_eq!(classify_remote_frame(hybrid), Err(CompactFrameError));
+        assert!(serde_json::from_slice::<crate::RemoteAuth>(hybrid).is_ok());
+    }
+
+    #[test]
+    fn an_explicit_null_retry_field_is_not_a_valid_error_frame() {
+        let body = br#"{"cx":"e","v":1,"code":"refused","retry_after_seconds":null}"#;
+        assert_eq!(classify_remote_frame(body), Err(CompactFrameError));
+        let paused = br#"{"cx":"e","v":1,"code":"paused","retry_after_seconds":null}"#;
+        assert_eq!(classify_remote_frame(paused), Err(CompactFrameError));
+        let ok = br#"{"cx":"e","v":1,"code":"paused","retry_after_seconds":60}"#;
+        assert!(classify_remote_frame(ok).is_ok());
     }
 
     #[test]

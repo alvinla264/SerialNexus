@@ -933,7 +933,7 @@ pub fn spawn_io_quiescent(
         })
         .map_err(io::Error::other)?;
 
-    let writer = thread::Builder::new()
+    let writer = match thread::Builder::new()
         .name(format!("serial-write-{device_id}"))
         .spawn(move || {
             if writer_ready.recv().is_err() {
@@ -965,8 +965,18 @@ pub fn spawn_io_quiescent(
                     bytes: wrote,
                 });
             }
-        })
-        .map_err(io::Error::other)?;
+        }) {
+        Ok(writer) => writer,
+        Err(error) => {
+            // The reader exists but was never activated: release it and join
+            // it here, before returning, so it cannot keep the serial
+            // descriptor or collide with an immediate retry.
+            drop(reader_activate);
+            stop.store(true, Ordering::SeqCst);
+            let _ = reader.join();
+            return Err(io::Error::other(error));
+        }
+    };
 
     Ok(QuiescentIo {
         io: Some(IoThreads { reader, writer }),

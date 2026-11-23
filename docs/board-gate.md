@@ -96,26 +96,40 @@ hardware. On the coordinator's machine:
    Share button), set a concrete LAN address and port, check the board, and
    press the page's explicit `[ Start sharing ]`; opening the page must not
    start a listener. Confirm it shows the bound address, a **Human terminal
-   key** and a distinct **MCP/AI key**, both starting `snx1.`, plus visible
-   `[ Copy human key ]` and `[ Copy MCP/AI key ]` buttons. Activate the Advanced row and confirm
-   the older host fields (host name, `certificate SHA-256`, CA and two raw
-   credentials) are still shown; activate the Advanced row again. Keep sharing
-   on for the remote pairing and connection below.
+   key** and a distinct **MCP/AI key** in the default **Compact (22
+   characters)** format, plus visible `[ Copy human key ]`, `[ Copy MCP/AI
+   key ]`, `[ Show human key ]`, `[ Show MCP/AI key ]` and a separate
+   `[ Refresh keys ]` button. Select `[ Format: Long ]` and confirm the two
+   long `snx1.` keys and the same Copy/Show actions; select Compact again.
+   Activate the Advanced row and confirm the older host fields (host name,
+   `certificate SHA-256`, CA and two raw credentials) are still shown; activate
+   the Advanced row again. Keep sharing on for the remote pairing and connection
+   below.
 2. Start a second `serial-nexus-terminal` on another machine (or another
    user's session). `[ Connect ]`, type the host address and port, then paste
-   the whole **human key** in one action and press Enter. Confirm the board
-   appears under `Remote <address:port>`, open it and read real firmware
-   output. This proves the normal key path, strict role/host checks, TLS CA,
-   name and pin verification, and the selected-device ACL.
-3. After the successful connection, stop and restart sharing on the host. In
-   the second terminal, try the same old human key again: it must fail clearly
-   and must not print the key or fall back to an unverified connection. Obtain
-   the newly issued human key from the host and pair with it.
+   the whole **compact human key** in one action and press Enter. Confirm the
+   board appears under `Remote <address:port>`, open it and read real firmware
+   output. This proves the compact session path, the exporter-bound host proof,
+   strict role checks and the selected-device ACL. Repeat with the Long format
+   key to prove the independently authenticated long path still wins.
+3. With the remote attached, activate the host's `[ Refresh keys ]`, confirm,
+   and check that every remote client disconnects and the notice says the keys
+   were refreshed. In the second terminal, try the same old compact human key
+   again: it must fail clearly (`check the key and address`), must not print the
+   key and must not fall back to an unverified connection. Pair again with the
+   new compact key from the host. Refresh rotates both compact keys, both long
+   credentials and the TLS material while the listener, address and checked
+   board stay the same.
 4. In the host terminal's sidebar press `m`, enter the address, port and the
-   host's new **MCP/AI key**, and press Enter. Confirm the terminal says the
-   MCP pairing was saved and that `~/.config/serial-nexus/mcp-peers.json` is
-   mode `0600`. Press `m` again with the same endpoint and confirm that Enter
-   asks before replacing and Esc cancels without changing the file.
+   host's new **compact MCP/AI key**, and press Enter. Confirm the terminal
+   first says `Save this MCP/AI pairing …? Enter saves, Esc cancels` and that
+   `~/.config/serial-nexus/mcp-peers.json` does not yet exist. Press Enter and
+   confirm the terminal says the MCP pairing was saved, the file is mode `0600`,
+   and it contains only the normal long AI credential, CA and pin (never the
+   compact key). Press `m` again with the same endpoint and confirm that the
+   first Enter asks before replacing, Esc cancels without changing the file,
+   and the second Enter replaces it. Confirm that after a Refresh a new compact
+   AI enrollment is required because the old long credential is revoked.
 5. Keep that terminal (which owns the sharing session) running and run the
    terminal-written MCP gate from the same exact head:
 

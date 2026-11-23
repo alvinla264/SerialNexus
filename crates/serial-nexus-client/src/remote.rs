@@ -345,7 +345,7 @@ impl RemoteClient {
                 "the host did not authenticate this compact key as human".into(),
             ));
         }
-        let fingerprint = compact_fingerprint(endpoint);
+        let fingerprint = compact_fingerprint(endpoint, key);
         finish_connection(connection, tcp, decoder, auth, fingerprint, timeout)
     }
 
@@ -375,6 +375,11 @@ impl RemoteClient {
         secret: &PairingSecret,
     ) -> bool {
         self.inner.pairing_fingerprint == pairing_fingerprint(endpoint, paired, secret)
+    }
+
+    /// Whether this live compact connection used this exact endpoint and key.
+    pub fn matches_compact_pairing(&self, endpoint: RemoteEndpoint, key: &CompactKey) -> bool {
+        self.inner.pairing_fingerprint == compact_fingerprint(endpoint, key)
     }
 
     pub fn list_devices(&self) -> Result<DevicesResult, ClientError> {
@@ -741,10 +746,12 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-fn compact_fingerprint(endpoint: RemoteEndpoint) -> [u8; 32] {
+fn compact_fingerprint(endpoint: RemoteEndpoint, key: &CompactKey) -> [u8; 32] {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     context.update(b"SerialNexus compact fingerprint v1");
     context.update(endpoint.to_string().as_bytes());
+    // The key itself is never retained; only this one-way digest.
+    context.update(key.as_bytes());
     let digest = context.finish();
     let mut output = [0u8; 32];
     output.copy_from_slice(digest.as_ref());
@@ -807,13 +814,13 @@ fn read_compact_frame(
     deadline: Instant,
 ) -> Result<CompactFrame, ClientError> {
     let body = loop {
-        if let Some(body) = decoder.next_frame()? {
-            break body;
-        }
         if Instant::now() >= deadline {
             return Err(ClientError::Authentication(
                 "the host did not answer the compact exchange in time".into(),
             ));
+        }
+        if let Some(body) = decoder.next_frame()? {
+            break body;
         }
         match tlsio::pump(connection, tcp, decoder) {
             Ok(tlsio::TlsRead::Closed) => {

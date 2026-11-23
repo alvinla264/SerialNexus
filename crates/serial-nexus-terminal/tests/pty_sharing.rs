@@ -66,7 +66,9 @@ impl Fixture {
 fn row_with(tui: &TuiSession, needle: &str) -> u16 {
     (0..tui.rows())
         .find(|row| tui.row(*row).contains(needle))
-        .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{}", tui.text()))
+        .unwrap_or_else(|| {
+            panic!("{needle:?} is not on screen (contents omitted: it may hold pairing keys)")
+        })
 }
 
 /// Every complete key the TUI asked the terminal to copy, in order. Never
@@ -144,8 +146,7 @@ fn activate_share_button(tui: &mut TuiSession, needle: &str) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "could not select {needle:?} with arrows:\n{}",
-            tui.text()
+            "could not select {needle:?} with arrows (screen contents omitted: it may hold pairing keys)"
         );
         if !previous.is_empty() && selected == previous && !reached_edge {
             direction = if direction == KEY_DOWN {

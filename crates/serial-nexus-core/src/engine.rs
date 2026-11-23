@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -198,6 +200,79 @@ fn fit_lines(lines: Vec<HistoryLine>) -> (Vec<HistoryLine>, bool) {
 /// One instance serves every connection on one socket. All serial I/O threads
 /// feed [`DeviceEvent`]s here; one dispatcher thread serializes them, expires
 /// idle control and enforces the exit grace period.
+/// The sharing gate, with a debug-only same-thread re-entrancy assertion. A
+/// recursive read is never relied on to succeed (a waiting writer can make the
+/// platform lock deadlock); the panic names the required `_under_gate` fix.
+struct ShareGate {
+    inner: RwLock<()>,
+}
+
+thread_local! {
+    static GATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct GateRead<'a>(RwLockReadGuard<'a, ()>);
+struct GateWrite<'a>(RwLockWriteGuard<'a, ()>);
+
+impl Deref for GateRead<'_> {
+    type Target = ();
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Deref for GateWrite<'_> {
+    type Target = ();
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Drop for GateRead<'_> {
+    fn drop(&mut self) {
+        GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+impl Drop for GateWrite<'_> {
+    fn drop(&mut self) {
+        GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+impl ShareGate {
+    fn new() -> Self {
+        Self {
+            inner: RwLock::new(()),
+        }
+    }
+
+    fn read(&self) -> LockResult<GateRead<'_>> {
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(error) => return Err(std::sync::PoisonError::new(GateRead(error.into_inner()))),
+        };
+        #[cfg(debug_assertions)]
+        assert!(
+            GATE_DEPTH.with(|depth| depth.get()) == 0,
+            "recursive share_gate acquisition: use the _under_gate path"
+        );
+        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Ok(GateRead(guard))
+    }
+
+    fn write(&self) -> LockResult<GateWrite<'_>> {
+        let guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(error) => return Err(std::sync::PoisonError::new(GateWrite(error.into_inner()))),
+        };
+        #[cfg(debug_assertions)]
+        assert!(
+            GATE_DEPTH.with(|depth| depth.get()) == 0,
+            "recursive share_gate acquisition: use the _under_gate path"
+        );
+        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Ok(GateWrite(guard))
+    }
+}
+
 pub struct Engine {
     cfg: CoreConfig,
     socket: PathBuf,
@@ -216,7 +291,7 @@ pub struct Engine {
     sharing: Mutex<Option<Arc<SharingSession>>>,
     /// Serializes sharing stop/revocation with remote write admission, so no
     /// remote write can obtain a post-revocation epoch and execute after stop.
-    share_gate: RwLock<()>,
+    share_gate: ShareGate,
     /// Write generations of every device whose writer is still draining,
     /// keyed by device id with its canonical path. Kept until the I/O threads
     /// exit so revocation also reaches a device that already left the state.
@@ -281,7 +356,7 @@ impl Engine {
             shutdown_tx,
             shutting_down: AtomicBool::new(false),
             sharing: Mutex::new(None),
-            share_gate: RwLock::new(()),
+            share_gate: ShareGate::new(),
             live_writes: Mutex::new(HashMap::new()),
             detected_tokens: Mutex::new(HashMap::new()),
             next_engine_token: AtomicU64::new(1),
@@ -2572,8 +2647,10 @@ impl Engine {
         let keys = session.read_keys();
         let auth = keys.compact_auth();
         let purpose = hello.purpose;
-        let now = Instant::now();
         let mut auth = auth.lock().expect("compact auth lock");
+        // Sample the clock inside the dedicated critical section, so a thread
+        // suspended before acquisition cannot install an already-expired pause.
+        let now = Instant::now();
         if let Some(retry_after_seconds) = auth.pause_remaining(now) {
             return CompactAuthOutcome::Paused {
                 retry_after_seconds,
@@ -2759,14 +2836,7 @@ impl Engine {
                 // The device stays open for local clients, so only the remote
                 // clients that were attached get the closure. Sending it to
                 // everyone would look like an unplug locally.
-                let event = ServerMessage::Event {
-                    event: Event::DeviceClosed {
-                        device_id,
-                        path: path.clone(),
-                        reason: "device is no longer shared".into(),
-                    },
-                };
-                // Queue the closure too; the gated caller delivers it after
+                // Queue the closure; the gated caller delivers it after
                 // releasing the gate.
                 self.queue_remote_events(
                     session,
@@ -2776,7 +2846,6 @@ impl Engine {
                         reason: "device is no longer shared".into(),
                     }],
                 );
-                let _ = event;
             }
             // Keep the vacated mark until the device is reopened: the
             // deferred DeviceClosed event is filtered by it after the gate.
@@ -2817,6 +2886,9 @@ impl Engine {
         if let Request::Open(params) = request {
             let gate = self.share_gate.read().expect("share gate");
             if !self.remote_session_ok(client_id, &session) {
+                drop(gate);
+                self.flush_pending_events();
+                self.flush_pending_cleanup();
                 return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
             }
             let identity = match session.authorize(&params.port) {
@@ -2824,6 +2896,8 @@ impl Engine {
                 Err(_) => {
                     let _ = self.revoke_path_everywhere_under_gate(&params.port, &session, true);
                     drop(gate);
+                    self.flush_pending_events();
+                    self.flush_pending_cleanup();
                     return Err(Self::remote_denied());
                 }
             };
@@ -2849,6 +2923,9 @@ impl Engine {
         };
         let gate = self.share_gate.read().expect("share gate");
         if !self.remote_session_ok(client_id, &session) {
+            drop(gate);
+            self.flush_pending_events();
+            self.flush_pending_cleanup();
             return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
         }
         let result = match request {
@@ -2984,6 +3061,9 @@ impl Engine {
             ));
         };
         if session.is_stopped() || !self.remote_session_ok(client_id, &session) {
+            drop(gate);
+            self.flush_pending_events();
+            self.flush_pending_cleanup();
             return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
         }
         if let Err(error) = self.authorize_remote_device_only(&session, params.device_id) {
@@ -2992,6 +3072,8 @@ impl Engine {
             // handler could then mutate clients admitted by a later Refresh.
             self.revalidate_shared_instance_under_gate(params.device_id, &session);
             drop(gate);
+            self.flush_pending_events();
+            self.flush_pending_cleanup();
             let _ = error;
             return Err(Self::remote_denied());
         }
@@ -3534,9 +3616,12 @@ impl Engine {
                         .extend(devices);
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 // Keep ownership in the queue and retry on the next post-gate
                 // flush rather than joining or silently dropping it.
+                eprintln!(
+                    "serial-nexus-core: could not schedule device cleanup ({error}); it remains queued"
+                );
                 self.pending_cleanup
                     .lock()
                     .expect("pending cleanup")
@@ -3847,5 +3932,19 @@ mod identity_tests {
             !instance_is_expected(&path_text, &first, &first),
             "an unlinked node must not match"
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "recursive share_gate acquisition")]
+    fn recursive_share_gate_acquisition_is_refused() {
+        let (shutdown_tx, _shutdown_rx) = crossbeam_channel::unbounded();
+        let engine = Engine::new(CoreConfig::default(), PathBuf::new(), shutdown_tx);
+        let _outer = engine.share_gate.read().expect("outer");
+        let _inner = engine.share_gate.read().expect("inner must not be reached");
     }
 }

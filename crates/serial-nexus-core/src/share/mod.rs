@@ -1014,11 +1014,12 @@ fn read_auth_frame(
     deadline: Instant,
 ) -> Result<Vec<u8>, ()> {
     loop {
-        if let Some(body) = decoder.next_frame().map_err(|_| ())? {
-            return Ok(body);
-        }
+        // Check the one absolute deadline before consuming a buffered frame.
         if Instant::now() >= deadline || session.is_stopped() {
             return Err(());
+        }
+        if let Some(body) = decoder.next_frame().map_err(|_| ())? {
+            return Ok(body);
         }
         match tlsio::pump(connection, tcp, decoder) {
             Ok(tlsio::TlsRead::Closed) => return Err(()),
