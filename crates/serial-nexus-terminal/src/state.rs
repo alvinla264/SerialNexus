@@ -610,7 +610,11 @@ fn type_into(field: &mut String, strict: bool, ch: char) -> Result<(), &'static 
 /// must be printable ASCII and the result must fit the field. Nothing is
 /// dropped or truncated, so the key parser validates exactly what was pasted.
 fn paste_into(field: &mut String, strict: bool, text: &str) -> Result<(), &'static str> {
-    let trimmed = text.trim();
+    let trimmed = if strict {
+        text.trim_matches(|c: char| c.is_ascii_whitespace())
+    } else {
+        text.trim()
+    };
     if strict && !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(
             "the pasted sharing key contains a space, line break or non-ASCII character; paste it again unchanged",
@@ -1411,6 +1415,17 @@ impl AppState {
         rows.get(self.share_row.min(rows.len().saturating_sub(1)))
             .copied()
             .unwrap_or(ShareRow::Address)
+    }
+
+    /// Select a semantic Share row after the row set changes.
+    pub fn select_share_row(&mut self, row: ShareRow) {
+        if let Some(index) = self
+            .share_rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+        {
+            self.share_row = index;
+        }
     }
 
     pub fn move_share_row(&mut self, delta: i32) {

@@ -1279,6 +1279,42 @@ mod tests {
             "a quiescent worker performed serial I/O before activation"
         );
         let threads = io.activate().expect("activate");
+        // Both workers must make observable progress after activation.
+        master.write_all(b"after\n").expect("master write after");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_data = false;
+        while std::time::Instant::now() < deadline && !saw_data {
+            match got.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(DeviceEvent::Data { bytes, .. })
+                    if bytes
+                        == b"after
+" =>
+                {
+                    saw_data = true
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_data, "the reader did not start after activation");
+        write_tx
+            .send(WriteCommand {
+                device_id: 7,
+                remote: false,
+                epoch: 0,
+                bytes: b"ping".to_vec(),
+            })
+            .expect("queue write");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_written = false;
+        while std::time::Instant::now() < deadline && !saw_written {
+            match got.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(DeviceEvent::Written { bytes: 4, .. }) => saw_written = true,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_written, "the writer did not start after activation");
         drop(write_tx);
         stop.store(true, Ordering::SeqCst);
         threads.join();

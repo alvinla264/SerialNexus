@@ -22,6 +22,12 @@ use crate::render::{
     ConnectHit, Hit, SettingsHit,
 };
 use crate::settings::{SettingsStore, TerminalSettings};
+/// Trim only ASCII surrounding whitespace, as the compact-key contract
+/// requires; a non-ASCII space is not silently removed.
+fn ascii_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
 use crate::state::{
     short_holder, AppState, ClipboardCopy, ConnectForm, DeviceEntry, EndpointId, Focus, FormMode,
     McpPairForm, Notice, SessionKey, SidebarButton, View, LOCAL_ENDPOINT,
@@ -1321,7 +1327,7 @@ impl App {
             RemoteEndpoint::parse_address(form.address.trim()).map_err(McpSave::Failed)?;
         let port = parse_port(&form.port).map_err(McpSave::Failed)?;
         let socket = ShareBind::with_scope(address, port, scope).socket_addr();
-        let text = form.key.trim();
+        let text = ascii_trim(&form.key);
         let (endpoint, paired, secret) = if let Ok(compact) = CompactKey::decode(text) {
             let endpoint = RemoteEndpoint::with_scope(address, port, scope).canonical();
             // Reuse the verified enrollment while the key is unchanged, so
@@ -1635,6 +1641,10 @@ impl App {
         if self.state.share_confirm != Some(crate::state::ShareConfirm::Refresh) {
             self.state.share_confirm = Some(crate::state::ShareConfirm::Refresh);
             self.state.share_error = None;
+            // Selecting a confirmation inserts the Cancel row before the key
+            // actions; keep the semantic row selected, not its old index.
+            self.state
+                .select_share_row(crate::state::ShareRow::RefreshKeys);
             return;
         }
         self.state.share_confirm = None;
@@ -1655,12 +1665,21 @@ impl App {
                         | serial_nexus_client::ClientError::Io(_)
                 );
                 if uncertain {
-                    let _ = self.client.stop_sharing();
+                    // Do not claim the listener stopped unless Stop succeeded.
+                    let stopped = self.client.stop_sharing().is_ok();
+                    if !stopped {
+                        // Close the owner connection: owner-loss revocation is
+                        // the fail-closed path that stops the session.
+                        self.client.shutdown_transport();
+                    }
                     self.state.sharing.clear_session();
-                    self.state.share_error = Some(
+                    self.state.share_error = Some(if stopped {
                         "the refresh outcome is unknown, so sharing was stopped; start again for fresh keys"
-                            .to_string(),
-                    );
+                            .to_string()
+                    } else {
+                        "the refresh outcome is unknown and stopping sharing could not be confirmed; the owner connection was closed to revoke it"
+                            .to_string()
+                    });
                 } else {
                     self.state.share_error = Some(format!("keys not refreshed: {error}"));
                     self.sync_share_status();
@@ -2086,7 +2105,7 @@ impl App {
         let (address, scope) = RemoteEndpoint::parse_address(form.address.trim())?;
         let port = parse_port(&form.port)?;
         if form.mode == FormMode::Key {
-            if let Ok(compact) = CompactKey::decode(form.key.trim()) {
+            if let Ok(compact) = CompactKey::decode(ascii_trim(&form.key)) {
                 let endpoint = RemoteEndpoint::with_scope(address, port, scope).canonical();
                 let remote_client =
                     RemoteClient::connect_compact(endpoint, &compact, Duration::from_secs(5))
@@ -2109,7 +2128,7 @@ impl App {
         }
         let (paired, secret) = match form.mode {
             FormMode::Key => {
-                let key = SharingKey::parse_for(form.key.trim(), PairingRole::Human)
+                let key = SharingKey::parse_for(ascii_trim(&form.key), PairingRole::Human)
                     .map_err(|error| format!("sharing key: {error}"))?;
                 let socket = ShareBind::with_scope(address, port, scope).socket_addr();
                 let paired = key.paired_with(socket).map_err(|_| {

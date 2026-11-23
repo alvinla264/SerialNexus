@@ -922,10 +922,13 @@ impl Engine {
         let gate = self.share_gate.read().expect("share gate");
         if remote {
             let Some(session) = session else {
+                drop(gate);
                 abort_prepared_open(device, quiescent);
                 return CommitOpen::Failed(Self::remote_denied());
             };
             if !self.remote_session_ok(client_id, session) {
+                // Joins happen outside the gate.
+                drop(gate);
                 abort_prepared_open(device, quiescent);
                 return CommitOpen::Failed(ErrorBody::new(
                     ErrorCode::ShuttingDown,
@@ -1187,17 +1190,23 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
-        self.begin_write_with_share_gate(client_id, params, false)
+        self.begin_write_with_share_gate(client_id, params)
     }
 
     fn begin_write_with_share_gate(
         &self,
         client_id: u64,
         params: WriteParams,
-        share_gate_held: bool,
     ) -> Result<WriteStart, ErrorBody> {
+        let gate = self.share_gate.read().expect("share gate");
         let (kind, _name) = self.identity(client_id);
-        let remote = self.remote_scope(client_id).is_some();
+        let session = self.remote_scope(client_id);
+        let remote = session.is_some();
+        if let Some(session) = &session {
+            if !self.remote_session_ok(client_id, session) {
+                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+            }
+        }
         let data = decode_bytes(&params.data_b64)
             .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
         let bytes_written = data.len();
@@ -1317,7 +1326,10 @@ impl Engine {
         let device_id = params.device_id;
         let event = Event::write(device_id, source, &data);
         drop(state);
-        self.emit_with_share_gate(vec![event], share_gate_held);
+        drop(gate);
+        // Never emit while holding the gate: a slow local client could block
+        // a queued Refresh/stop.
+        self.emit(vec![event]);
 
         match pending {
             None => Ok(WriteStart::Done(WriteResult {
@@ -2942,7 +2954,9 @@ impl Engine {
             let _ = error;
             return Err(Self::remote_denied());
         }
-        self.begin_write_with_share_gate(client_id, params, true)
+        drop(gate);
+        // The queue's own gated admission re-checks the session/epoch.
+        self.begin_write_with_share_gate(client_id, params)
     }
 
     fn revoke_path_everywhere(

@@ -228,12 +228,14 @@ fn endpoint_handover_keeps_compact_keys_and_cooldown_while_long_keys_rotate() {
         .expect("prepare");
     let handed = owner.commit_share_rebind(prepared.token).expect("commit");
     wait_disconnected(&client);
-    assert_eq!(
-        handed.compact_human.encode(),
-        info.compact_human.encode(),
-        "compact keys survive handover"
+    assert!(
+        handed.compact_human.encode() == info.compact_human.encode(),
+        "the human compact key survives handover"
     );
-    assert_eq!(handed.compact_ai.encode(), info.compact_ai.encode());
+    assert!(
+        handed.compact_ai.encode() == info.compact_ai.encode(),
+        "the AI compact key survives handover"
+    );
     assert!(
         handed.human.credential != info.human.credential,
         "handover must rotate the human long credential"
@@ -492,43 +494,40 @@ fn a_tls_terminating_relay_cannot_translate_the_compact_proof() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("relay bind");
     let relay_addr = listener.local_addr().expect("relay addr");
     let host_addr = info.host.address;
-    let _relay = std::thread::spawn(move || {
-        let Ok((client_tcp, _)) = listener.accept() else {
-            return;
-        };
-        let down = rustls::ServerConnection::new(server_config).expect("server");
-        let mut client_side = rustls::StreamOwned::new(down, client_tcp);
-        let up = match rustls::ClientConnection::new(
-            client_config,
-            ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into()),
-        ) {
-            Ok(up) => up,
-            Err(_) => return,
-        };
-        let Ok(host_tcp) = std::net::TcpStream::connect(host_addr) else {
-            return;
-        };
-        let mut host_side = rustls::StreamOwned::new(up, host_tcp);
-        // The exchange is a strict two-round-trip ping-pong; forward frames
-        // verbatim without translating tags. The host's exporter differs from
-        // the client's, so the forwarded proof must fail.
-        for _ in 0..2 {
-            let Ok(frame) = read_wire_frame(&mut client_side) else {
-                return;
-            };
-            if write_wire_frame(&mut host_side, &frame).is_err() {
-                return;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let relay = std::thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            let (client_tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+            let down = rustls::ServerConnection::new(server_config).map_err(|e| e.to_string())?;
+            let mut client_side = rustls::StreamOwned::new(down, client_tcp);
+            let up = rustls::ClientConnection::new(
+                client_config,
+                ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into()),
+            )
+            .map_err(|e| e.to_string())?;
+            let host_tcp = std::net::TcpStream::connect(host_addr).map_err(|e| e.to_string())?;
+            let mut host_side = rustls::StreamOwned::new(up, host_tcp);
+            // hello -> challenge
+            let hello = read_wire_frame(&mut client_side).map_err(|e| e.to_string())?;
+            write_wire_frame(&mut host_side, &hello).map_err(|e| e.to_string())?;
+            let challenge = read_wire_frame(&mut host_side).map_err(|e| e.to_string())?;
+            write_wire_frame(&mut client_side, &challenge).map_err(|e| e.to_string())?;
+            // confirm -> the real host must refuse the forwarded proof.
+            let confirm = read_wire_frame(&mut client_side).map_err(|e| e.to_string())?;
+            write_wire_frame(&mut host_side, &confirm).map_err(|e| e.to_string())?;
+            let refusal = read_wire_frame(&mut host_side).map_err(|e| e.to_string())?;
+            let refusal_marker = b"\"cx\":\"e";
+            if !refusal
+                .windows(refusal_marker.len())
+                .any(|window| window == refusal_marker)
+            {
+                return Err("the real host did not refuse the relayed proof".to_string());
             }
-            let Ok(frame) = read_wire_frame(&mut host_side) else {
-                return;
-            };
-            if write_wire_frame(&mut client_side, &frame).is_err() {
-                return;
-            }
-        }
-        let _ = client_side.sock.shutdown(std::net::Shutdown::Both);
+            write_wire_frame(&mut client_side, &refusal).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        let _ = tx.send(result);
     });
-
     let endpoint =
         RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), relay_addr.port());
     let error =
@@ -539,6 +538,14 @@ fn a_tls_terminating_relay_cannot_translate_the_compact_proof() {
         error.contains("authentication") || error.contains("host"),
         "the relay failed for an unexpected reason: {error}"
     );
+    let relay_outcome = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the relay must finish");
+    assert!(
+        relay_outcome.is_ok(),
+        "relay infrastructure or host refusal failed: {relay_outcome:?}"
+    );
+    relay.join().expect("relay thread");
     owner.stop_sharing().expect("stop");
 }
 

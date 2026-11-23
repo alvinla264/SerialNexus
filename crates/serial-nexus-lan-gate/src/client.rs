@@ -83,9 +83,9 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             Ok(client)
         })(),
     )?;
-    steps.step(
+    let enrolled_ai = steps.step(
         "compact AI enrollment returns the long AI credential",
-        (|| -> Result<(), String> {
+        (|| -> Result<serial_nexus_protocol::CompactEnrolled, String> {
             let enrolled = serial_nexus_client::enroll_compact_ai(endpoint, &compact_ai_key, STEP)
                 .map_err(|error| format!("compact enrollment: {error}"))?;
             if enrolled.secret.role != PairingRole::Ai {
@@ -102,7 +102,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             {
                 return Err("enrollment returned a different host pin".to_string());
             }
-            Ok(())
+            Ok(enrolled)
         })(),
     )?;
     // 1. Real separate-container TLS, host authentication and role selection.
@@ -185,7 +185,9 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     wait_for_path(&work.join("gateway.sock"), Duration::from_secs(60))?;
 
     let peers = work.join("peers.json");
-    write_peer(&peers, endpoint, &ai_key)?;
+    // The MCP path must actually use the enrolled host and secret, not an
+    // independently copied long key, so bad enrollment material cannot hide.
+    write_enrolled_peer(&peers, endpoint, &enrolled_ai)?;
     let mut mcp = spawn_mcp(binaries, &work, &peers)?;
     mcp.initialize()?;
 
@@ -845,6 +847,22 @@ fn read_until_contains(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn write_enrolled_peer(
+    path: &Path,
+    endpoint: RemoteEndpoint,
+    enrolled: &serial_nexus_protocol::CompactEnrolled,
+) -> Result<(), String> {
+    let paired = serial_nexus_protocol::PairedHost {
+        address: endpoint.socket_addr(),
+        host_name: enrolled.host.host_name.clone(),
+        ca_cert_der_b64: enrolled.host.ca_cert_der_b64.clone(),
+        host_cert_fingerprint_sha256: enrolled.host.host_cert_fingerprint_sha256.clone(),
+    };
+    save_peer(path, endpoint, paired, enrolled.secret.clone(), true)
+        .map(|_| ())
+        .map_err(|error| format!("cannot write the MCP pairing file: {error}"))
 }
 
 fn write_peer(path: &Path, endpoint: RemoteEndpoint, key: &SharingKey) -> Result<(), String> {
