@@ -240,7 +240,7 @@ pub struct Engine {
     pending_cleanup: Mutex<Vec<Device>>,
     /// Remote-only events produced inside a gated commit; delivered to the
     /// members of that session after the gate drops (never local clients).
-    pending_remote_events: Mutex<Vec<(String, Event)>>,
+    pending_remote_events: Mutex<Vec<(String, bool, Event)>>,
 }
 
 struct PreparedShare {
@@ -2054,6 +2054,7 @@ impl Engine {
     /// owner. All fallible generation happens before the write gate.
     fn rotate_shared_keys(&self, client_id: u64) -> Result<ResponseData, ErrorBody> {
         let session = self.active_owner_session(client_id)?;
+        let expected_epoch = session.epoch();
         let compact = CompactKeys::generate().map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Internal,
@@ -2074,6 +2075,14 @@ impl Engine {
             )
         })?;
         let gate = self.share_gate.write().expect("share gate");
+        // The session must still be the active one at commit; a handover or a
+        // concurrent rotate during generation invalidates this request.
+        if !self.is_active_session(&session) || session.epoch() != expected_epoch {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the sharing session changed; refresh again",
+            ));
+        }
         // Read the current epoch and bump it in the same critical section that
         // installs the new material.
         keys.epoch = session.epoch() + 1;
@@ -3187,7 +3196,7 @@ impl Engine {
                 }
             }
         }
-        self.queue_remote_events(session, events);
+        self.queue_detach_events(session, events);
         removed
     }
 
@@ -3519,10 +3528,20 @@ impl Engine {
         match spawned {
             Ok(_) => {
                 if let Err(crossbeam_channel::SendError(devices)) = tx.send(devices) {
-                    abandon_devices(devices);
+                    self.pending_cleanup
+                        .lock()
+                        .expect("pending cleanup")
+                        .extend(devices);
                 }
             }
-            Err(_) => abandon_devices(devices),
+            Err(_) => {
+                // Keep ownership in the queue and retry on the next post-gate
+                // flush rather than joining or silently dropping it.
+                self.pending_cleanup
+                    .lock()
+                    .expect("pending cleanup")
+                    .extend(devices);
+            }
         }
     }
 
@@ -3535,7 +3554,20 @@ impl Engine {
         self.pending_remote_events
             .lock()
             .expect("pending remote events")
-            .extend(events.into_iter().map(|event| (id.clone(), event)));
+            .extend(events.into_iter().map(|event| (id.clone(), false, event)));
+    }
+
+    /// Queue detach lifecycle events: remote members of this session, and the
+    /// local clients that would have received them from a direct emit.
+    fn queue_detach_events(&self, session: &SharingSession, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let id = session.id().to_string();
+        self.pending_remote_events
+            .lock()
+            .expect("pending remote events")
+            .extend(events.into_iter().map(|event| (id.clone(), true, event)));
     }
 
     /// Deliver remote-only queued events, outside the gate. Local clients never
@@ -3547,7 +3579,23 @@ impl Engine {
                 .lock()
                 .expect("pending remote events"),
         );
-        for (session_id, event) in queued {
+        for (session_id, notify_local, event) in queued {
+            if notify_local {
+                let local: Vec<Sender<ServerMessage>> = self
+                    .clients
+                    .lock()
+                    .expect("clients lock")
+                    .values()
+                    .filter(|record| record.remote.is_none())
+                    .map(|record| record.tx.clone())
+                    .collect();
+                let message = ServerMessage::Event {
+                    event: event.clone(),
+                };
+                for tx in local {
+                    let _ = tx.send(message.clone());
+                }
+            }
             let targets: Vec<(Arc<SharingSession>, Sender<ServerMessage>)> = self
                 .clients
                 .lock()
@@ -3603,16 +3651,6 @@ impl Drop for DeviceCleanup {
                 .expect("live writes lock")
                 .remove(&self.id);
         }
-    }
-}
-
-/// Stop workers without joining them (used only when a cleanup thread cannot
-/// be created). Dropping the handles detaches the threads; they observe stop
-/// and exit without blocking the caller or any share gate.
-fn abandon_devices(devices: Vec<Device>) {
-    for mut device in devices {
-        device.write_tx = None;
-        device.stop.store(true, Ordering::SeqCst);
     }
 }
 
