@@ -624,6 +624,12 @@ impl CompactEnrolled {
         if ca.is_empty() {
             return Err(CompactFrameError);
         }
+        // The CA must be usable as a trust anchor, not merely non-empty DER:
+        // parse it before the terminal ever offers to save the entry.
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ca))
+            .map_err(|_| CompactFrameError)?;
         let pin = &self.host.host_cert_fingerprint_sha256;
         if pin.len() != 64
             || !pin

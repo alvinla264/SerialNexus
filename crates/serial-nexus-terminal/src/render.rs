@@ -1160,7 +1160,7 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     );
     lines.push(String::new());
     lines.push(
-        "Compact keys expire only on Refresh keys or Stop sharing, not on a timer. Any holder of a compact key can impersonate this host to another holder of the same key (a compact key is a shared secret, not a host identity). An AI compact enrollment saved by someone else keeps working after this host refreshes or stops until that person deletes it. Use the Long format for an independently authenticated host."
+        "Compact keys expire only on Refresh keys or Stop sharing, not on a timer. Any holder of a compact key can impersonate this host to another holder of the same key (a compact key is a shared secret, not a host identity). A legitimate AI enrollment works only until this host's next Refresh or Stop. If someone else enrolls you to a rogue host, that saved trust keeps working after this host refreshes or stops until you delete it. Use the Long format for an independently authenticated host."
             .to_string(),
     );
     lines.push(

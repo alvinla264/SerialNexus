@@ -1239,4 +1239,48 @@ mod tests {
             "a rejected open must not reconfigure the device"
         );
     }
+
+    #[test]
+    fn quiescent_workers_perform_no_io_before_activation() {
+        use nix::pty::openpty;
+        use std::io::Write as _;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicU64;
+
+        let pty = openpty(None, None).expect("pty");
+        let mut master: std::fs::File = pty.master.into();
+        let slave: std::fs::File = pty.slave.into();
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))
+            .expect("path")
+            .to_string_lossy()
+            .into_owned();
+        let opened = open_serial(&path, 115_200).expect("open");
+        let write_port = opened.port.try_clone().expect("clone");
+        let (write_tx, write_rx) = crossbeam_channel::unbounded();
+        let (events, got) = crossbeam_channel::unbounded();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut io = spawn_io_quiescent(
+            7,
+            &path,
+            opened.port,
+            write_port,
+            write_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&stop),
+            events,
+        )
+        .expect("quiescent");
+        // A line written before activation must not be consumed.
+        master.write_all(b"before\n").expect("master write");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            got.try_recv().is_err(),
+            "a quiescent worker performed serial I/O before activation"
+        );
+        let threads = io.activate().expect("activate");
+        drop(write_tx);
+        stop.store(true, Ordering::SeqCst);
+        threads.join();
+    }
 }

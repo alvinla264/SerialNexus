@@ -342,9 +342,10 @@ fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() 
         copied.iter().all(|key| key.len() > 300),
         "a copied key is the complete string, not a wrapped fragment"
     );
-    assert_ne!(
-        copied.iter().find(|key| key.starts_with("snx1.human.")),
-        copied.iter().find(|key| key.starts_with("snx1.ai."))
+    assert!(
+        copied.iter().find(|key| key.starts_with("snx1.human."))
+            != copied.iter().find(|key| key.starts_with("snx1.ai.")),
+        "the human and AI keys are distinct"
     );
 
     // When the terminal ignores OSC 52, `v` shows the complete key as one
@@ -763,7 +764,7 @@ fn the_share_page_shows_compact_keys_copies_them_and_refreshes_after_confirmatio
     let ai = compact[1].clone();
     assert_eq!(human.len(), 22, "Copy gives the exact 22 characters");
     assert_eq!(ai.len(), 22);
-    assert_ne!(human, ai);
+    assert!(human != ai, "the two compact keys are distinct");
     assert!(
         human
             .bytes()
@@ -792,7 +793,7 @@ fn the_share_page_shows_compact_keys_copies_them_and_refreshes_after_confirmatio
     loop {
         let after = copied_keys(&tui.raw_transcript()[before..]);
         if let Some(key) = after.first() {
-            assert_ne!(key, &human, "Refresh rotated the human compact key");
+            assert!(key != &human, "Refresh rotated the human compact key");
             assert_eq!(key.len(), 22);
             break;
         }

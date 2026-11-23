@@ -396,8 +396,13 @@ fn the_mcp_pairing_form_adds_replaces_and_preserves_entries_and_never_connects()
     terminal.app.state.mcp_pair.as_mut().expect("form").key = ai_key(&host.info);
     terminal.app.submit_mcp_pair();
     assert!(
+        terminal.app.state.mcp_pair.is_some(),
+        "the first Enter asks before adding"
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(
         terminal.app.state.mcp_pair.is_none(),
-        "a saved pairing closes the form"
+        "confirming closes the form"
     );
     assert!(!terminal.app.state.sharing.active, "sharing stays off");
     assert!(
@@ -517,6 +522,7 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
         &ai_key(&host.info),
     );
     terminal.app.submit_mcp_pair();
+    terminal.app.submit_mcp_pair();
     let error = terminal.mcp_error();
     assert!(!error.is_empty());
     assert_no_secret_in(&error, &host.info);
@@ -532,6 +538,7 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
         host.info.host.address.port(),
         &ai_key(&host.info),
     );
+    terminal.app.submit_mcp_pair();
     terminal.app.submit_mcp_pair();
     assert!(terminal.app.state.mcp_pair.is_none(), "saved");
     let kept = locked.path().join("kept.json");

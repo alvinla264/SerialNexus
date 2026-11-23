@@ -209,8 +209,10 @@ LAN sharing and remote-client terms (the core contract is in
   trusted.
 - **MCP pairing form**: the terminal's explicit action (`m` in the sidebar) to
   save an endpoint's address, port and AI key into the owner-only **pairing
-  file**. It never connects, requests control or changes sharing, and replacing
-  an existing endpoint asks first.
+  file**. A long `snx1` AI key only saves (after explicit consent); a compact AI
+  key first performs the user-initiated **compact enrollment** network exchange,
+  then asks before saving. It never requests control or changes sharing, and a
+  new or replacing entry asks first.
 - **Endpoint**: one connected host. `Local` is this machine's core; each
   connected remote host is a separate endpoint with its own transport and
   grouping heading. A **session key** is an endpoint plus that host's device

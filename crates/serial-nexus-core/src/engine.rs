@@ -382,7 +382,10 @@ impl Engine {
     /// events and device resources for the caller to finish after any gate.
     fn detach_client_parts(&self, client_id: u64) -> Option<ClientParts> {
         let mut clients = self.clients.lock().expect("clients lock");
-        clients.remove(&client_id)?;
+        let record = clients.remove(&client_id)?;
+        // Capture the remote session from the removed record; never lock
+        // `sharing` here (handover already holds it and it is non-reentrant).
+        let session = record.remote.clone();
         let mut events = Vec::new();
         let mut removed = Vec::new();
         let mut state = self.state.lock().expect("state lock");
@@ -436,7 +439,6 @@ impl Engine {
                 device.clients.is_empty()
             };
             if empty {
-                let session = self.sharing_session();
                 if let Some(device) = take_device_locked(
                     &mut state,
                     device_id,
@@ -656,7 +658,7 @@ impl Engine {
     }
 
     fn open(&self, client_id: u64, params: OpenParams) -> Result<ResponseData, ErrorBody> {
-        self.open_with_identity(client_id, params, None, None)
+        self.open_with_identity(client_id, params, None, None, false)
     }
 
     fn path_prepare_lock(&self, port: &str) -> Arc<Mutex<()>> {
@@ -678,9 +680,9 @@ impl Engine {
         params: OpenParams,
         expected: Option<&DeviceIdentity>,
         session: Option<&Arc<SharingSession>>,
+        remote: bool,
     ) -> Result<ResponseData, ErrorBody> {
         let (kind, name) = self.identity(client_id);
-        let remote = self.remote_scope(client_id).is_some();
         // A local open also clears a previous instance's closure mark; the
         // session is needed for that even when no identity check is involved.
         let session = session.cloned().or_else(|| self.sharing_session());
@@ -2783,9 +2785,17 @@ impl Engine {
                 },
                 Some(&identity),
                 Some(&session),
+                true,
             );
         }
 
+        // Device discovery is preparation: do it before taking the gate, so a
+        // filesystem walk cannot delay a queued Refresh/stop.
+        let mut discovered = if matches!(&request, Request::ListDevices) {
+            Some(self.list_devices())
+        } else {
+            None
+        };
         let gate = self.share_gate.read().expect("share gate");
         if !self.remote_session_ok(client_id, &session) {
             return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
@@ -2793,7 +2803,7 @@ impl Engine {
         let result = match request {
             Request::Ping => Ok(ResponseData::Pong),
             Request::ListDevices => {
-                let mut devices = self.list_devices();
+                let mut devices = discovered.take().expect("discovery prepared");
                 let mut expired_paths = Vec::new();
                 devices.devices.retain(|device| match device.device_id {
                     // An open instance is visible only if it was authorized
@@ -2832,8 +2842,19 @@ impl Engine {
                             drop(gate);
                             if let Some(device) = removed {
                                 // Remote close returns before the serial drain,
-                                // so the peer's slot is reusable at once.
-                                self.cleanup_devices_async(vec![device]);
+                                // so the peer's slot is reusable at once. Keep
+                                // the write-generation registration until the
+                                // drain actually finishes, so a concurrent
+                                // Refresh/stop can still revoke queued work.
+                                let id = device.id;
+                                let cleanup = DeviceCleanup {
+                                    device: Some(device),
+                                    engine: Arc::clone(self),
+                                    id,
+                                };
+                                let _ = std::thread::Builder::new()
+                                    .name(format!("serial-cleanup-{id}"))
+                                    .spawn(move || drop(cleanup));
                             }
                             self.emit(events);
                             return Ok(ResponseData::Closed);

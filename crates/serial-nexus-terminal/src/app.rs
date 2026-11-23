@@ -1300,16 +1300,9 @@ impl App {
                 )));
             }
             Err(McpSave::NeedsConfirmation) => {
-                form.error = Some(if form.enrollment.is_some() {
-                    format!(
-                        "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
-                        form.address.trim(),
-                        form.port.trim()
-                    )
-                } else {
-                    "this endpoint is already paired; press Enter again to replace it, or Esc to cancel"
-                        .to_string()
-                });
+                form.error = Some(form.pending_prompt.clone().unwrap_or_else(|| {
+                    "press Enter again to save this pairing, or Esc to cancel".to_string()
+                }));
                 form.confirm_replace = true;
                 self.state.mcp_pair = Some(form);
             }
@@ -1359,10 +1352,6 @@ impl App {
                     enrolled
                 }
             };
-            // Explicit consent for both a new and a replacing entry.
-            if !form.confirm_replace {
-                return Err(McpSave::NeedsConfirmation);
-            }
             let paired = PairedHost {
                 address: socket,
                 host_name: enrolled.host.host_name.clone(),
@@ -1392,18 +1381,28 @@ impl App {
                         .to_string(),
                 )
             })?;
+        let existing = match serial_nexus_client::Peers::load_optional(&path) {
+            Ok(Some(peers)) if peers.find(&endpoint).is_ok() => true,
+            Ok(_) => false,
+            Err(error) => return Err(McpSave::Failed(error.to_string())),
+        };
+        // Explicit consent for both a new and a replacing entry, for either
+        // key format.
         if !form.confirm_replace {
-            match serial_nexus_client::Peers::load_optional(&path) {
-                Ok(Some(peers)) if peers.find(&endpoint).is_ok() => {
-                    return Err(McpSave::NeedsConfirmation)
-                }
-                Ok(_) => {}
-                Err(error) => return Err(McpSave::Failed(error.to_string())),
-            }
+            form.pending_prompt = Some(if existing {
+                "this endpoint is already paired; press Enter again to replace it, or Esc to cancel"
+                    .to_string()
+            } else {
+                format!(
+                    "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
+                    form.address.trim(),
+                    form.port.trim()
+                )
+            });
+            return Err(McpSave::NeedsConfirmation);
         }
-        let outcome =
-            serial_nexus_client::save_peer(&path, endpoint, paired, secret, form.confirm_replace)
-                .map_err(|error| McpSave::Failed(error.to_string()))?;
+        let outcome = serial_nexus_client::save_peer(&path, endpoint, paired, secret, true)
+            .map_err(|error| McpSave::Failed(error.to_string()))?;
         Ok((endpoint, path, outcome))
     }
 

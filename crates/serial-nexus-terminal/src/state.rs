@@ -668,8 +668,9 @@ impl McpField {
 }
 
 /// The form that saves one endpoint's MCP/AI pairing to the private pairing
-/// file. It never connects, requests control or enables sharing. The key stays
-/// in memory only and is written to no other place.
+/// file. A long key only saves; a compact AI key performs the explicit,
+/// user-initiated enrollment exchange first. It never requests control or
+/// enables sharing, and the key stays in memory only.
 pub struct McpPairForm {
     pub field: McpField,
     pub address: String,
@@ -687,6 +688,8 @@ pub struct McpPairForm {
     pub enrollment: Option<serial_nexus_protocol::CompactEnrolled>,
     /// The compact key string the enrollment was obtained with.
     pub enrollment_key: Option<String>,
+    /// The save-consent prompt for the verified pairing awaiting Enter.
+    pub pending_prompt: Option<String>,
 }
 
 impl McpPairForm {
@@ -701,6 +704,7 @@ impl McpPairForm {
             key_invalid: false,
             enrollment: None,
             enrollment_key: None,
+            pending_prompt: None,
         }
     }
 

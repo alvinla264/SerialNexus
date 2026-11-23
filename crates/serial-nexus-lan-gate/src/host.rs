@@ -268,8 +268,12 @@ fn announce(
     generation: u32,
 ) -> Result<(SocketAddr, (String, String)), String> {
     let bind = wait_for_bind(tui)?;
-    // Compact keys are the default display; copy them before switching to the
-    // Long format for the legacy path coverage below.
+    // A second announcement in the same terminal process may still be in Long
+    // format; select Compact explicitly before copying compact keys.
+    if tui.text().contains("[ Format: Long") {
+        click_text(tui, "[ Format: Long")?;
+        tui.wait_for_text("[ Format: Compact", STEP)?;
+    }
     let transcript = tui.raw_transcript().len();
     click_text(tui, "[ Copy human key ]")?;
     let compact_human = wait_for_new_copy(tui, transcript)?;

@@ -5,6 +5,7 @@ mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
@@ -177,10 +178,22 @@ fn refresh_rotates_both_compact_and_long_material_and_disconnects_clients() {
     let client = connect_compact(&info, &info.compact_human).expect("connect");
     let rotated = owner.rotate_share_keys().expect("refresh");
     wait_disconnected(&client);
-    assert_ne!(rotated.compact_human.encode(), info.compact_human.encode());
-    assert_ne!(rotated.compact_ai.encode(), info.compact_ai.encode());
-    assert_ne!(rotated.human.credential, info.human.credential);
-    assert_ne!(rotated.ai.credential, info.ai.credential);
+    assert!(
+        rotated.compact_human.encode() != info.compact_human.encode(),
+        "refresh must rotate the human compact key"
+    );
+    assert!(
+        rotated.compact_ai.encode() != info.compact_ai.encode(),
+        "refresh must rotate the AI compact key"
+    );
+    assert!(
+        rotated.human.credential != info.human.credential,
+        "refresh must rotate the human long credential"
+    );
+    assert!(
+        rotated.ai.credential != info.ai.credential,
+        "refresh must rotate the AI long credential"
+    );
     assert_eq!(rotated.bind, info.bind, "same listener and bind");
     assert_eq!(rotated.session_id, info.session_id, "same session identity");
     assert!(
@@ -221,7 +234,10 @@ fn endpoint_handover_keeps_compact_keys_and_cooldown_while_long_keys_rotate() {
         "compact keys survive handover"
     );
     assert_eq!(handed.compact_ai.encode(), info.compact_ai.encode());
-    assert_ne!(handed.human.credential, info.human.credential);
+    assert!(
+        handed.human.credential != info.human.credential,
+        "handover must rotate the human long credential"
+    );
     assert_ne!(handed.host.address, info.host.address);
     let fresh = connect_compact(&handed, &handed.compact_human).expect("compact key still works");
     drop(fresh);
@@ -288,5 +304,260 @@ fn cooldown_state_is_shared_across_endpoint_handover_and_replaced_on_refresh() {
     let rotated = owner.rotate_share_keys().expect("refresh");
     let fresh = connect_compact(&rotated, &rotated.compact_human).expect("fresh cooldown");
     drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+/// ST-01 regression: a device whose only attachment is remote must not deadlock
+/// endpoint handover (the claim-and-detach path must not re-lock `sharing`).
+#[test]
+fn handover_with_a_remote_only_device_completes() {
+    let (_core, owner, device, info) = started();
+    let remote = connect_compact(&info, &info.compact_human).expect("remote");
+    remote
+        .open(&device.path, None, false)
+        .expect("remote-only attachment");
+    // Drop the local attachment leaving the remote as the only client.
+    let local = owner.sharing_status().expect("status");
+    let _ = local;
+    owner
+        .close(
+            owner
+                .list_devices()
+                .expect("local devices")
+                .devices
+                .iter()
+                .find(|d| d.path == device.path && d.open)
+                .and_then(|d| d.device_id)
+                .expect("local open id"),
+        )
+        .expect("local detach");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let prepared = owner.prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        );
+        let result = prepared.and_then(|prepared| owner.commit_share_rebind(prepared.token));
+        let _ = tx.send(result.is_ok());
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "handover must not deadlock with a remote-only device"
+    );
+    handle.join().expect("handover thread");
+}
+
+/// ST-03 regression: a queued write behind a stalled remote writer must be
+/// revoked by Refresh even though the remote already closed and its device is
+/// draining outside the engine map.
+#[test]
+fn refresh_revokes_a_queued_write_after_a_remote_close() {
+    let (_core, owner, mut device, info) = started();
+    let remote = connect_compact(&info, &info.compact_human).expect("remote");
+    let opened = remote.open(&device.path, None, false).expect("open");
+    // Close the local attachment so the remote is the last client.
+    owner
+        .close(
+            owner
+                .list_devices()
+                .expect("devices")
+                .devices
+                .iter()
+                .find(|d| d.path == device.path && d.open)
+                .and_then(|d| d.device_id)
+                .expect("local id"),
+        )
+        .expect("local close");
+    // Stall the writer with more than the PTY buffer, then queue a marker.
+    for _ in 0..8 {
+        remote
+            .write_bytes(opened.device_id, &[b'a'; 4096], None)
+            .expect("stalled write");
+    }
+    remote
+        .write_bytes(opened.device_id, b"SHOULD-NOT-ARRIVE", None)
+        .expect("queued marker");
+    remote
+        .close(opened.device_id)
+        .expect("remote close returns");
+    drop(remote);
+    // Refresh must complete and revoke the queued marker's generation.
+    let rotated = owner.rotate_share_keys().expect("refresh");
+    assert!(
+        rotated.compact_human.encode() != info.compact_human.encode(),
+        "refresh rotates the compact key"
+    );
+    let drained = device.read_available(Duration::from_millis(500));
+    assert!(
+        !drained
+            .windows(b"SHOULD-NOT-ARRIVE".len())
+            .any(|window| window == b"SHOULD-NOT-ARRIVE"),
+        "a queued write survived refresh"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+// ---- real TLS-terminating relay ------------------------------------------
+
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn relay_tls() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+    params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let cert = params.self_signed(&key).expect("cert");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions = [&rustls::version::TLS13];
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&versions)
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("server config");
+    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .expect("versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    client.resumption = rustls::client::Resumption::disabled();
+    (Arc::new(server), Arc::new(client))
+}
+
+fn read_wire_frame(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body)?;
+    Ok(body)
+}
+
+fn write_wire_frame(stream: &mut impl std::io::Write, body: &[u8]) -> std::io::Result<()> {
+    stream.write_all(&(body.len() as u32).to_be_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+#[test]
+fn a_tls_terminating_relay_cannot_translate_the_compact_proof() {
+    use rustls::pki_types::ServerName;
+    let (_core, owner, _device, info) = started();
+    let (server_config, client_config) = relay_tls();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("relay bind");
+    let relay_addr = listener.local_addr().expect("relay addr");
+    let host_addr = info.host.address;
+    let _relay = std::thread::spawn(move || {
+        let Ok((client_tcp, _)) = listener.accept() else {
+            return;
+        };
+        let down = rustls::ServerConnection::new(server_config).expect("server");
+        let mut client_side = rustls::StreamOwned::new(down, client_tcp);
+        let up = match rustls::ClientConnection::new(
+            client_config,
+            ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into()),
+        ) {
+            Ok(up) => up,
+            Err(_) => return,
+        };
+        let Ok(host_tcp) = std::net::TcpStream::connect(host_addr) else {
+            return;
+        };
+        let mut host_side = rustls::StreamOwned::new(up, host_tcp);
+        // The exchange is a strict two-round-trip ping-pong; forward frames
+        // verbatim without translating tags. The host's exporter differs from
+        // the client's, so the forwarded proof must fail.
+        for _ in 0..2 {
+            let Ok(frame) = read_wire_frame(&mut client_side) else {
+                return;
+            };
+            if write_wire_frame(&mut host_side, &frame).is_err() {
+                return;
+            }
+            let Ok(frame) = read_wire_frame(&mut host_side) else {
+                return;
+            };
+            if write_wire_frame(&mut client_side, &frame).is_err() {
+                return;
+            }
+        }
+        let _ = client_side.sock.shutdown(std::net::Shutdown::Both);
+    });
+
+    let endpoint =
+        RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), relay_addr.port());
+    let error =
+        RemoteClient::connect_compact(endpoint, &info.compact_human, Duration::from_secs(5))
+            .expect_err("a TLS-terminating relay must not authenticate")
+            .to_string();
+    assert!(
+        error.contains("authentication") || error.contains("host"),
+        "the relay failed for an unexpected reason: {error}"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn concurrent_wrong_proofs_are_serialized_and_pause_once() {
+    let (_core, owner, _device, info) = started();
+    let wrong = CompactKey::generate().expect("key");
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let info = info.clone();
+        let wrong = wrong.clone();
+        handles.push(std::thread::spawn(move || {
+            connect_compact(&info, &wrong).is_err()
+        }));
+    }
+    for handle in handles {
+        assert!(handle.join().expect("join"), "a wrong key was accepted");
+    }
+    let paused = connect_compact(&info, &info.compact_human).expect_err("paused");
+    assert!(paused.contains("paused"), "{paused}");
     owner.stop_sharing().expect("stop");
 }

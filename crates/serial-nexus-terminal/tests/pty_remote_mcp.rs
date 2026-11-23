@@ -994,8 +994,11 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
         terminal.send(format!("\x1b[200~{ai_key}\x1b[201~").as_bytes());
     };
 
-    // Saving the key writes the owner-only file and does not connect.
+    // Saving the key writes the owner-only file and does not connect. Both a
+    // new and a replacing entry need explicit save consent.
     fill(&mut terminal);
+    terminal.send(KEY_ENTER);
+    terminal.wait_for_text("Save this MCP/AI pairing");
     terminal.send(KEY_ENTER);
     terminal.wait_for_text("MCP pairing saved");
     let peers_path = xdg.path().join("serial-nexus/mcp-peers.json");
