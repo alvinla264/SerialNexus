@@ -1508,7 +1508,7 @@ impl App {
             .pairing
             .as_ref()
             .ok_or_else(|| "sharing is off: start it to show a key".to_string())?;
-        let (label, key) = if self.state.pairing_long {
+        let (label, key) = if self.state.pairing_long || !cfg!(feature = "compact-keys") {
             let secret = match role {
                 PairingRole::Human => &pairing.human,
                 PairingRole::Ai => &pairing.ai,

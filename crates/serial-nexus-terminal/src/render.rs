@@ -1100,7 +1100,7 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         lines.push(String::new());
         lines.push("  MCP (AI) credential:".to_string());
         lines.push(format!("    {}", pairing.ai.credential));
-    } else if state.pairing_long {
+    } else if state.pairing_long || !cfg!(feature = "compact-keys") {
         match (
             SharingKey::encode(&pairing.host, &pairing.human),
             SharingKey::encode(&pairing.host, &pairing.ai),

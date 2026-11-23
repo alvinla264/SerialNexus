@@ -1021,7 +1021,7 @@ impl AppState {
             connect: None,
             mcp_pair: None,
             pairing_advanced: false,
-            pairing_long: false,
+            pairing_long: !cfg!(feature = "compact-keys"),
             share_row: 0,
             share_editing: false,
             share_error: None,
@@ -1398,7 +1398,9 @@ impl AppState {
             rows.push(ShareRow::Cancel);
         }
         if self.sharing.active {
-            rows.push(ShareRow::KeyFormat);
+            if cfg!(feature = "compact-keys") {
+                rows.push(ShareRow::KeyFormat);
+            }
             rows.push(ShareRow::CopyHuman);
             rows.push(ShareRow::CopyAi);
             rows.push(ShareRow::ShowHuman);

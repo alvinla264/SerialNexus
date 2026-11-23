@@ -568,3 +568,73 @@ fn concurrent_wrong_proofs_are_serialized_and_pause_once() {
     assert!(paused.contains("paused"), "{paused}");
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn compact_enrollment_through_a_same_ip_forward_reconnects_over_the_long_path() {
+    let (_core, owner, device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact_ai,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    // A same-host TCP forward: the entered port differs from the bind port.
+    let forward = std::net::TcpListener::bind("127.0.0.1:0").expect("forward bind");
+    let forward_port = forward.local_addr().expect("forward addr").port();
+    let host_addr = info.host.address;
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = forward.accept() else {
+            return;
+        };
+        let Ok(mut upstream) = std::net::TcpStream::connect(host_addr) else {
+            return;
+        };
+        let Ok(mut client_read) = client.try_clone() else {
+            return;
+        };
+        let Ok(mut upstream_write) = upstream.try_clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut client_read, &mut upstream_write);
+        });
+        let _ = std::io::copy(&mut upstream, &mut client);
+    });
+    let entered = RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), forward_port);
+    // The entered IP must equal the host's reported bind IP; the port may differ.
+    assert_eq!(entered.address.to_string(), enrolled.host.host_name);
+    let paired = serial_nexus_protocol::PairedHost {
+        address: entered.socket_addr(),
+        host_name: enrolled.host.host_name.clone(),
+        ca_cert_der_b64: enrolled.host.ca_cert_der_b64.clone(),
+        host_cert_fingerprint_sha256: enrolled.host.host_cert_fingerprint_sha256.clone(),
+    };
+    let directory = TempDir::new().expect("tempdir");
+    let path = directory.path().join("mcp-peers.json");
+    serial_nexus_client::save_peer(
+        &path,
+        entered,
+        paired.clone(),
+        enrolled.secret.clone(),
+        true,
+    )
+    .expect("save the enrolled entry");
+    let peers = serial_nexus_client::Peers::load(&path).expect("load");
+    let saved = peers.find(&entered).expect("saved entry");
+    let client = RemoteClient::connect_to(
+        entered,
+        &saved.paired,
+        &saved.secret,
+        Some("enrolled".into()),
+        Duration::from_secs(5),
+    )
+    .expect("the saved enrollment works over the real long path");
+    assert_eq!(client.role(), PairingRole::Ai);
+    assert!(client
+        .list_devices()
+        .expect("list")
+        .devices
+        .iter()
+        .any(|d| d.path == device.path));
+    owner.stop_sharing().expect("stop");
+}

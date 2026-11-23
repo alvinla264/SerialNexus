@@ -27,3 +27,10 @@ nix.workspace = true
 serial-nexus-core = { path = "../serial-nexus-core" }
 tempfile = "3"
 vt100 = "0.15"
+
+[features]
+# Default display of the compact keys. Build without default features (or with
+# --no-default-features) to hide compact-key presentation while the long
+# `snx1` path and legacy interoperability stay unchanged.
+default = ["compact-keys"]
+compact-keys = []

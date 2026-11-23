@@ -326,7 +326,9 @@ non-alphabet character. It never repairs a key. The compact key is **not** a
 truncated `snx1` long key.
 
 Select **Format: Compact / Long** on the Share page to show the long `snx1`
-keys instead. Each format has visible **Copy** and **Show** actions; Copy always
+keys instead. A build with `--no-default-features` (the `compact-keys` feature
+off) hides compact-key presentation and defaults to the long format; the wire
+protocol and legacy long-key path are unchanged. Each format has visible **Copy** and **Show** actions; Copy always
 copies the ungrouped 22 characters (or the whole long key), and Show prints the
 key as one selectable soft-wrapped line when OSC 52 is unavailable. Compact
 keys appear only on the Share page and in the two pairing forms; they are never

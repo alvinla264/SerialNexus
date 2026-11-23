@@ -356,7 +356,10 @@ pub struct CompactConfirm {
 }
 
 /// Host's proof and optional authenticated payload octets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` redacts `payload_b64`: an enrollment payload carries the session AI
+/// credential and must never reach a log through a derived debug line.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactResult {
     cx: CxResult,
@@ -574,6 +577,25 @@ impl CompactConfirm {
             return Err(CompactFrameError);
         }
         Ok(())
+    }
+}
+
+impl fmt::Debug for CompactResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompactResult")
+            .field("cx", &"r")
+            .field("v", &self.v)
+            .field("tag", &"<redacted>")
+            .field(
+                "payload_b64",
+                &if self.payload_b64.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
+            .finish()
     }
 }
 

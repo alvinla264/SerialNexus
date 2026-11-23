@@ -235,6 +235,11 @@ pub struct Engine {
     /// One preparation lock per canonical device path, so a local and a remote
     /// open of one path cannot both create an instance.
     open_prepare: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Device cleanup that could not be scheduled without blocking; joined
+    /// outside the gate by [`Engine::flush_pending_cleanup`].
+    pending_cleanup: Mutex<Vec<Device>>,
+    /// Events produced inside a gated commit; delivered after the gate drops.
+    pending_events: Mutex<Vec<Event>>,
 }
 
 struct PreparedShare {
@@ -282,6 +287,8 @@ impl Engine {
             prepared_share: Mutex::new(None),
             prepared_rebind: Mutex::new(None),
             open_prepare: Mutex::new(HashMap::new()),
+            pending_cleanup: Mutex::new(Vec::new()),
+            pending_events: Mutex::new(Vec::new()),
         })
     }
 
@@ -374,6 +381,8 @@ impl Engine {
             self.finish_devices(parts.removed_devices);
             self.emit(parts.events);
         }
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
     }
 
     /// The one atomic claim-and-detach operation. Takes the client record and
@@ -2027,6 +2036,8 @@ impl Engine {
         self.clear_shared_instances();
         drop(gate);
         self.finish_client_parts(parts);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
     }
 
     fn finish_client_parts(&self, parts: Vec<ClientParts>) {
@@ -2076,6 +2087,8 @@ impl Engine {
         let info = session.session_info();
         drop(gate);
         self.finish_client_parts(parts);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         Ok(ResponseData::ShareStarted(info))
     }
 
@@ -2330,6 +2343,8 @@ impl Engine {
         let _ = activate.send(());
         drop(dead);
         self.finish_client_parts(parts);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         Ok(ResponseData::ShareStarted(prepared.prepared.info))
     }
 
@@ -2574,6 +2589,9 @@ impl Engine {
             return CompactAuthOutcome::Refused;
         }
         let matched = matched.expect("exactly one match");
+        // The proof verified, so the failure counter resets even if the claim
+        // or purpose is then refused.
+        auth.record_success();
         // The claim is validated separately and is not in the transcript, so
         // this explicit refusal is mandatory.
         if matched != hello.role {
@@ -2587,7 +2605,6 @@ impl Engine {
         if !allowed {
             return CompactAuthOutcome::Refused;
         }
-        auth.record_success();
         drop(auth);
         let key = keys.compact_keys().for_role(matched);
         match purpose {
@@ -2727,18 +2744,17 @@ impl Engine {
                         reason: "device is no longer shared".into(),
                     },
                 };
-                let receivers: Vec<Sender<ServerMessage>> = self
-                    .clients
-                    .lock()
-                    .expect("clients lock")
-                    .iter()
-                    .filter(|(id, _)| remote_ids.contains(id))
-                    .map(|(_, record)| record.tx.clone())
-                    .collect();
-                for tx in receivers {
-                    // A full slow-peer queue must never stall local revocation.
-                    let _ = tx.try_send(event.clone());
-                }
+                // Queue the closure too; the gated caller delivers it after
+                // releasing the gate.
+                self.emit_with_share_gate(
+                    vec![Event::DeviceClosed {
+                        device_id,
+                        path: path.clone(),
+                        reason: "device is no longer shared".into(),
+                    }],
+                    true,
+                );
+                let _ = event;
             }
             session.clear_vacated(&path);
         }
@@ -2923,6 +2939,8 @@ impl Engine {
             )),
         };
         drop(gate);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         result
     }
 
@@ -2946,11 +2964,11 @@ impl Engine {
             return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
         }
         if let Err(error) = self.authorize_remote_device_only(&session, params.device_id) {
+            // Revoke under the SAME gate/epoch transaction. Never release the
+            // gate and later detach every remote of this session: a revoked
+            // handler could then mutate clients admitted by a later Refresh.
+            self.revalidate_shared_instance_under_gate(params.device_id, &session);
             drop(gate);
-            // Expiry must revoke queued work even when the failing remote has
-            // already detached; detach alone only bumps attached clients.
-            self.revalidate_shared_instance(params.device_id, &session);
-            self.detach_remote_clients(&[params.device_id], &session, "device is no longer shared");
             let _ = error;
             return Err(Self::remote_denied());
         }
@@ -3185,6 +3203,14 @@ impl Engine {
 
     fn emit_with_share_gate(&self, events: Vec<Event>, share_gate_held: bool) {
         if events.is_empty() {
+            return;
+        }
+        if share_gate_held {
+            // Deliver after the gated commit releases the gate.
+            self.pending_events
+                .lock()
+                .expect("pending events")
+                .extend(events);
             return;
         }
         // Copy senders out so the event path never holds the client lock while
@@ -3445,17 +3471,57 @@ impl Engine {
         if devices.is_empty() {
             return;
         }
-        let ids: Vec<u64> = devices.iter().map(|device| device.id).collect();
-        {
-            let mut live = self.live_writes.lock().expect("live writes lock");
-            for id in ids {
-                live.remove(&id);
+        self.pending_cleanup
+            .lock()
+            .expect("pending cleanup")
+            .extend(devices);
+        self.flush_pending_cleanup();
+    }
+
+    /// Schedule queued device cleanup off the gate. A spawn failure stops the
+    /// workers and detaches them; it never joins inline while a gate may be
+    /// held (the serial handles are released when the detached workers exit).
+    fn flush_pending_cleanup(&self) {
+        let devices = std::mem::take(&mut *self.pending_cleanup.lock().expect("pending cleanup"));
+        if devices.is_empty() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<Device>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("serial-expiry-cleanup".into())
+            .spawn(move || {
+                if let Ok(devices) = rx.recv() {
+                    join_devices(devices);
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                if let Err(crossbeam_channel::SendError(devices)) = tx.send(devices) {
+                    abandon_devices(devices);
+                }
+            }
+            Err(_) => abandon_devices(devices),
+        }
+    }
+
+    /// Deliver events queued by a gated commit, outside the gate.
+    fn flush_pending_events(&self) {
+        loop {
+            let events = std::mem::take(&mut *self.pending_events.lock().expect("pending events"));
+            if events.is_empty() {
+                return;
+            }
+            self.emit(events);
+            // `emit` can revalidate and queue more; bound the loop defensively.
+            if self
+                .pending_events
+                .lock()
+                .expect("pending events")
+                .is_empty()
+            {
+                return;
             }
         }
-        let guard = JoinGuard(Some(devices));
-        let _ = std::thread::Builder::new()
-            .name("serial-expiry-cleanup".into())
-            .spawn(move || drop(guard));
     }
 
     fn finish_devices(&self, devices: Vec<Device>) {
@@ -3489,14 +3555,13 @@ impl Drop for DeviceCleanup {
     }
 }
 
-/// Joins moved device I/O threads on a worker, or inline if spawning fails.
-struct JoinGuard(Option<Vec<Device>>);
-
-impl Drop for JoinGuard {
-    fn drop(&mut self) {
-        if let Some(devices) = self.0.take() {
-            join_devices(devices);
-        }
+/// Stop workers without joining them (used only when a cleanup thread cannot
+/// be created). Dropping the handles detaches the threads; they observe stop
+/// and exit without blocking the caller or any share gate.
+fn abandon_devices(devices: Vec<Device>) {
+    for mut device in devices {
+        device.write_tx = None;
+        device.stop.store(true, Ordering::SeqCst);
     }
 }
 

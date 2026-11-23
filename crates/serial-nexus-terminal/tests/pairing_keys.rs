@@ -146,10 +146,26 @@ fn address_of(info: &ShareSessionInfo) -> String {
 }
 
 fn assert_no_secret_in(text: &str, info: &ShareSessionInfo) {
-    assert!(!text.contains(&info.human.credential), "{text}");
-    assert!(!text.contains(&info.ai.credential), "{text}");
-    assert!(!text.contains(&human_key(info)), "{text}");
-    assert!(!text.contains(&ai_key(info)), "{text}");
+    // Never print the inspected text on failure: it is the secret-bearing
+    // screen or error string this check exists to protect.
+    assert!(
+        !text.contains(&info.human.credential),
+        "the human credential leaked"
+    );
+    assert!(
+        !text.contains(&info.ai.credential),
+        "the AI credential leaked"
+    );
+    assert!(!text.contains(&human_key(info)), "the human key leaked");
+    assert!(!text.contains(&ai_key(info)), "the AI key leaked");
+    assert!(
+        !text.contains(&info.compact_human.encode()),
+        "the compact human key leaked"
+    );
+    assert!(
+        !text.contains(&info.compact_ai.encode()),
+        "the compact AI key leaked"
+    );
 }
 
 #[test]
