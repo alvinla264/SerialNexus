@@ -238,8 +238,9 @@ pub struct Engine {
     /// Device cleanup that could not be scheduled without blocking; joined
     /// outside the gate by [`Engine::flush_pending_cleanup`].
     pending_cleanup: Mutex<Vec<Device>>,
-    /// Events produced inside a gated commit; delivered after the gate drops.
-    pending_events: Mutex<Vec<Event>>,
+    /// Remote-only events produced inside a gated commit; delivered to the
+    /// members of that session after the gate drops (never local clients).
+    pending_remote_events: Mutex<Vec<(String, Event)>>,
 }
 
 struct PreparedShare {
@@ -288,7 +289,7 @@ impl Engine {
             prepared_rebind: Mutex::new(None),
             open_prepare: Mutex::new(HashMap::new()),
             pending_cleanup: Mutex::new(Vec::new()),
-            pending_events: Mutex::new(Vec::new()),
+            pending_remote_events: Mutex::new(Vec::new()),
         })
     }
 
@@ -2147,6 +2148,9 @@ impl Engine {
         for path in expired {
             let _ = self.revoke_path_everywhere(&path, &session, true, true);
         }
+        drop(_gate);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         Ok(ResponseData::Sharing(session.snapshot()))
     }
 
@@ -2382,6 +2386,9 @@ impl Engine {
             let _ = self.revoke_path_everywhere(&path, session, true, true);
         }
         self.refresh_shared_instances(session);
+        drop(_gate);
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         Ok(ResponseData::Sharing(session.snapshot()))
     }
 
@@ -2424,6 +2431,8 @@ impl Engine {
         // a stalled first device cannot delay authorization removal for later
         // ones. Local clients and other devices are untouched.
         self.detach_remote_clients(&revoked, &session, "device was unshared");
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
         Ok(ResponseData::Sharing(session.snapshot()))
     }
 
@@ -2750,13 +2759,13 @@ impl Engine {
                 };
                 // Queue the closure too; the gated caller delivers it after
                 // releasing the gate.
-                self.emit_with_share_gate(
+                self.queue_remote_events(
+                    session,
                     vec![Event::DeviceClosed {
                         device_id,
                         path: path.clone(),
                         reason: "device is no longer shared".into(),
                     }],
-                    true,
                 );
                 let _ = event;
             }
@@ -3092,7 +3101,7 @@ impl Engine {
         device_ids: &[u64],
         session: &SharingSession,
         reason: &str,
-        share_gate_held: bool,
+        _share_gate_held: bool,
     ) -> Vec<Device> {
         let remote_ids: HashSet<u64> = self
             .clients
@@ -3178,7 +3187,7 @@ impl Engine {
                 }
             }
         }
-        self.emit_with_share_gate(events, share_gate_held);
+        self.queue_remote_events(session, events);
         removed
     }
 
@@ -3217,14 +3226,7 @@ impl Engine {
         if events.is_empty() {
             return;
         }
-        if share_gate_held {
-            // Deliver after the gated commit releases the gate.
-            self.pending_events
-                .lock()
-                .expect("pending events")
-                .extend(events);
-            return;
-        }
+        let _ = share_gate_held;
         // Copy senders out so the event path never holds the client lock while
         // looking up a device or a sharing allowlist.
         let clients: Vec<(Sender<ServerMessage>, Option<Arc<SharingSession>>)> = self
@@ -3483,11 +3485,19 @@ impl Engine {
         if devices.is_empty() {
             return;
         }
+        // Revalidation has already bumped this device's write generation, so
+        // its registration can go now; the join itself is deferred off-gate.
+        let ids: Vec<u64> = devices.iter().map(|device| device.id).collect();
+        {
+            let mut live = self.live_writes.lock().expect("live writes lock");
+            for id in ids {
+                live.remove(&id);
+            }
+        }
         self.pending_cleanup
             .lock()
             .expect("pending cleanup")
             .extend(devices);
-        self.flush_pending_cleanup();
     }
 
     /// Schedule queued device cleanup off the gate. A spawn failure stops the
@@ -3517,21 +3527,50 @@ impl Engine {
     }
 
     /// Deliver events queued by a gated commit, outside the gate.
+    fn queue_remote_events(&self, session: &SharingSession, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let id = session.id().to_string();
+        self.pending_remote_events
+            .lock()
+            .expect("pending remote events")
+            .extend(events.into_iter().map(|event| (id.clone(), event)));
+    }
+
+    /// Deliver remote-only queued events, outside the gate. Local clients never
+    /// see a remote-only device closure.
     fn flush_pending_events(&self) {
-        loop {
-            let events = std::mem::take(&mut *self.pending_events.lock().expect("pending events"));
-            if events.is_empty() {
-                return;
-            }
-            self.emit(events);
-            // `emit` can revalidate and queue more; bound the loop defensively.
-            if self
-                .pending_events
+        let queued = std::mem::take(
+            &mut *self
+                .pending_remote_events
                 .lock()
-                .expect("pending events")
-                .is_empty()
-            {
-                return;
+                .expect("pending remote events"),
+        );
+        for (session_id, event) in queued {
+            let targets: Vec<(Arc<SharingSession>, Sender<ServerMessage>)> = self
+                .clients
+                .lock()
+                .expect("clients lock")
+                .values()
+                .filter_map(|record| {
+                    record
+                        .remote
+                        .as_ref()
+                        .filter(|remote| remote.id() == session_id)
+                        .map(|remote| (Arc::clone(remote), record.tx.clone()))
+                })
+                .collect();
+            for (session, tx) in targets {
+                // Apply the same visibility filter as a direct emit; a device
+                // that is no longer shared never leaks its closure to remote
+                // peers or, especially, to local clients.
+                if !self.remote_may_see(&session, &event) {
+                    continue;
+                }
+                let _ = tx.try_send(ServerMessage::Event {
+                    event: event.clone(),
+                });
             }
         }
     }

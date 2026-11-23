@@ -315,7 +315,10 @@ fn unchecking_revokes_remote_access_immediately_and_keeps_other_sessions() {
 
     // Remote events for the unchecked device stop as well.
     while let Ok(event) = events.try_recv() {
-        assert_ne!(event.device_id(), Some(first_remote.device_id));
+        assert!(
+            event.device_id() != Some(first_remote.device_id),
+            "event after uncheck: {event:?}"
+        );
     }
     first.write(b"after-uncheck\n");
     std::thread::sleep(Duration::from_millis(200));
