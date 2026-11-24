@@ -6,7 +6,7 @@ mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
@@ -14,6 +14,12 @@ use serial_nexus_core::engine::lifecycle_test_hooks;
 use serial_nexus_protocol::{ShareBind, ShareSessionInfo};
 use support::{connect, wait_until, SimulatedDevice};
 use tempfile::TempDir;
+
+/// The test hooks are process-global, so the two fixtures must never overlap.
+fn lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
 
 struct Core {
     _dir: TempDir,
@@ -78,6 +84,7 @@ fn remote(info: &ShareSessionInfo) -> RemoteClient {
 
 #[test]
 fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
     let (_core, owner, _device, info) = started();
     let client = remote(&info);
     let opened = client
@@ -117,6 +124,7 @@ fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
 
 #[test]
 fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
     let (_core, owner, _device, info) = started();
     let client = remote(&info);
     let (reached_tx, reached_rx) = mpsc::channel();

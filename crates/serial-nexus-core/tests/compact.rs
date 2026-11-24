@@ -429,6 +429,33 @@ fn refresh_and_handover_invalidate_an_enrolled_long_ai_credential() {
 }
 
 #[test]
+fn a_success_in_either_capability_resets_the_shared_failure_budget() {
+    let (_core, owner, _device, info) = started();
+    let wrong = CompactKey::generate().expect("key");
+    for _ in 0..4 {
+        connect_compact(&info, &wrong).expect_err("bad human proof");
+    }
+    let human = connect_compact(&info, &info.compact).expect("success resets");
+    drop(human);
+    // A fresh budget of four failures in the other capability still does not
+    // pause, and another success resets again.
+    for _ in 0..4 {
+        serial_nexus_client::enroll_compact_ai(endpoint(&info), &wrong, Duration::from_secs(5))
+            .expect_err("bad AI proof");
+    }
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("AI success after four failures");
+    assert_eq!(enrolled.secret.role, PairingRole::Ai);
+    let human = connect_compact(&info, &info.compact).expect("Human still works");
+    drop(human);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn refresh_revokes_a_queued_write_after_a_remote_close() {
     let (_core, owner, mut device, info) = started();
     let remote = connect_compact(&info, &info.compact).expect("remote");

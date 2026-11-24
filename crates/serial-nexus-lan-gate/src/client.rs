@@ -103,6 +103,17 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             Ok(enrolled)
         })(),
     )?;
+    steps.step(
+        "a second enrollment with the same key grants the same credential",
+        (|| -> Result<(), String> {
+            let second = serial_nexus_client::enroll_compact_ai(endpoint, &compact_key, STEP)
+                .map_err(|error| format!("second compact enrollment: {error}"))?;
+            if second.secret != enrolled_ai.secret {
+                return Err("a second enrollment issued a different credential".to_string());
+            }
+            Ok(())
+        })(),
+    )?;
     // 1. Real separate-container TLS, host authentication and role selection.
     let human = steps.step(
         "TLS host authentication and role from credential",
@@ -430,10 +441,32 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 return Err("the rotated AI key did not reach the new session".to_string());
             }
 
-            // Compact cooldown: five failed proofs pause only new compact
-            // pairing; the rotated long sessions above keep working.
+            // The same one compact key rotates with the long credentials and
+            // still opens both capabilities after the mid-session Refresh.
             let second_compact = CompactKey::decode(&second.compact)
                 .map_err(|error| format!("invalid rotated compact key: {error}"))?;
+            if second_compact.encode() == compact_key.encode() {
+                return Err("Refresh did not rotate the compact sharing key".to_string());
+            }
+            if RemoteClient::connect_compact(second_endpoint, &compact_key, STEP).is_ok() {
+                return Err("the old compact key still paired after Refresh".to_string());
+            }
+            let compact_human =
+                RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
+                    .map_err(|error| format!("new compact Human connect: {error}"))?;
+            if compact_human.role() != PairingRole::Human {
+                return Err("the new compact key did not open a Human session".to_string());
+            }
+            let compact_enrolled =
+                serial_nexus_client::enroll_compact_ai(second_endpoint, &second_compact, STEP)
+                    .map_err(|error| format!("new compact AI enrollment: {error}"))?;
+            if compact_enrolled.secret.role != PairingRole::Ai {
+                return Err("the new compact key did not enroll AI".to_string());
+            }
+            drop(compact_human);
+
+            // Compact cooldown: five failed proofs pause only new compact
+            // pairing; the rotated long and compact sessions above keep working.
             let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
             let mut last = String::new();
             for _ in 0..5 {

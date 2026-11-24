@@ -271,6 +271,49 @@ fn v_shows_a_whole_key_in_an_ordinary_80x24_split_pane() {
 }
 
 #[test]
+fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
+    let fixture = Fixture::new();
+    let path = fixture.device.path.clone();
+    let mut tui = fixture.tui();
+    tui.wait_for_text(&path);
+    open_settings(&mut tui);
+    check_device(&mut tui, &path);
+    set_port_zero(&mut tui);
+    tui.send(KEY_CTRL_S);
+    tui.wait_for_text("settings saved");
+    tui.send(KEY_CTRL_BRACKET);
+    tui.wait_for_text("focus: sidebar");
+    tui.send_text("s");
+    tui.wait_for_text("[ Start sharing ]");
+    start_sharing(&mut tui);
+    // At the normal size the warning and the Copy control share a frame.
+    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("[ Copy sharing key ]");
+    // A short 80x24 pane still shows the warning before any key action that
+    // remains reachable in that layout.
+    tui.resize(24, 80);
+    std::thread::sleep(Duration::from_millis(300));
+    tui.wait_for_text("This one sharing key does two things");
+    tui.resize(ROWS, COLS);
+    std::thread::sleep(Duration::from_millis(300));
+    // The selectable fallback is not a bare key screen either: it carries the
+    // same combined-access warning before the key.
+    let before = tui.raw_transcript().len();
+    activate_share_button(&mut tui, "[ Show sharing key ]");
+    tui.wait_for_text("select the whole line");
+    let shown = String::from_utf8_lossy(&tui.raw_transcript()[before..]).to_string();
+    assert!(
+        shown.contains("This one sharing key does two things")
+            && shown.contains("can pretend to be this host")
+            && shown.contains("AI credential"),
+        "the Show surface must carry the warning with the key"
+    );
+    tui.send_text("x");
+    tui.wait_for_text("focus: share");
+    tui.quit();
+}
+
+#[test]
 fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() {
     let fixture = Fixture::new();
     let path = fixture.device.path.clone();
@@ -689,7 +732,7 @@ fn the_connect_page_accepts_a_long_paste_and_clears_only_the_key() {
     tui.click(column, row);
     tui.wait_until("the cleared masked key field", |text| {
         text.lines()
-            .any(|line| line.contains("Human sharing key") && !line.contains('•'))
+            .any(|line| line.contains("Sharing key") && !line.contains('•'))
     });
     tui.send(KEY_ENTER);
     tui.wait_for_text("sharing key");
@@ -777,6 +820,12 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
             .all(|b| b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&b)),
         "the sharing key uses the base58 alphabet"
     );
+    // The Advanced fields do not replace the combined-access warning.
+    activate_share_button(&mut tui, "[ Older host fields ]");
+    tui.wait_for_text("Older host fields");
+    tui.wait_for_text("This one sharing key does two things");
+    activate_share_button(&mut tui, "[ Hide older host fields ]");
+    tui.wait_for_text("This one sharing key does two things");
 
     // Long format is a visible, selectable alternative and preserves the two
     // distinct role-specific credentials.
@@ -789,7 +838,7 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
 
     // Refresh is a separate button with a clear confirmation.
     activate_share_button(&mut tui, "[ Refresh keys ]");
-    tui.wait_for_text("Rotate the sharing key, both long credentials and TLS material");
+    tui.wait_for_text("AI client");
     activate_share_button(&mut tui, "[ Confirm refresh ]");
     tui.wait_for_text("keys refreshed");
     tui.wait_for_text("focus: share");

@@ -1444,9 +1444,14 @@ impl App {
     }
 
     pub fn copy_pairing_key(&mut self, role: PairingRole) {
-        let fallback = match role {
-            PairingRole::Human => "Show human key",
-            PairingRole::Ai => "Show MCP/AI key",
+        let compact = !self.state.pairing_long && cfg!(feature = "compact-keys");
+        let fallback = if compact {
+            "Show sharing key"
+        } else {
+            match role {
+                PairingRole::Human => "Show human key",
+                PairingRole::Ai => "Show MCP/AI key",
+            }
         };
         match self.build_pairing_key(role) {
             Ok(copy) => {

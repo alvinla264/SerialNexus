@@ -372,12 +372,19 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     }
     let title_height = if right.height >= 3 { 1 } else { 0 };
     let hints_height = if right.height >= 5 { 1 } else { 0 };
-    let error_height = u16::from(
-        (state.share_error.is_some()
-            || state.share_confirm == Some(crate::state::ShareConfirm::Rebind)
-            || state.share_confirm == Some(crate::state::ShareConfirm::Refresh))
-            && right.height >= 2,
+    let confirmation = matches!(
+        state.share_confirm,
+        Some(crate::state::ShareConfirm::Rebind | crate::state::ShareConfirm::Refresh)
     );
+    let error_height = if right.height < 2 {
+        0
+    } else if confirmation {
+        3
+    } else if state.share_error.is_some() {
+        1
+    } else {
+        0
+    };
     let content_height = right
         .height
         .saturating_sub(title_height + hints_height + error_height);
@@ -386,7 +393,10 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     // session is running, reserve at least three rows for its keys/details;
     // the form scrolls to keep the selected row visible.
     let detail_reserve = if state.sharing.active && state.sharing.pairing.is_some() {
-        content_height.saturating_sub(1).min(3)
+        let compact = !state.pairing_long && cfg!(feature = "compact-keys");
+        content_height
+            .saturating_sub(1)
+            .min(if compact { 8 } else { 3 })
     } else {
         0
     };
@@ -399,7 +409,7 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
             right.x,
             right.y + title_height + content_height,
             right.width,
-            1,
+            error_height,
         )
     });
     let details_height = content_height.saturating_sub(form_height);
@@ -1083,6 +1093,22 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         "Firewall and router settings decide who can reach this address; this terminal only listens on it.".to_string(),
         String::new(),
     ];
+    let compact_view = !state.pairing_long && cfg!(feature = "compact-keys");
+    if compact_view {
+        // The combined-access warning is part of this panel, before the key,
+        // its Copy/Show controls, and the Advanced fields. It is never a
+        // dismissible notice and is not omitted by any format/advanced state.
+        lines.push(
+            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
+                .to_string(),
+        );
+        lines.push("Anyone who has it can do both, and can pretend to be this host.".to_string());
+        lines.push(
+            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
     if state.pairing_advanced {
         lines.push("Older host fields (for terminals without sharing keys):".to_string());
         lines.push(format!("  host name: {}", pairing.host.host_name));
@@ -1124,18 +1150,6 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
             ),
         }
     } else {
-        // The combined-access warning is part of this panel, before the key and
-        // its Copy/Show controls. It is never a dismissible notice.
-        lines.push(
-            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
-                .to_string(),
-        );
-        lines.push("Anyone who has it can do both, and can pretend to be this host.".to_string());
-        lines.push(
-            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
-                .to_string(),
-        );
-        lines.push(String::new());
         lines.push(
             "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
                 .to_string(),
@@ -1212,6 +1226,15 @@ pub fn share_max_scroll(state: &AppState) -> usize {
 /// The highest useful pairing scroll offset for the current pane size. Keeping
 /// navigation clamped stops invisible overscroll from trapping the view.
 pub fn pairing_max_scroll(state: &AppState) -> usize {
+    if state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys")
+    {
+        // The combined-access warning is the first panel content; keep it on
+        // screen for as long as the compact key's Copy/Show controls exist.
+        return 0;
+    }
     let width = state.cols().max(1);
     let lines = pairing_lines(state)
         .iter()
@@ -1449,7 +1472,19 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         } else {
             error_style
         };
-        put(buffer, error, 0, &format!(" {text} "), style);
+        for (row, line) in wrap_line(&format!(" {text} "), error.width.max(1) as usize)
+            .iter()
+            .take(error.height as usize)
+            .enumerate()
+        {
+            put(
+                buffer,
+                Rect::new(error.x, error.y + row as u16, error.width, 1),
+                0,
+                line,
+                style,
+            );
+        }
         error_shown = true;
     } else if let Some(error) = &state.share_error {
         // A short page has no dedicated error row; the hint row carries the

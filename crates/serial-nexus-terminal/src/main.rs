@@ -128,6 +128,21 @@ fn draw_key_for_copy(
         stdout.flush()?;
         return Ok(());
     }
+    if view.label == "sharing key" {
+        writeln!(
+            stdout,
+            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
+        )?;
+        writeln!(
+            stdout,
+            "Anyone who has it can do both, and can pretend to be this host."
+        )?;
+        writeln!(
+            stdout,
+            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
+        )?;
+        writeln!(stdout)?;
+    }
     writeln!(
         stdout,
         "SerialNexus {} — select the whole line below and copy it, then press any key to return.",

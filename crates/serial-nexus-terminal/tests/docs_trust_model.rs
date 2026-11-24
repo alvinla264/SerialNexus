@@ -37,13 +37,23 @@ fn the_default_pairing_guides_describe_the_one_compact_key_and_its_combined_acce
         "endpoint handover",
         "Refresh keys",
     ] {
-        assert!(sharing.contains(needed), "docs/sharing.md is missing {needed:?}");
+        assert!(
+            sharing.contains(needed),
+            "docs/sharing.md is missing {needed:?}"
+        );
     }
     assert!(normalized("GLOSSARY.md").contains("One key deliberately grants both capabilities"));
     assert!(normalized("README.md").contains("one 22-character compact sharing key"));
     assert!(normalized("docs/getting-started.md").contains("one 22-character compact sharing key"));
     assert!(normalized("docs/clients.md").contains("one 22-character compact sharing key"));
-    assert!(normalized("docs/release-notes-v0.1.md").contains("one 22-character compact sharing key"));
+    assert!(
+        normalized("docs/release-notes-v0.1.md").contains("one 22-character compact sharing key")
+    );
+    let development = normalized("docs/development.md");
+    assert!(development.contains("Long"));
+    assert!(development.contains("Compact"));
+    assert!(development.contains("accept-any-certificate"));
+    assert!(normalized("docs/sharing.md").contains("does not use a key-borne CA"));
     assert!(normalized("crates/serial-nexus-mcp/README.md").contains("compact sharing key"));
 }
 
@@ -57,7 +67,10 @@ fn the_security_notes_keep_the_combined_access_and_accepted_risks_explicit() {
         "rogue enrollment",
         "60",
     ] {
-        assert!(security.contains(needed), "SECURITY.md is missing {needed:?}");
+        assert!(
+            security.contains(needed),
+            "SECURITY.md is missing {needed:?}"
+        );
     }
 }
 
@@ -83,6 +96,8 @@ fn retired_two_key_default_language_does_not_reappear() {
             "both compact keys",
             "saving never connects",
             "saving a key never connects",
+            "remote clients trust only the pairing ca",
+            "verify the host certificate and present the credential",
         ] {
             assert!(
                 !text.contains(forbidden),

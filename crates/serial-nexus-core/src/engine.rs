@@ -245,29 +245,31 @@ impl ShareGate {
     }
 
     fn read(&self) -> LockResult<GateRead<'_>> {
-        let guard = match self.inner.read() {
-            Ok(guard) => guard,
-            Err(error) => return Err(std::sync::PoisonError::new(GateRead(error.into_inner()))),
-        };
+        // Check before waiting on the lock: a recursive read could otherwise
+        // block behind a writer and never reach the assertion.
         #[cfg(debug_assertions)]
         assert!(
             GATE_DEPTH.with(|depth| depth.get()) == 0,
             "recursive share_gate acquisition: use the _under_gate path"
         );
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(error) => return Err(std::sync::PoisonError::new(GateRead(error.into_inner()))),
+        };
         GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Ok(GateRead(guard))
     }
 
     fn write(&self) -> LockResult<GateWrite<'_>> {
-        let guard = match self.inner.write() {
-            Ok(guard) => guard,
-            Err(error) => return Err(std::sync::PoisonError::new(GateWrite(error.into_inner()))),
-        };
         #[cfg(debug_assertions)]
         assert!(
             GATE_DEPTH.with(|depth| depth.get()) == 0,
             "recursive share_gate acquisition: use the _under_gate path"
         );
+        let guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(error) => return Err(std::sync::PoisonError::new(GateWrite(error.into_inner()))),
+        };
         GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Ok(GateWrite(guard))
     }
@@ -2169,7 +2171,7 @@ impl Engine {
         }
     }
 
-    /// Manual Refresh: rotate both compact keys, both long credentials and the
+    /// Manual Refresh: rotate the compact sharing key, both long credentials and the
     /// TLS material, reset the cooldown, and revoke every remote client, all
     /// while keeping the same listener, session identity, bind, allowlist and
     /// owner. All fallible generation happens before the write gate.

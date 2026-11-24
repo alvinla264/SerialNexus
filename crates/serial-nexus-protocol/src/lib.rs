@@ -136,7 +136,7 @@ pub enum Request {
     /// Stop sharing, disconnect every remote client and revoke credentials.
     /// Local owner only.
     ShareStop,
-    /// Rotate both compact keys, both long credentials and the TLS material,
+    /// Rotate the compact sharing key, both long credentials and the TLS material,
     /// disconnect every remote client and keep the listener. Local owner only.
     ShareRotateKeys,
     /// Add detected devices to the owner's session allowlist. Local owner only.

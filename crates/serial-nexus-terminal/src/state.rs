@@ -425,7 +425,7 @@ impl ConnectField {
         match self {
             Self::Address => "Host address",
             Self::Port => "Port",
-            Self::Key => "Human sharing key",
+            Self::Key => "Sharing key",
             Self::Ca => "CA certificate (base64 DER)",
             Self::Fingerprint => "Host certificate SHA-256",
             Self::Credential => "Human pairing credential",
@@ -658,7 +658,7 @@ impl McpField {
         match self {
             Self::Address => "Host address",
             Self::Port => "Port",
-            Self::Key => "MCP/AI sharing key",
+            Self::Key => "Sharing key",
         }
     }
 
@@ -1407,8 +1407,9 @@ impl AppState {
                 rows.push(ShareRow::CopyAi);
                 rows.push(ShareRow::ShowHuman);
                 rows.push(ShareRow::ShowAi);
-            } else {
-                // One compact key, one Copy and one Show control.
+            } else if self.rows >= 18 && self.cols >= 60 {
+                // One compact key, one Copy and one Show control, only where
+                // the fixed warning block can share the frame with them.
                 rows.push(ShareRow::CopyHuman);
                 rows.push(ShareRow::ShowHuman);
             }

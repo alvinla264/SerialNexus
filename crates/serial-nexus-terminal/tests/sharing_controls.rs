@@ -1134,7 +1134,7 @@ fn secrets_are_not_put_in_notices() {
     app.copy_pairing_key(PairingRole::Human);
     let copy_notice = app.state.notice.as_ref().expect("copy notice");
     assert!(
-        copy_notice.text.contains("Show human key"),
+        copy_notice.text.contains("Show sharing key"),
         "{copy_notice:?}"
     );
     assert!(!copy_notice.text.contains("v or V"), "{copy_notice:?}");

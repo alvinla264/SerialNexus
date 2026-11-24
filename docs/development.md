@@ -14,9 +14,12 @@ LAN sharing is opt-in and off by default: no network listener exists until the
 local owner terminal starts a sharing session for one concrete address. Each
 session generates a fresh certificate authority, host certificate and two
 distinct high-entropy pairing credentials with `rustls` (ring provider) and
-`rcgen`. Remote clients trust only the pairing CA and pin the host leaf
-certificate's SHA-256, so a different certificate is refused. The core derives
-the remote role from the matched credential, applies the checked-device
+`rcgen`. On the **Long** path clients trust only the pairing CA, pin the
+host leaf certificate's SHA-256 and derive the role from the matched credential.
+On the default **Compact** path the client uses a private accept-any-certificate
+verifier only to reach the exporter-bound mutual proof; it never falls back to
+the long path, and the long `connect_to` path cannot reach that verifier. The
+core applies the checked-device
 allowlist and device identity to every request and event, and enforces bounded
 frames, handshake/pairing deadlines, connection counts and pending-write
 limits. Stopping sharing or losing the owner connection closes the listener,

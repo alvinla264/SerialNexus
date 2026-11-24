@@ -416,10 +416,9 @@ impl Client {
         }
     }
 
-    /// Stop sharing, disconnect every remote client and revoke its credentials.
-    /// Rotate both compact keys, both long credentials and the TLS material,
-    /// disconnect every remote client and return the new pairing information.
-    /// The listener, session id, bind and allowlist stay the same.
+    /// Rotate the compact sharing key, both long credentials and the TLS
+    /// material, disconnect every remote client and return the new pairing
+    /// information. The listener, session id, bind and allowlist stay the same.
     pub fn rotate_share_keys(&self) -> Result<ShareSessionInfo, ClientError> {
         match self.request(Request::ShareRotateKeys, self.timeout())? {
             ResponseData::ShareStarted(info) => Ok(info),
@@ -427,6 +426,7 @@ impl Client {
         }
     }
 
+    /// Stop sharing, disconnect every remote client and revoke its credentials.
     pub fn stop_sharing(&self) -> Result<(), ClientError> {
         match self.request(Request::ShareStop, self.timeout())? {
             ResponseData::ShareStopped(_) => Ok(()),

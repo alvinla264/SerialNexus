@@ -108,7 +108,7 @@ fn the_connect_form_pairs_with_a_host_and_opens_its_allowed_unopened_port() {
     click_text(&mut tui, "[ Connect ]");
     tui.wait_for_text("focus: connect");
     tui.wait_for_text("Host address");
-    tui.wait_for_text("Human sharing key");
+    tui.wait_for_text("Sharing key");
     tui.send_text(&fixture.info.host.address.ip().to_string());
     tui.send(KEY_TAB);
     tui.send_text(&fixture.info.host.address.port().to_string());

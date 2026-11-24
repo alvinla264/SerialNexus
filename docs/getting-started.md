@@ -217,7 +217,7 @@ sharing.
   and pinned leaf independently authenticate the host. The compact and long
   formats never cross-parse.
 
-Treat the key as a password.Treat the key as a password. Do not paste it into shell history, a
+Treat the key as a password. Do not paste it into shell history, a
 repository, an issue or a tool call. Keys and credentials are per sharing
 session: stopping or restarting sharing invalidates the old ones, new ones must
 be paired, and an old key fails rather than connecting insecurely. Select the

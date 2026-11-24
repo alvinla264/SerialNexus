@@ -18,9 +18,11 @@ v0.1.0 contents; it is not a stability promise.
   beside the live stream, with local echo, bounded scrollback, settings, device
   sharing controls and a remote Connect form.
 - **Opt-in LAN sharing.** Sharing is off by default and has no listener until the
-  terminal starts a session for one concrete IPv4 or IPv6 address. Remote
-  clients must verify the host certificate and pin its fingerprint, present a
-  pairing credential, and use only the devices the owner checked. The normal
+  terminal starts a session for one concrete IPv4 or IPv6 address. On the Long
+  path remote clients verify the host certificate and pin its fingerprint; on
+  the default Compact path the exporter-bound mutual proof authenticates the
+  host. Both authenticate before use and see only the devices the owner
+  checked. The normal
   pairing experience is one 22-character compact sharing key that deliberately
   grants both a Human Connect session and AI enrollment; the Long format keeps
   the two distinct role-specific `snx1` keys. Older separate fields remain under

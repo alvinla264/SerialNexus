@@ -38,16 +38,19 @@ to the prepared listener and revokes the old session.
 
 ## Pairing and roles
 
-`ShareStart` answers with `ShareSessionInfo`, the only server response that
-issues pairing secrets; the authenticated client later sends its credential in
-a `RemoteAuth` frame inside TLS:
+`ShareStart` and the owner-only `ShareRotateKeys` answer with
+`ShareSessionInfo`, the only server responses that issue pairing secrets. A
+remote then authenticates either with a long credential in a `RemoteAuth`
+frame or with the one-key compact exchange, inside TLS:
 
 - `session_id` (random, 128-bit);
 - `bind` (the actual bound `SocketAddr`, including the port when 0 was asked);
 - `host`: `address`, `host_name` (the bind IP as text), `ca_cert_der_b64`, and
   `host_cert_fingerprint_sha256`;
 - `human` and `ai`: two distinct random 256-bit credentials, each with its
-  `PairingRole`.
+  `PairingRole` (the Long path);
+- `compact`: the one 128-bit compact sharing key, which grants both the
+  `(human, session)` and `(ai, enroll)` capabilities.
 
 ### Sharing keys
 
@@ -137,9 +140,10 @@ client, not OS-attested. Therefore a same-user program can impersonate the
 terminal, access local serial, and enable/modify sharing. The terminal is the
 supported human control path; its controls are not a security boundary against
 the same user. This trust does not extend to another local OS user or to an
-unpaired remote client. Remote access still requires TLS host verification,
-a valid paired credential and role, and the session's checked-device
-allowlist.
+unpaired remote client. Remote access still requires authentication on the
+path used: the Long path verifies the host CA/pin and the credential's role;
+the Compact path verifies the exporter-bound mutual proof for the claimed
+capability. Both enforce the session's checked-device allowlist.
 
 - **Allowlist.** The checked list is an in-memory, session-scoped map of
   canonical device path to `DeviceIdentity`. A device may be checked when it is
@@ -352,7 +356,10 @@ artifacts.
 ### Wire protocol
 
 A compact key authenticates a mutual HMAC-SHA256 proof inside the existing
-TLS 1.3 connection on the same listener; no new port or transport is added.
+TLS 1.3 connection on the same listener; no new port or transport is added. The
+compact path does not use a key-borne CA or certificate pin: the exporter-bound
+host proof is its authentication, and the long `connect_to` path never reaches
+that private verifier.
 Envelope version is **2**, and the transcript label is
 `SNX2-COMPACT-AUTH-v2`, so a mixed v1/v2 pair fails closed rather than
 mis-deriving. The first length-prefixed JSON frame selects the path by a
@@ -443,22 +450,6 @@ state lives with the compact key, survives endpoint handover, and is replaced on
 Refresh. Any LAN peer can deliberately burn five attempts and delay new compact
 pairings; this is accepted because it never affects existing clients or long
 keys, and 128-bit keys make guessing pointless.
-Endpoint handover keeps the compact key and the cooldown state, rotates the
-long keys and TLS material, and disconnects clients. A failed or cancelled
-handover keeps the old listener, keys and clients.
-
-### Rate limiting
-
-Five failed compact proofs pause **new compact pairing** for 60 seconds. The
-counter covers both roles and every peer. A paused attempt neither counts nor
-extends the pause, and expiry is lazy (no timer thread). Existing sessions,
-long-key pairing, device I/O and the owner are unaffected. The pause state lives
-with the compact key, survives endpoint handover, and is replaced on Refresh.
-Any LAN peer can burn five attempts and pause new compact pairings for a minute;
-this is defence in depth, not the security boundary (128-bit keys are). A
-failed compact attempt also keeps its shared connection slot until it closes,
-like the existing long-key path.
-
 ### Security notes (also accepted residual risks)
 
 - A compact key is a **group pre-shared secret**, not a host identity. Any

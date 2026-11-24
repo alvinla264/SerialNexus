@@ -223,17 +223,19 @@ impl RawPeer {
 
 /// Run the raw compact exchange. `candidate` is hashed in the transcript;
 /// `claim` is the hello's role claim. Returns the host's final frame.
+#[allow(clippy::too_many_arguments)]
 fn raw_exchange(
     addr: std::net::SocketAddr,
     key: &CompactKey,
     candidate: CompactRole,
+    candidate_purpose: CompactPurpose,
     claim: CompactRole,
-    purpose: CompactPurpose,
+    claim_purpose: CompactPurpose,
     nc: [u8; 16],
     omit_ekm: bool,
 ) -> Result<(CompactFrame, [u8; 32]), String> {
     let mut peer = RawPeer::connect(addr)?;
-    let hello = CompactHello::new(nc, claim, purpose, None);
+    let hello = CompactHello::new(nc, claim, claim_purpose, None);
     peer.send(&hello)?;
     let ns = match peer.recv()? {
         CompactFrame::Challenge(challenge) => challenge.nonce().ok_or("bad ns")?,
@@ -241,8 +243,8 @@ fn raw_exchange(
         other => return Err(format!("unexpected frame {other:?}")),
     };
     let ekm = if omit_ekm { [0u8; 32] } else { peer.ekm };
-    let transcript = compact_transcript(candidate, purpose, &nc, &ns, &ekm);
-    let tag = compact_client_tag(key, candidate, purpose, &transcript);
+    let transcript = compact_transcript(candidate, candidate_purpose, &nc, &ns, &ekm);
+    let tag = compact_client_tag(key, candidate, candidate_purpose, &transcript);
     peer.send(&CompactConfirm::new(tag))?;
     Ok((peer.recv()?, tag))
 }
@@ -259,6 +261,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         addr,
         &key,
         CompactRole::Human,
+        CompactPurpose::Session,
         CompactRole::Human,
         CompactPurpose::Session,
         nc,
@@ -297,6 +300,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         addr,
         &key,
         CompactRole::Human,
+        CompactPurpose::Session,
         CompactRole::Human,
         CompactPurpose::Session,
         nc,
@@ -329,38 +333,72 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
 #[test]
 fn a_recorded_human_proof_cannot_be_relabelled_as_ai_enrollment() {
     let (owner, _device, info) = started();
-    // Compute the tag for (human, session) but claim (ai, enroll). With one
-    // key the host derives the claimed capability once, so the tag fails.
-    let (frame, _) = raw_exchange(
+    // Obtain a real, accepted (human, session) confirm and its tag.
+    let (first, recorded_tag) = raw_exchange(
         info.host.address,
         &info.compact,
         CompactRole::Human,
-        CompactRole::Ai,
-        CompactPurpose::Enroll,
+        CompactPurpose::Session,
+        CompactRole::Human,
+        CompactPurpose::Session,
         [9u8; 16],
         false,
     )
-    .expect("exchange");
+    .expect("human exchange");
+    assert!(matches!(first, CompactFrame::Result(_)));
+
+    // Replay that exact confirm with a hello claiming (ai, enroll) on a new
+    // connection. The host must derive the claimed capability and refuse.
+    let mut replay = RawPeer::connect(info.host.address).expect("tls");
+    replay
+        .send(&CompactHello::new(
+            [9u8; 16],
+            CompactRole::Ai,
+            CompactPurpose::Enroll,
+            None,
+        ))
+        .expect("hello");
+    let _ = replay.recv().expect("challenge");
+    replay
+        .send(&CompactConfirm::new(recorded_tag))
+        .expect("confirm");
+    let refused = replay.recv().expect("refusal");
     assert!(
-        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
-        "a cross-capability proof must be refused: {frame:?}"
+        matches!(&refused, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+        "a recorded human confirm must not become enrollment: {refused:?}"
     );
-    // A claimed (human, enroll) pair is refused by the matrix before any key
-    // work; no counter change.
-    let (frame, _) = raw_exchange(
-        info.host.address,
+
+    // Both forbidden matrix pairs are refused before derivation and do not
+    // count. Four such attempts followed by a good proof still works.
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Enroll),
+        (CompactRole::Ai, CompactPurpose::Session),
+    ] {
+        for _ in 0..2 {
+            let (frame, _) = raw_exchange(
+                info.host.address,
+                &info.compact,
+                role,
+                purpose,
+                role,
+                purpose,
+                [10u8; 16],
+                false,
+            )
+            .expect("matrix exchange");
+            assert!(
+                matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+                "matrix pair {role:?}/{purpose:?} must be refused: {frame:?}"
+            );
+        }
+    }
+    let good = RemoteClient::connect_compact(
+        RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.host.address.port()),
         &info.compact,
-        CompactRole::Human,
-        CompactRole::Human,
-        CompactPurpose::Enroll,
-        [10u8; 16],
-        false,
+        Duration::from_secs(5),
     )
-    .expect("exchange");
-    assert!(
-        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
-        "a refused matrix pair must not derive: {frame:?}"
-    );
+    .expect("matrix refusals did not consume the cooldown");
+    drop(good);
     owner.stop_sharing().expect("stop");
 }
 
@@ -432,15 +470,7 @@ fn fake_host(
                     &client_tag,
                     wrong_schema,
                 );
-                let encoded = serial_nexus_protocol::encode_bytes(wrong_schema);
-                serde_json::json!({
-                    "cx": "r",
-                    "v": 2,
-                    "tag": serial_nexus_protocol::encode_bytes(&tag),
-                    "payload_b64": encoded,
-                })
-                .to_string()
-                .into_bytes()
+                serde_json::to_vec(&CompactResult::new(tag, Some(wrong_schema))).unwrap()
             }
             "noncanonical-payload" => {
                 let canonical = serial_nexus_protocol::encode_bytes(&payload);
@@ -448,7 +478,7 @@ fn fake_host(
                 serde_json::json!({
                     "cx": "r",
                     "v": 2,
-                    "tag": serial_nexus_protocol::encode_bytes(&host_tag),
+                    "tag": serial_nexus_protocol::encode_canonical_base64url(&host_tag),
                     "payload_b64": padded,
                 })
                 .to_string()
@@ -479,10 +509,20 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
             .expect_err("a hostile host must be refused");
         let text = error.to_string();
-        assert!(
-            text.contains("host") || text.contains("authentication") || text.contains("invalid"),
-            "{mode} failed unexpectedly: {text}"
-        );
+        if mode == "signed-enroll-schema" {
+            assert!(
+                text.contains("protocol error"),
+                "a correctly signed wrong-schema session payload must fail post-authentication schema parsing: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("host")
+                    || text.contains("authentication")
+                    || text.contains("invalid")
+                    || text.contains("compact"),
+                "{mode} failed unexpectedly: {text}"
+            );
+        }
         host.join().expect("host thread").expect("host completed");
     }
     owner.stop_sharing().expect("stop");
