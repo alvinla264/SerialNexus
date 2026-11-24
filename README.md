@@ -111,7 +111,7 @@ for control, history, and lifecycle details.
   terminal starts a sharing session for one concrete address. The session lasts
   only while that terminal is running, exposes only the devices you checked, and
   requires remote clients to verify the host certificate and present the
-  credential in a session-only sharing key (one per role).
+  credential in a session-only sharing key. The default display is one 22-character compact sharing key that deliberately grants both a Human Connect session and AI enrollment; the Long format keeps the two distinct role-authenticated `snx1` keys.
 - **Private reporting.** Report suspected vulnerabilities as described in
   [SECURITY.md](SECURITY.md), not in a public issue.
 

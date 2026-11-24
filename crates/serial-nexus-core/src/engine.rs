@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use serial_nexus_protocol::{
     compact_client_tag, compact_host_tag, compact_transcript, decode_bytes, tags_equal, ClientKind,
-    CompactEnrolled, CompactHello, CompactKeys, CompactPurpose, CompactRole, ControlReleaseReason,
+    CompactEnrolled, CompactHello, CompactKey, CompactPurpose, CompactRole, ControlReleaseReason,
     ControlState, DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HelloParams,
     HelloResult, HistoryLine, Holder, OpenParams, OpenResult, PairingRole, ReadParams, ReadResult,
     RemoteAuthResult, Request, ResponseData, Role, ServerMessage, ShareCommitParams,
@@ -273,6 +273,54 @@ impl ShareGate {
     }
 }
 
+/// Test-only deterministic lifecycle pauses. Production never installs them;
+/// they exist so tests can prove the claim lock/state serialization windows and
+/// have no effect otherwise. The hook is consumed once.
+#[doc(hidden)]
+pub mod lifecycle_test_hooks {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    pub struct Pause {
+        pub reached: Sender<()>,
+        pub resume: Receiver<()>,
+    }
+
+    fn detach() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    fn connection_close() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn install_detach_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *detach().lock().expect("detach hook") = Some(Pause { reached, resume });
+    }
+
+    pub fn install_connection_close_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *connection_close().lock().expect("close hook") = Some(Pause { reached, resume });
+    }
+
+    pub(crate) fn pause_detach() {
+        let pause = detach().lock().expect("detach hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
+    }
+
+    pub(crate) fn pause_connection_close() {
+        let pause = connection_close().lock().expect("close hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
+    }
+}
+
 pub struct Engine {
     cfg: CoreConfig,
     socket: PathBuf,
@@ -468,6 +516,7 @@ impl Engine {
     fn detach_client_parts(&self, client_id: u64) -> Option<ClientParts> {
         let mut clients = self.clients.lock().expect("clients lock");
         let record = clients.remove(&client_id)?;
+        lifecycle_test_hooks::pause_detach();
         // Capture the remote session from the removed record; never lock
         // `sharing` here (handover already holds it and it is non-reentrant).
         let session = record.remote.clone();
@@ -2026,10 +2075,10 @@ impl Engine {
         }
         let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         // Binding is synchronous: a failure here leaves sharing off.
-        let compact = CompactKeys::generate().map_err(|_| {
+        let compact = CompactKey::generate().map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Internal,
-                "could not generate compact pairing keys",
+                "could not generate a compact sharing key",
             )
         })?;
         let prepared = share::prepare(
@@ -2127,10 +2176,10 @@ impl Engine {
     fn rotate_shared_keys(&self, client_id: u64) -> Result<ResponseData, ErrorBody> {
         let session = self.active_owner_session(client_id)?;
         let expected_epoch = session.epoch();
-        let compact = CompactKeys::generate().map_err(|_| {
+        let compact = CompactKey::generate().map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Internal,
-                "could not generate compact pairing keys",
+                "could not generate a compact sharing key",
             )
         })?;
         let mut keys = share::build_session_keys(
@@ -2319,7 +2368,7 @@ impl Engine {
         let (compact, auth, source_epoch) = {
             let keys = active.read_keys();
             (
-                keys.compact_keys().clone(),
+                keys.compact_key().clone(),
                 keys.compact_auth(),
                 keys.epoch(),
             )
@@ -2619,9 +2668,10 @@ impl Engine {
         Some((id, role))
     }
 
-    /// The compact authentication gated commit (§6.5/§9.5): one
-    /// `SessionKeys` snapshot, the dedicated `CompactAuth` critical section,
-    /// and registration before the gate is released.
+    /// The compact authentication gated commit (§6.5/§9.5): the capability
+    /// matrix first, then one `SessionKeys` snapshot, the dedicated
+    /// `CompactAuth` critical section, and registration before the gate is
+    /// released.
     #[allow(clippy::too_many_arguments)]
     pub fn authenticate_compact(
         &self,
@@ -2634,6 +2684,15 @@ impl Engine {
         events: Sender<ServerMessage>,
         name: Option<String>,
     ) -> CompactAuthOutcome {
+        // The matrix is protocol shape, not privilege. Refuse a pair the
+        // product does not have before any key work or counter change.
+        if !matches!(
+            (hello.role, hello.purpose),
+            (CompactRole::Human, CompactPurpose::Session)
+                | (CompactRole::Ai, CompactPurpose::Enroll)
+        ) {
+            return CompactAuthOutcome::Refused;
+        }
         let _gate = self.share_gate.read().expect("share gate");
         if session.is_stopped() || !self.is_active_session(session) {
             return CompactAuthOutcome::Refused;
@@ -2643,6 +2702,7 @@ impl Engine {
         };
         let keys = session.read_keys();
         let auth = keys.compact_auth();
+        let role = hello.role;
         let purpose = hello.purpose;
         let mut auth = auth.lock().expect("compact auth lock");
         // Sample the clock inside the dedicated critical section, so a thread
@@ -2653,25 +2713,10 @@ impl Engine {
                 retry_after_seconds,
             };
         }
-        // The transcript hashes the CANDIDATE role being tested, not the
-        // client's claim (§6.4); the claim is validated separately below.
-        let mut matched = None;
-        let mut matches = 0u8;
-        let mut matched_transcript = None;
-        for role in [CompactRole::Human, CompactRole::Ai] {
-            let transcript = compact_transcript(role, purpose, &nc, ns, ekm);
-            let key = keys.compact_keys().for_role(role);
-            let candidate = compact_client_tag(key, role, purpose, &transcript);
-            if tags_equal(&candidate, client_tag) {
-                matched = Some(role);
-                matched_transcript = Some(transcript);
-                matches = matches.saturating_add(1);
-            }
-        }
-        let transcript = matched_transcript
-            .unwrap_or_else(|| compact_transcript(CompactRole::Human, purpose, &nc, ns, ekm));
-        if matches != 1 {
-            // Zero: one failed proof. Two: fatal internal error, never a key.
+        let transcript = compact_transcript(role, purpose, &nc, ns, ekm);
+        let key = keys.compact_key();
+        let candidate = compact_client_tag(key, role, purpose, &transcript);
+        if !tags_equal(&candidate, client_tag) {
             let paused = auth.record_failure(now);
             if paused {
                 return CompactAuthOutcome::Paused {
@@ -2680,25 +2725,8 @@ impl Engine {
             }
             return CompactAuthOutcome::Refused;
         }
-        let matched = matched.expect("exactly one match");
-        // The proof verified, so the failure counter resets even if the claim
-        // or purpose is then refused.
         auth.record_success();
-        // The claim is validated separately and is not in the transcript, so
-        // this explicit refusal is mandatory.
-        if matched != hello.role {
-            return CompactAuthOutcome::Refused;
-        }
-        let allowed = matches!(
-            (matched, purpose),
-            (CompactRole::Human, CompactPurpose::Session)
-                | (CompactRole::Ai, CompactPurpose::Enroll)
-        );
-        if !allowed {
-            return CompactAuthOutcome::Refused;
-        }
         drop(auth);
-        let key = keys.compact_keys().for_role(matched);
         match purpose {
             CompactPurpose::Session => {
                 let kind = ClientKind::Human;
@@ -2721,7 +2749,7 @@ impl Engine {
                 };
                 let payload = serde_json::to_vec(&result).expect("auth result serializes");
                 let host_tag =
-                    compact_host_tag(key, matched, purpose, &transcript, client_tag, &payload);
+                    compact_host_tag(key, role, purpose, &transcript, client_tag, &payload);
                 CompactAuthOutcome::Session {
                     client_id: id,
                     host_tag,
@@ -2735,7 +2763,7 @@ impl Engine {
                 };
                 let payload = serde_json::to_vec(&enrolled).expect("enrollment serializes");
                 let host_tag =
-                    compact_host_tag(key, matched, purpose, &transcript, client_tag, &payload);
+                    compact_host_tag(key, role, purpose, &transcript, client_tag, &payload);
                 CompactAuthOutcome::Enroll { host_tag, payload }
             }
         }
@@ -3794,7 +3822,7 @@ mod identity_tests {
             &params,
             Vec::new(),
             ShareLimits::default(),
-            CompactKeys::generate().expect("compact"),
+            CompactKey::generate().expect("compact"),
             SharingSession::fresh_auth(),
             1,
         )
@@ -3805,7 +3833,7 @@ mod identity_tests {
             &params,
             Vec::new(),
             ShareLimits::default(),
-            CompactKeys::generate().expect("compact"),
+            CompactKey::generate().expect("compact"),
             SharingSession::fresh_auth(),
             1,
         )

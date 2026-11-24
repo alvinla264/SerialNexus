@@ -65,28 +65,26 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     let human_key = parse_key(&announcement.human_key, PairingRole::Human)?;
     let ai_key = parse_key(&announcement.ai_key, PairingRole::Ai)?;
     let mut steps = Steps::new();
-    let compact_human_key = CompactKey::decode(&announcement.compact_human)
-        .map_err(|error| format!("invalid compact human key: {error}"))?;
-    let compact_ai_key = CompactKey::decode(&announcement.compact_ai)
-        .map_err(|error| format!("invalid compact AI key: {error}"))?;
+    let compact_key = CompactKey::decode(&announcement.compact)
+        .map_err(|error| format!("invalid compact sharing key: {error}"))?;
 
-    // 0. Compact keys: a human session directly, and AI enrollment that
+    // 0. One compact key: a human session directly, and AI enrollment that
     // returns the normal long AI credential, both across the real containers.
     let _compact_human = steps.step(
-        "compact human key session",
+        "compact Human session with the one sharing key",
         (|| -> Result<RemoteClient, String> {
-            let client = RemoteClient::connect_compact(endpoint, &compact_human_key, STEP)
-                .map_err(|error| format!("compact human connect: {error}"))?;
+            let client = RemoteClient::connect_compact(endpoint, &compact_key, STEP)
+                .map_err(|error| format!("compact Human connect: {error}"))?;
             if client.role() != PairingRole::Human {
-                return Err("the compact human key did not pair as human".to_string());
+                return Err("the compact key did not open a Human session".to_string());
             }
             Ok(client)
         })(),
     )?;
     let enrolled_ai = steps.step(
-        "compact AI enrollment returns the long AI credential",
+        "the same compact key performs AI enrollment and returns the long AI credential",
         (|| -> Result<serial_nexus_protocol::CompactEnrolled, String> {
-            let enrolled = serial_nexus_client::enroll_compact_ai(endpoint, &compact_ai_key, STEP)
+            let enrolled = serial_nexus_client::enroll_compact_ai(endpoint, &compact_key, STEP)
                 .map_err(|error| format!("compact enrollment: {error}"))?;
             if enrolled.secret.role != PairingRole::Ai {
                 return Err("enrollment returned a non-AI credential".to_string());
@@ -434,7 +432,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
 
             // Compact cooldown: five failed proofs pause only new compact
             // pairing; the rotated long sessions above keep working.
-            let second_compact = CompactKey::decode(&second.compact_human)
+            let second_compact = CompactKey::decode(&second.compact)
                 .map_err(|error| format!("invalid rotated compact key: {error}"))?;
             let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
             let mut last = String::new();
@@ -1120,8 +1118,7 @@ mod tests {
             port: 0,
             human_key: String::new(),
             ai_key: String::new(),
-            compact_human: String::new(),
-            compact_ai: String::new(),
+            compact: String::new(),
         };
         assert!(endpoint_of(&announcement).is_err());
         announcement.port = 7331;

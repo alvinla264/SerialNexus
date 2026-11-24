@@ -200,20 +200,24 @@ See
 [Sharing devices on the LAN from the terminal](clients.md#sharing-devices-on-the-lan-from-the-terminal)
 for the controls.
 
-The Share page shows two clearly labelled, distinct **sharing keys**, one for
-a human terminal and one for MCP/AI. Each key bundles what authenticates the
-host with that role's credential:
+The Share page shows **one 22-character compact sharing key** by default,
+with a mandatory warning in the same panel: this one key lets a Human client
+connect **and** enrolls an AI peer; anyone who has it can do both and can
+pretend to be this host. An AI enrollment also receives this session's long AI
+credential, which keeps working until Refresh keys, endpoint handover or Stop
+sharing.
 
-- the **human key** goes into another terminal's Connect form, together with
-  the host address and port (use the page's Copy human key button
-  for the complete key, since selecting the wrapped rows adds line breaks);
-- the **AI key** is for the local terminal's MCP pairing action (`m` in the
-  sidebar), together with the host address and port. It writes the
-  owner-only `mcp-peers.json` that `serial-nexus-mcp` reads; follow the setup
-  and tool-call examples in
-  [`serial-nexus-mcp/README.md`](../crates/serial-nexus-mcp/README.md#reach-a-device-shared-by-another-host).
+- The same key goes into another terminal's Connect form (with the host address
+  and port) to open a **Human** session, or into the local terminal's MCP
+  pairing action (`m` in the sidebar) to **enroll an AI peer**. The MCP form
+  performs a real, user-initiated enrollment and then asks before writing the
+  owner-only `mcp-peers.json`; only the long AI credential is saved, never the
+  compact key.
+- The **Long format** shows the two distinct `snx1` keys, one per role, whose CA
+  and pinned leaf independently authenticate the host. The compact and long
+  formats never cross-parse.
 
-Treat either key as a password. Do not paste it into shell history, a
+Treat the key as a password.Treat the key as a password. Do not paste it into shell history, a
 repository, an issue or a tool call. Keys and credentials are per sharing
 session: stopping or restarting sharing invalidates the old ones, new ones must
 be paired, and an old key fails rather than connecting insecurely. Select the

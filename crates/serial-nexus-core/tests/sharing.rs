@@ -1329,7 +1329,7 @@ fn a_checked_but_never_opened_device_rejects_a_recycled_node() {
             max_connections: 1,
             max_pending_writes: 1,
         },
-        serial_nexus_protocol::CompactKeys::generate().expect("compact"),
+        serial_nexus_protocol::CompactKey::generate().expect("compact"),
         std::sync::Arc::new(std::sync::Mutex::new(
             serial_nexus_protocol::CompactAuth::new(),
         )),

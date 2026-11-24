@@ -248,20 +248,9 @@ fn start_sharing(tui: &mut Tui) -> Result<(), String> {
     click_text(tui, "[ Share: off ]")?;
     tui.wait_for_text("focus: share", STEP)?;
     click_text(tui, "[ Start sharing ]")?;
-    tui.wait_for_text("Human terminal key", STEP)
+    tui.wait_for_text("This one sharing key does two things", STEP)
 }
 
-fn stop_sharing(tui: &mut Tui) -> Result<(), String> {
-    click_text(tui, "[ Share: on ]")?;
-    tui.wait_for_text("focus: share", STEP)?;
-    click_text(tui, "[ Stop sharing ]")?;
-    tui.wait_for_text("[ Confirm stop ]", STEP)?;
-    click_text(tui, "[ Confirm stop ]")?;
-    tui.wait_for_text("sharing stopped", STEP)
-}
-
-/// Wait for the Share page's bound endpoint, copy both keys from the
-/// terminal's own OSC 52 requests, and write one private announcement.
 fn announce(
     tui: &mut Tui,
     state: &Path,
@@ -269,21 +258,24 @@ fn announce(
 ) -> Result<(SocketAddr, (String, String)), String> {
     let bind = wait_for_bind(tui)?;
     // A second announcement in the same terminal process may still be in Long
-    // format; select Compact explicitly before copying compact keys.
+    // format; select Compact explicitly before copying the compact key.
     if tui.text().contains("[ Format: Long") {
         click_text(tui, "[ Format: Long")?;
         tui.wait_for_text("[ Format: Compact", STEP)?;
     }
     let transcript = tui.raw_transcript().len();
-    click_text(tui, "[ Copy human key ]")?;
-    let compact_human = wait_for_new_copy(tui, transcript)?;
-    let transcript = tui.raw_transcript().len();
-    click_text(tui, "[ Copy MCP/AI key ]")?;
-    let compact_ai = wait_for_new_copy(tui, transcript)?;
-    serial_nexus_protocol::CompactKey::decode(&compact_human)
-        .map_err(|error| format!("the terminal copied an invalid compact human key: {error}"))?;
-    serial_nexus_protocol::CompactKey::decode(&compact_ai)
-        .map_err(|error| format!("the terminal copied an invalid compact AI key: {error}"))?;
+    click_text(tui, "[ Copy sharing key ]")?;
+    let compact = wait_for_new_copy(tui, transcript)?;
+    serial_nexus_protocol::CompactKey::decode(&compact)
+        .map_err(|error| format!("the terminal copied an invalid compact sharing key: {error}"))?;
+    // The combined-access warning must be visible with the key.
+    for line in [
+        "This one sharing key does two things",
+        "Anyone who has it can do both, and can pretend to be this host.",
+        "An AI enrollment also receives this session's AI credential",
+    ] {
+        tui.wait_for_text(line, STEP)?;
+    }
 
     click_text(tui, "[ Format: Compact")?;
     tui.wait_for_text("[ Format: Long", STEP)?;
@@ -306,8 +298,7 @@ fn announce(
         port: bind.port(),
         human_key: human.clone(),
         ai_key: ai.clone(),
-        compact_human,
-        compact_ai,
+        compact,
     };
     let bytes = serde_json::to_vec(&announcement).map_err(|error| error.to_string())?;
     write_private(&announcement_path(state, generation), &bytes).map_err(io_error)?;
@@ -423,22 +414,33 @@ fn uncheck_device(tui: &mut Tui, path: &str) -> Result<Option<String>, String> {
 }
 
 fn rotate(tui: &mut Tui, state: &Path, path: &str) -> Result<Option<String>, String> {
-    // The Share page is still open from session 1. Leave it, stop the
-    // session (fresh CA, leaf and credentials next time), re-check the device
-    // and start again.
+    // The Share page is still open from session 1. Re-check the unchecked
+    // device, then use the real mid-session Refresh action so the gate covers
+    // key rotation with the listener and session id kept.
     leave_share_page(tui)?;
     focus(tui, "sidebar")?;
-    stop_sharing(tui)?;
-    tui.wait_for_text("[ Share: off ]", STEP)?;
     open_settings(tui)?;
     set_device_checked(tui, path, true)?;
     tui.send(KEY_CTRL_S)?;
     wait_for_settings_applied(tui)?;
     focus(tui, "sidebar")?;
-    start_sharing(tui)?;
+    click_text(tui, "[ Share: on ]")?;
+    tui.wait_for_text("focus: share", STEP)?;
+    if tui.text().contains("[ Format: Long") {
+        click_text(tui, "[ Format: Long")?;
+        tui.wait_for_text("[ Format: Compact", STEP)?;
+    }
+    click_text(tui, "[ Refresh keys ]")?;
+    tui.wait_for_text(
+        "Rotate the sharing key, both long credentials and TLS material",
+        STEP,
+    )?;
+    click_text(tui, "[ Confirm refresh ]")?;
+    tui.wait_for_text("keys refreshed", STEP)?;
+    tui.wait_for_text("This one sharing key does two things", STEP)?;
     let (bind, _) = announce(tui, state, 2)?;
     Ok(Some(format!(
-        "host: sharing restarted on {bind}; previous keys are revoked"
+        "host: refreshed keys mid-session on {bind}; previous keys are revoked"
     )))
 }
 

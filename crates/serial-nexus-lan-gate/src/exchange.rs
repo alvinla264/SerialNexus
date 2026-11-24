@@ -36,10 +36,9 @@ pub struct Announcement {
     pub human_key: String,
     /// The MCP/AI sharing key (`snx1.ai.…`).
     pub ai_key: String,
-    /// The 22-character compact human key (default Share display).
-    pub compact_human: String,
-    /// The 22-character compact MCP/AI key (default Share display).
-    pub compact_ai: String,
+    /// The 22-character compact sharing key (default Share display). It
+    /// authorizes both a Human session and AI enrollment.
+    pub compact: String,
 }
 
 /// The announcement for sharing session `generation` (1-based).
@@ -289,8 +288,7 @@ mod tests {
             port: 7331,
             human_key: "snx1.human.abc".to_string(),
             ai_key: "snx1.ai.def".to_string(),
-            compact_human: "1111111111111111111111".to_string(),
-            compact_ai: "2222222222222222222222".to_string(),
+            compact: "1111111111111111111111".to_string(),
         };
         write_private(&path, serde_json::to_vec(&announcement).unwrap().as_slice()).expect("write");
         let metadata = fs::metadata(&path).expect("metadata");

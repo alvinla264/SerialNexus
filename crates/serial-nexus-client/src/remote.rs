@@ -237,7 +237,7 @@ impl RemoteClient {
         tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
         tcp.set_write_timeout(Some(Duration::from_millis(50)))?;
         let mut connection = rustls::Connection::Client(
-            rustls::ClientConnection::new(Arc::new(config), server_name)
+            rustls::ClientConnection::new(config.into(), server_name)
                 .map_err(|error| ClientError::Tls(error.to_string()))?,
         );
 
@@ -871,6 +871,21 @@ fn write_compact(
         .map_err(|error| ClientError::Authentication(format!("compact write failed: {error}")))
 }
 
+/// The one compact client TLS configuration: TLS 1.3 only, the private
+/// accept-any-certificate verifier, and resumption disabled so every compact
+/// connection runs a full handshake and a fresh exporter-bound proof.
+fn compact_client_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ClientError::Tls(error.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
 /// The compact handshake. Returns the still-open connection, its decoder, the
 /// authenticated payload octets and the client id the host reported.
 fn compact_handshake(
@@ -882,22 +897,14 @@ fn compact_handshake(
 ) -> Result<(rustls::Connection, TcpStream, FrameDecoder, Vec<u8>), ClientError> {
     endpoint.validate().map_err(ClientError::EndpointMismatch)?;
     let address = endpoint.canonical().socket_addr();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| ClientError::Tls(error.to_string()))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-    // Every compact connection is a full handshake.
-    config.resumption = rustls::client::Resumption::disabled();
+    let config = compact_client_config()?;
     let server_name = ServerName::IpAddress(RemoteEndpoint::canonical_ip(endpoint.address).into());
     let mut tcp = TcpStream::connect_timeout(&address, timeout)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
     tcp.set_write_timeout(Some(Duration::from_millis(50)))?;
     let mut connection = rustls::Connection::Client(
-        rustls::ClientConnection::new(Arc::new(config), server_name)
+        rustls::ClientConnection::new(config, server_name)
             .map_err(|error| ClientError::Tls(error.to_string()))?,
     );
     let deadline = Instant::now() + timeout;
@@ -1154,5 +1161,20 @@ mod tests {
             Event::TransportClosed { reason } => assert_eq!(reason, "resumed"),
             other => panic!("unexpected event {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_config_tests {
+    use super::*;
+
+    #[test]
+    fn the_compact_tls_config_disables_resumption() {
+        let config = compact_client_config().expect("config");
+        assert!(
+            format!("{:?}", config.resumption).contains("Disabled"),
+            "every compact connection must be a full handshake: {:?}",
+            config.resumption
+        );
     }
 }

@@ -1,0 +1,93 @@
+//! Documentation trust-model regression scan (design §12.3, test 40).
+//!
+//! The compact one-key decision changes the default pairing story. These are
+//! the terms that must be present, and the retired two-key phrases that must
+//! not reappear as if they still described the default.
+
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+fn read(relative: &str) -> String {
+    let path = root().join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn normalized(relative: &str) -> String {
+    read(relative)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_default_pairing_guides_describe_the_one_compact_key_and_its_combined_access() {
+    let sharing = normalized("docs/sharing.md");
+    for needed in [
+        "one compact sharing key",
+        "both capabilities",
+        "enrolls an AI peer",
+        "impersonate this host",
+        "long AI credential",
+        "endpoint handover",
+        "Refresh keys",
+    ] {
+        assert!(sharing.contains(needed), "docs/sharing.md is missing {needed:?}");
+    }
+    assert!(normalized("GLOSSARY.md").contains("One key deliberately grants both capabilities"));
+    assert!(normalized("README.md").contains("one 22-character compact sharing key"));
+    assert!(normalized("docs/getting-started.md").contains("one 22-character compact sharing key"));
+    assert!(normalized("docs/clients.md").contains("one 22-character compact sharing key"));
+    assert!(normalized("docs/release-notes-v0.1.md").contains("one 22-character compact sharing key"));
+    assert!(normalized("crates/serial-nexus-mcp/README.md").contains("compact sharing key"));
+}
+
+#[test]
+fn the_security_notes_keep_the_combined_access_and_accepted_risks_explicit() {
+    let security = read("SECURITY.md");
+    for needed in [
+        "both capabilities",
+        "impersonate the host",
+        "long AI credential",
+        "rogue enrollment",
+        "60",
+    ] {
+        assert!(security.contains(needed), "SECURITY.md is missing {needed:?}");
+    }
+}
+
+#[test]
+fn retired_two_key_default_language_does_not_reappear() {
+    let files = [
+        "README.md",
+        "GLOSSARY.md",
+        "SECURITY.md",
+        "docs/sharing.md",
+        "docs/clients.md",
+        "docs/getting-started.md",
+        "docs/development.md",
+        "docs/release-notes-v0.1.md",
+        "crates/serial-nexus-mcp/README.md",
+    ];
+    for file in files {
+        let text = read(file).to_lowercase();
+        for forbidden in [
+            "compact human key",
+            "compact ai key",
+            "two compact keys",
+            "both compact keys",
+            "saving never connects",
+            "saving a key never connects",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{file} still contains retired default wording {forbidden:?}"
+            );
+        }
+    }
+}

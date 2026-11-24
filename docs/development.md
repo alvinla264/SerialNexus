@@ -158,8 +158,9 @@ Further terminal coverage uses real core/client seams and dedicated PTY flows:
   older advanced fields, and the MCP pairing form's add/replace/cancel and
   failed-save paths preserving every other entry.
 - `pty_sharing.rs` and `pty_remote.rs`: the actual rendered and keyboard-driven
-  Share/Pairing and Connect workflows, including both labelled keys, the
-  advanced toggle, a whole long key pasted as one bracketed paste, the
+  Share/Pairing and Connect workflows, including the one compact key and its
+  combined-access warning, the two long keys in Long view, the advanced toggle,
+  a whole long key pasted as one bracketed paste, the
   soft-wrapped copy fallback, and device access on the host. One test pins the
   terminal reader's drain invariant: a paste larger than crossterm's 1024-byte
   buffer followed by Esc must both be processed with no extra wakeup; the

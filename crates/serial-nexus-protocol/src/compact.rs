@@ -25,7 +25,7 @@ pub const COMPACT_KEY_BYTES: usize = 16;
 /// Exact compact-key length in display characters.
 pub const COMPACT_KEY_CHARS: usize = 22;
 /// Version of the compact envelope.
-pub const COMPACT_VERSION: u32 = 1;
+pub const COMPACT_VERSION: u32 = 2;
 /// Most compact authentication failures before new compact pairing pauses.
 pub const MAX_COMPACT_FAILURES: u32 = 5;
 /// How long a compact pairing pause lasts.
@@ -41,9 +41,9 @@ pub const MAX_COMPACT_RESULT_BYTES: usize = 8 * 1024;
 pub const MAX_COMPACT_ERROR_BYTES: usize = 256;
 
 /// Domain-separation label for the authentication transcript.
-pub const COMPACT_TRANSCRIPT_LABEL: &[u8] = b"SNX2-COMPACT-AUTH-v1";
-/// HKDF salt prefix for the compact key.
-pub const COMPACT_SALT_LABEL: &[u8] = b"SNX2 compact key v1";
+pub const COMPACT_TRANSCRIPT_LABEL: &[u8] = b"SNX2-COMPACT-AUTH-v2";
+/// HKDF salt prefix for one capability of the compact key.
+pub const COMPACT_SALT_LABEL: &[u8] = b"SNX2 compact capability v1";
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -207,30 +207,6 @@ impl CompactPurpose {
         match self {
             CompactPurpose::Session => 1,
             CompactPurpose::Enroll => 2,
-        }
-    }
-}
-
-/// The two compact keys of one sharing identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompactKeys {
-    pub human: CompactKey,
-    pub ai: CompactKey,
-}
-
-impl CompactKeys {
-    pub fn generate() -> Result<Self, CompactKeyError> {
-        Ok(Self {
-            human: CompactKey::generate()?,
-            ai: CompactKey::generate()?,
-        })
-    }
-
-    /// The stored key for a candidate role.
-    pub fn for_role(&self, role: CompactRole) -> &CompactKey {
-        match role {
-            CompactRole::Human => &self.human,
-            CompactRole::Ai => &self.ai,
         }
     }
 }
@@ -792,8 +768,8 @@ impl ring::hkdf::KeyType for Len32 {
     }
 }
 
-fn hkdf_expand(prk: &ring::hkdf::Prk, label: &[u8], purpose: CompactPurpose) -> [u8; 32] {
-    let info = [label, &[purpose.as_byte()]];
+fn hkdf_expand(prk: &ring::hkdf::Prk, label: &[u8]) -> [u8; 32] {
+    let info: [&[u8]; 1] = [label];
     let okm = prk
         .expand(&info, Len32)
         .expect("HKDF-SHA256 expand of 32 bytes always succeeds");
@@ -804,19 +780,24 @@ fn hkdf_expand(prk: &ring::hkdf::Prk, label: &[u8], purpose: CompactPurpose) -> 
 }
 
 /// Derive the two directional HMAC keys for one role and purpose.
+///
+/// The capability (`role`, `purpose`) is in the extract salt; the expansion
+/// info is only the direction, so a tag made for one capability never
+/// verifies for the other.
 pub fn compact_direction_keys(
     key: &CompactKey,
     role: CompactRole,
     purpose: CompactPurpose,
 ) -> ([u8; 32], [u8; 32]) {
-    let mut salt = Vec::with_capacity(COMPACT_SALT_LABEL.len() + 1);
+    let mut salt = Vec::with_capacity(COMPACT_SALT_LABEL.len() + 2);
     salt.extend_from_slice(COMPACT_SALT_LABEL);
     salt.push(role.as_byte());
+    salt.push(purpose.as_byte());
     let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &salt);
     let prk = salt.extract(key.as_bytes());
     (
-        hkdf_expand(&prk, b"client-to-host", purpose),
-        hkdf_expand(&prk, b"host-to-client", purpose),
+        hkdf_expand(&prk, b"client-to-host"),
+        hkdf_expand(&prk, b"host-to-client"),
     )
 }
 
@@ -953,11 +934,11 @@ mod tests {
             .unwrap();
         let transcript =
             compact_transcript(CompactRole::Ai, CompactPurpose::Enroll, &nc, &ns, &ekm);
-        let payload = b"ENROLLED-CREDENTIAL-AND-CA";
+        let payload = b"ENROLLED-CREDENTIAL-AND-CA:";
         let client = compact_client_tag(&key, CompactRole::Ai, CompactPurpose::Enroll, &transcript);
         assert_eq!(
             client,
-            hex32("2e2a7bed3a9d55870d0ac26d41d368d392ef9b0e5274ddc6383d1140255173e8")
+            hex32("d24034d5009b48c5e7680c228f11f9dd90a75ab98267838d93b0d7457a8488e0")
         );
         let host = compact_host_tag(
             &key,
@@ -969,7 +950,7 @@ mod tests {
         );
         assert_eq!(
             host,
-            hex32("b993874575a713a5f32c5766c2b874edbf9b4ef6f71dcd7c96b93f8ad5d2f5d6")
+            hex32("754c5ffda63bf947bc234837eedf78de99832c87e42a28a8ecf15366be6a1d0d")
         );
 
         let transcript =
@@ -982,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             client,
-            hex32("428e10dee1957d35d31f397b06bfb56c6e2412a3a5fc14173eccf7da7104dc6f")
+            hex32("8ba8b642b9354ae29e24bc713a2c9cd8071d7ca067a64d85ad81c9cad75d3b48")
         );
         let host = compact_host_tag(
             &key,
@@ -994,8 +975,51 @@ mod tests {
         );
         assert_eq!(
             host,
-            hex32("c98971e3e0dcf516568ec17adb761fa35e1c03258555b00d378c6c11fa9be7f3")
+            hex32("52c3a04e58c1699e7da2ae8f7ee4b6825057722e34bb1be7ba74cdebbe225f42")
         );
+    }
+
+    #[test]
+    fn one_key_separates_capabilities_and_directions() {
+        let key = CompactKey::from_bytes([0xABu8; 16]);
+        let nc = [1u8; 16];
+        let ns = [2u8; 16];
+        let ekm = [3u8; 32];
+        let session_t =
+            compact_transcript(CompactRole::Human, CompactPurpose::Session, &nc, &ns, &ekm);
+        let enroll_t = compact_transcript(CompactRole::Ai, CompactPurpose::Enroll, &nc, &ns, &ekm);
+        let (session_c2h, session_h2c) =
+            compact_direction_keys(&key, CompactRole::Human, CompactPurpose::Session);
+        let (enroll_c2h, enroll_h2c) =
+            compact_direction_keys(&key, CompactRole::Ai, CompactPurpose::Enroll);
+        assert_ne!(session_c2h, session_h2c);
+        assert_ne!(enroll_c2h, enroll_h2c);
+        assert_ne!(session_c2h, enroll_c2h);
+        assert_ne!(session_h2c, enroll_h2c);
+        for derived in [session_c2h, session_h2c, enroll_c2h, enroll_h2c] {
+            assert_ne!(derived.as_slice(), key.as_bytes());
+        }
+        let session_client = compact_client_tag(
+            &key,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            &session_t,
+        );
+        let enroll_client =
+            compact_client_tag(&key, CompactRole::Ai, CompactPurpose::Enroll, &enroll_t);
+        assert_ne!(session_client, enroll_client);
+        // A recorded session tag cannot be relabelled as enrollment even with
+        // the enrollment transcript.
+        assert!(!tags_equal(&session_client, &enroll_client));
+        let enroll_host = compact_host_tag(
+            &key,
+            CompactRole::Ai,
+            CompactPurpose::Enroll,
+            &enroll_t,
+            &enroll_client,
+            b"payload",
+        );
+        assert!(!tags_equal(&session_client, &enroll_host));
     }
 
     #[test]
@@ -1028,14 +1052,14 @@ mod tests {
         // Unknown `cx`, a non-string `cx`, a duplicate and a wrong version are
         // all fatal.
         for body in [
-            br#"{"cx":"z","v":1}"#.as_slice(),
-            br#"{"cx":1,"v":1}"#.as_slice(),
-            br#"{"cx":"h","cx":"h","v":1,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"z","v":2}"#.as_slice(),
+            br#"{"cx":1,"v":2}"#.as_slice(),
+            br#"{"cx":"h","cx":"h","v":2,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
         ] {
             assert_eq!(classify_remote_frame(body), Err(CompactFrameError));
         }
         let mut bad = hello.clone();
-        bad.v = 2;
+        bad.v = 1;
         assert_eq!(
             classify_remote_frame(&serde_json::to_vec(&bad).unwrap()),
             Err(CompactFrameError)
@@ -1093,7 +1117,7 @@ mod tests {
     fn a_compact_hybrid_after_authentication_is_fatal_on_both_paths() {
         // The permissive request parser would accept this as a Ping; the
         // explicit post-auth top-level `cx` check refuses it.
-        let hybrid = br#"{"id":7,"method":"ping","cx":"e","v":1,"code":"refused"}"#;
+        let hybrid = br#"{"id":7,"method":"ping","cx":"e","v":2,"code":"refused"}"#;
         assert_eq!(
             crate::RemoteRequestMessage::decode(hybrid)
                 .unwrap_err()
@@ -1178,7 +1202,7 @@ mod tests {
     fn a_value_parse_failure_never_falls_back_to_legacy() {
         // serde_json::Value rejects 1e400, while the permissive legacy parser
         // can skip it as an unknown field. The dispatcher must fail closed.
-        let hybrid = br#"{"cx":"h","v":1,"credential":"x","protocol":1,"ignored":1e400}"#;
+        let hybrid = br#"{"cx":"h","v":2,"credential":"x","protocol":1,"ignored":1e400}"#;
         assert!(serde_json::from_slice::<serde_json::Value>(hybrid).is_err());
         assert_eq!(classify_remote_frame(hybrid), Err(CompactFrameError));
         assert!(serde_json::from_slice::<crate::RemoteAuth>(hybrid).is_ok());
@@ -1186,11 +1210,11 @@ mod tests {
 
     #[test]
     fn an_explicit_null_retry_field_is_not_a_valid_error_frame() {
-        let body = br#"{"cx":"e","v":1,"code":"refused","retry_after_seconds":null}"#;
+        let body = br#"{"cx":"e","v":2,"code":"refused","retry_after_seconds":null}"#;
         assert_eq!(classify_remote_frame(body), Err(CompactFrameError));
-        let paused = br#"{"cx":"e","v":1,"code":"paused","retry_after_seconds":null}"#;
+        let paused = br#"{"cx":"e","v":2,"code":"paused","retry_after_seconds":null}"#;
         assert_eq!(classify_remote_frame(paused), Err(CompactFrameError));
-        let ok = br#"{"cx":"e","v":1,"code":"paused","retry_after_seconds":60}"#;
+        let ok = br#"{"cx":"e","v":2,"code":"paused","retry_after_seconds":60}"#;
         assert!(classify_remote_frame(ok).is_ok());
     }
 

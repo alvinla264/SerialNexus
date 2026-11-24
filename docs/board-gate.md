@@ -9,8 +9,9 @@ and one real LAN address, and never flashes the board or changes firmware.
 1. The core starts beside the normal one on a private socket.
 2. A local terminal client opens the real board (local behaviour intact).
 3. Sharing starts on one concrete LAN IPv4/IPv6 address; the owner gets a
-   session, host pin and human pairing credential, and the terminal's pairing
-   view renders two distinct sharing keys that decode to those values.
+   session, host pin and both long credentials, and the terminal's pairing view
+   renders one compact sharing key with its combined-access warning plus the
+   two distinct long keys in Long view.
 4. A remote human client pairs over TLS, verifies the host CA and pinned leaf,
    authenticates with the credential bundled in the human sharing key and
    derives its role from it. The older separate fields (address, port, CA,
@@ -22,9 +23,9 @@ and one real LAN address, and never flashes the board or changes firmware.
    still works after sharing stops.
 
 It runs the coordinator's exact-head acceptance for the sharing-key flow as
-well: the Share page's two keys, a human key paired through the normal form,
-an old key failing after a sharing restart, and the terminal's MCP pairing
-action saving the AI key that the remote MCP gate then uses. It does not test
+well: the Share page's one compact key, that same key opening a Human session
+and enrolling AI, an old key failing after Refresh, and the terminal's MCP
+pairing action saving the long AI credential that the remote MCP gate uses. It does not test
 firmware behaviour beyond what the existing firmware prints or echoes,
 NAT/firewalls, or the terminal UI beyond those pairing actions. The
 `serial-nexus-mcp` crate adds a companion ignored gate that exercises the actual
@@ -95,41 +96,42 @@ hardware. On the coordinator's machine:
 1. Start the host terminal. Open the Share page (`s`/`p` or the sidebar's
    Share button), set a concrete LAN address and port, check the board, and
    press the page's explicit `[ Start sharing ]`; opening the page must not
-   start a listener. Confirm it shows the bound address, a **Human terminal
-   key** and a distinct **MCP/AI key** in the default **Compact (22
-   characters)** format, plus visible `[ Copy human key ]`, `[ Copy MCP/AI
-   key ]`, `[ Show human key ]`, `[ Show MCP/AI key ]` and a separate
-   `[ Refresh keys ]` button. Select `[ Format: Long ]` and confirm the two
-   long `snx1.` keys and the same Copy/Show actions; select Compact again.
-   Activate the Advanced row and confirm the older host fields (host name,
-   `certificate SHA-256`, CA and two raw credentials) are still shown; activate
-   the Advanced row again. Keep sharing on for the remote pairing and connection
-   below.
+   start a listener. Confirm it shows the bound address, **one 22-character
+   compact sharing key**, the mandatory three-line combined-access warning in
+   the same panel above the key, and visible `[ Copy sharing key ]`,
+   `[ Show sharing key ]` and a separate `[ Refresh keys ]` button. Confirm the
+   warning names both capabilities, host impersonation and the long-AI-
+   credential lifetime. Select `[ Format: Long ]` and confirm the two distinct
+   long `snx1.` keys and their role-specific Copy/Show actions; select Compact
+   again. Activate the Advanced row and confirm the older host fields (host
+   name, `certificate SHA-256`, CA and two raw credentials) are still shown;
+   activate the Advanced row again. Keep sharing on.
 2. Start a second `serial-nexus-terminal` on another machine (or another
    user's session). `[ Connect ]`, type the host address and port, then paste
-   the whole **compact human key** in one action and press Enter. Confirm the
+   the whole **compact sharing key** in one action and press Enter. Confirm the
    board appears under `Remote <address:port>`, open it and read real firmware
-   output. This proves the compact session path, the exporter-bound host proof,
-   strict role checks and the selected-device ACL. Repeat with the Long format
-   key to prove the independently authenticated long path still wins.
-3. With the remote attached, activate the host's `[ Refresh keys ]`, confirm,
-   and check that every remote client disconnects and the notice says the keys
-   were refreshed. In the second terminal, try the same old compact human key
-   again: it must fail clearly (`check the key and address`), must not print the
-   key and must not fall back to an unverified connection. Pair again with the
-   new compact key from the host. Refresh rotates both compact keys, both long
-   credentials and the TLS material while the listener, address and checked
-   board stay the same.
+   output. This proves the `(human, session)` compact path, the exporter-bound
+   host proof, the selected-device ACL and no fallback. Repeat with the Long
+   format Human key to prove the independently authenticated long path.
+3. With the remote attached, activate the host's `[ Refresh keys ]`, confirm the
+   prompt that names the one sharing key, both long credentials, TLS material
+   and disconnecting every Human and AI client, and check that every remote
+   client disconnects. In the second terminal, the same old compact key must
+   fail clearly and must not print the key or fall back. Pair again with the new
+   compact key. Refresh rotates the one compact key, both long credentials and
+   the TLS material while the listener, address and checked board stay the same.
 4. In the host terminal's sidebar press `m`, enter the address, port and the
-   host's new **compact MCP/AI key**, and press Enter. Confirm the terminal
-   first says `Save this MCP/AI pairing …? Enter saves, Esc cancels` and that
-   `~/.config/serial-nexus/mcp-peers.json` does not yet exist. Press Enter and
-   confirm the terminal says the MCP pairing was saved, the file is mode `0600`,
-   and it contains only the normal long AI credential, CA and pin (never the
-   compact key). Press `m` again with the same endpoint and confirm that the
-   first Enter asks before replacing, Esc cancels without changing the file,
-   and the second Enter replaces it. Confirm that after a Refresh a new compact
-   AI enrollment is required because the old long credential is revoked.
+   **same compact sharing key**, and press Enter. Confirm the terminal performs
+   a user-initiated enrollment and first says `Save this MCP/AI pairing …?
+   Enter saves, Esc cancels` and that `~/.config/serial-nexus/mcp-peers.json`
+   does not yet exist. Press Enter and confirm the terminal says the MCP pairing
+   was saved, the file is mode `0600`, and it contains only the normal long AI
+   credential, CA and pin (never the compact key). Press `m` again with the same
+   endpoint and confirm that the first Enter asks before replacing, Esc cancels
+   without changing the file, and the second Enter replaces it. Confirm that
+   after a Refresh the old long AI credential is revoked and a new compact
+   enrollment is required; the same compact key still works for Human Connect
+   and AI enrollment after an endpoint handover, while the long keys rotate.
 5. Keep that terminal (which owns the sharing session) running and run the
    terminal-written MCP gate from the same exact head:
 

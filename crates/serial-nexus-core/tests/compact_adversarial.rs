@@ -78,10 +78,6 @@ fn started() -> (Client, SimulatedDevice, ShareSessionInfo) {
     (owner, device, info)
 }
 
-fn endpoint(info: &ShareSessionInfo) -> RemoteEndpoint {
-    RemoteEndpoint::from_socket_addr(info.host.address).canonical()
-}
-
 #[derive(Debug)]
 struct AcceptAnyCert;
 impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
@@ -118,7 +114,9 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-fn client_config(versions: &[&'static rustls::SupportedProtocolVersion]) -> Arc<rustls::ClientConfig> {
+fn client_config(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
@@ -183,19 +181,18 @@ fn server_complete_tls(
     Ok(())
 }
 
-/// A raw compact client. It can claim one role while computing the MAC with
+/// A raw compact client. It can claim one role while computing the MAC for
 /// another candidate role, and it supplies its own `nc`.
 struct RawPeer {
-    conn: rustls::Connection,
-    tcp: TcpStream,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     ekm: [u8; 32],
 }
 
 impl RawPeer {
     fn connect(addr: std::net::SocketAddr) -> Result<Self, String> {
         let config = client_config(&[&rustls::version::TLS13]);
-        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
+        let mut tcp =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
         let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
         let mut client =
             rustls::ClientConnection::new(config, server_name).map_err(|e| e.to_string())?;
@@ -204,19 +201,18 @@ impl RawPeer {
             .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            conn: rustls::Connection::Client(client),
-            tcp,
+            stream: rustls::StreamOwned::new(client, tcp),
             ekm,
         })
     }
 
     fn send<T: serde::Serialize>(&mut self, message: &T) -> Result<(), String> {
         let body = serde_json::to_vec(message).map_err(|e| e.to_string())?;
-        write_frame(&mut self.conn, &body)
+        write_frame(&mut self.stream, &body)
     }
 
     fn recv(&mut self) -> Result<CompactFrame, String> {
-        let body = read_frame(&mut self.conn)?;
+        let body = read_frame(&mut self.stream)?;
         match classify_remote_frame(&body) {
             Ok(Some(frame)) => Ok(frame),
             Ok(None) => Err("no compact frame".into()),
@@ -234,6 +230,7 @@ fn raw_exchange(
     claim: CompactRole,
     purpose: CompactPurpose,
     nc: [u8; 16],
+    omit_ekm: bool,
 ) -> Result<(CompactFrame, [u8; 32]), String> {
     let mut peer = RawPeer::connect(addr)?;
     let hello = CompactHello::new(nc, claim, purpose, None);
@@ -243,7 +240,8 @@ fn raw_exchange(
         CompactFrame::Error(error) => return Ok((CompactFrame::Error(error), [0u8; 32])),
         other => return Err(format!("unexpected frame {other:?}")),
     };
-    let transcript = compact_transcript(candidate, purpose, &nc, &ns, &peer.ekm);
+    let ekm = if omit_ekm { [0u8; 32] } else { peer.ekm };
+    let transcript = compact_transcript(candidate, purpose, &nc, &ns, &ekm);
     let tag = compact_client_tag(key, candidate, purpose, &transcript);
     peer.send(&CompactConfirm::new(tag))?;
     Ok((peer.recv()?, tag))
@@ -252,7 +250,7 @@ fn raw_exchange(
 #[test]
 fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
     let (owner, _device, info) = started();
-    let key = info.compact_human.clone();
+    let key = info.compact.clone();
     let nc = [0x42u8; 16];
     let ns = [0x77u8; 16];
     compact_test_hooks::set(Some(ns), false);
@@ -264,6 +262,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         CompactRole::Human,
         CompactPurpose::Session,
         nc,
+        false,
     )
     .expect("first exchange");
     assert!(
@@ -287,7 +286,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         .expect("confirm");
     let refused = replay.recv().expect("refusal");
     assert!(
-        matches!(refused, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+        matches!(&refused, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
         "a proof bound to another exporter must be refused: {refused:?}"
     );
 
@@ -301,6 +300,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         CompactRole::Human,
         CompactPurpose::Session,
         nc,
+        true,
     )
     .expect("control exchange");
     assert!(matches!(control_first, CompactFrame::Result(_)));
@@ -327,35 +327,39 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
 }
 
 #[test]
-fn a_role_claim_that_differs_from_the_matching_key_is_refused() {
+fn a_recorded_human_proof_cannot_be_relabelled_as_ai_enrollment() {
     let (owner, _device, info) = started();
-    // Compute with the AI candidate role but claim human.
+    // Compute the tag for (human, session) but claim (ai, enroll). With one
+    // key the host derives the claimed capability once, so the tag fails.
     let (frame, _) = raw_exchange(
         info.host.address,
-        &info.compact_ai,
-        CompactRole::Ai,
+        &info.compact,
         CompactRole::Human,
+        CompactRole::Ai,
         CompactPurpose::Enroll,
         [9u8; 16],
+        false,
     )
     .expect("exchange");
     assert!(
-        matches!(frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
-        "a matching-key/wrong-claim proof must be refused: {frame:?}"
+        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+        "a cross-capability proof must be refused: {frame:?}"
     );
-    // Human key with enroll purpose: matrix refusal.
+    // A claimed (human, enroll) pair is refused by the matrix before any key
+    // work; no counter change.
     let (frame, _) = raw_exchange(
         info.host.address,
-        &info.compact_human,
+        &info.compact,
         CompactRole::Human,
         CompactRole::Human,
         CompactPurpose::Enroll,
         [10u8; 16],
+        false,
     )
     .expect("exchange");
     assert!(
-        matches!(frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
-        "a human key must not enroll: {frame:?}"
+        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+        "a refused matrix pair must not derive: {frame:?}"
     );
     owner.stop_sharing().expect("stop");
 }
@@ -372,8 +376,11 @@ fn fake_host(
         let ekm = conn
             .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
             .map_err(|e| e.to_string())?;
+        let mut conn = rustls::StreamOwned::new(conn, tcp);
         let hello_body = read_frame(&mut conn)?;
-        let Some(CompactFrame::Hello(hello)) = classify_remote_frame(&hello_body).map_err(|_| "hello")? else {
+        let Some(CompactFrame::Hello(hello)) =
+            classify_remote_frame(&hello_body).map_err(|_| "hello")?
+        else {
             return Err("not a hello".into());
         };
         let ns = [0x55u8; 16];
@@ -381,29 +388,74 @@ fn fake_host(
         let body = serde_json::to_vec(&challenge).map_err(|e| e.to_string())?;
         write_frame(&mut conn, &body)?;
         let confirm_body = read_frame(&mut conn)?;
-        let Some(CompactFrame::Confirm(confirm)) = classify_remote_frame(&confirm_body).map_err(|_| "confirm")? else {
+        let Some(CompactFrame::Confirm(confirm)) =
+            classify_remote_frame(&confirm_body).map_err(|_| "confirm")?
+        else {
             return Err("not a confirm".into());
         };
         let client_tag = confirm.tag().ok_or("no client tag")?;
         let nc = hello.nonce().ok_or("no nc")?;
-        let role = match hello.role {
-            CompactRole::Human => CompactRole::Human,
-            CompactRole::Ai => CompactRole::Ai,
-        };
+        let role = hello.role;
         let transcript = compact_transcript(role, hello.purpose, &nc, &ns, &ekm);
         let payload = b"authenticated-payload".to_vec();
-        let host_tag = compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, &payload);
-        let result = match mode {
-            "reflection" => CompactResult::new(client_tag, Some(&payload)),
-            "tampered-payload" => CompactResult::new(host_tag, Some(b"tampered-payload")),
+        let host_tag = compact_host_tag(
+            &key,
+            role,
+            hello.purpose,
+            &transcript,
+            &client_tag,
+            &payload,
+        );
+        let body = match mode {
+            "reflection" => {
+                serde_json::to_vec(&CompactResult::new(client_tag, Some(&payload))).unwrap()
+            }
+            "tampered-payload" => {
+                serde_json::to_vec(&CompactResult::new(host_tag, Some(b"tampered-payload")))
+                    .unwrap()
+            }
             "bad-tag" => {
                 let mut bad = host_tag;
                 bad[0] ^= 1;
-                CompactResult::new(bad, Some(&payload))
+                serde_json::to_vec(&CompactResult::new(bad, Some(&payload))).unwrap()
             }
-            _ => CompactResult::new(host_tag, Some(&payload)),
+            "signed-enroll-schema" => {
+                // The host holds the key, so it can correctly sign any bytes.
+                // The tag verifies; the session schema must then reject these
+                // enrollment-shaped octets before anything is trusted.
+                let wrong_schema = br#"{"host":{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"00"},"secret":{"role":"ai","credential":"x"}}"#;
+                let tag = compact_host_tag(
+                    &key,
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    &transcript,
+                    &client_tag,
+                    wrong_schema,
+                );
+                let encoded = serial_nexus_protocol::encode_bytes(wrong_schema);
+                serde_json::json!({
+                    "cx": "r",
+                    "v": 2,
+                    "tag": serial_nexus_protocol::encode_bytes(&tag),
+                    "payload_b64": encoded,
+                })
+                .to_string()
+                .into_bytes()
+            }
+            "noncanonical-payload" => {
+                let canonical = serial_nexus_protocol::encode_bytes(&payload);
+                let padded = format!("{canonical}==");
+                serde_json::json!({
+                    "cx": "r",
+                    "v": 2,
+                    "tag": serial_nexus_protocol::encode_bytes(&host_tag),
+                    "payload_b64": padded,
+                })
+                .to_string()
+                .into_bytes()
+            }
+            _ => serde_json::to_vec(&CompactResult::new(host_tag, Some(&payload))).unwrap(),
         };
-        let body = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
         write_frame(&mut conn, &body)?;
         Ok(())
     })
@@ -412,13 +464,19 @@ fn fake_host(
 #[test]
 fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
     let (owner, _device, info) = started();
-    for mode in ["reflection", "tampered-payload", "bad-tag"] {
+    for mode in [
+        "reflection",
+        "tampered-payload",
+        "bad-tag",
+        "signed-enroll-schema",
+        "noncanonical-payload",
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
         let addr = listener.local_addr().expect("addr");
-        let key = info.compact_human.clone();
+        let key = info.compact.clone();
         let host = fake_host(listener, key, mode);
         let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
-        let error = RemoteClient::connect_compact(endpoint, &info.compact_human, Duration::from_secs(3))
+        let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
             .expect_err("a hostile host must be refused");
         let text = error.to_string();
         assert!(
@@ -444,14 +502,16 @@ fn a_tls12_only_client_is_refused_without_a_session() {
         // bounded unsupported error and close, never downgrade.
         let hello = CompactHello::new([1u8; 16], CompactRole::Human, CompactPurpose::Session, None);
         let body = serde_json::to_vec(&hello).expect("hello");
-        let _ = write_frame(&mut client, &body);
+        let _ = write_frame(&mut client.writer(), &body);
         let mut length = [0u8; 4];
-        if client.read(&mut length).is_ok() {
+        if client.reader().read(&mut length).is_ok() {
             let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
-            let _ = client.read(&mut body);
-            let frame = classify_remote_frame(&body).expect("frame").expect("compact");
+            let _ = client.reader().read(&mut body);
+            let frame = classify_remote_frame(&body)
+                .expect("frame")
+                .expect("compact");
             assert!(
-                matches!(frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Unsupported),
+                matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Unsupported),
                 "TLS 1.2 compact must be unsupported: {frame:?}"
             );
         }
@@ -471,15 +531,71 @@ fn a_malformed_error_frame_is_treated_as_a_plain_close() {
         let (mut tcp, _) = listener.accept().expect("accept");
         let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
         server_complete_tls(&mut conn, &mut tcp).expect("handshake");
+        let mut conn = rustls::StreamOwned::new(conn, tcp);
         let _ = read_frame(&mut conn);
         let bad = br#"{"cx":"e","v":1,"code":"refused","retry_after_seconds":null}"#;
         write_frame(&mut conn, bad).expect("write");
     });
     let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
-    let error = RemoteClient::connect_compact(endpoint, &info.compact_human, Duration::from_secs(3))
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
         .expect_err("a null retry field is not a valid error frame");
     assert!(
         error.to_string().contains("compact") || error.to_string().contains("authentication"),
+        "unexpected: {error}"
+    );
+    host.join().expect("host");
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_legacy_only_host_gets_no_compact_fallback() {
+    let (owner, _device, info) = started();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
+    let addr = listener.local_addr().expect("addr");
+    let host = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
+        server_complete_tls(&mut conn, &mut tcp).expect("handshake");
+        let mut conn = rustls::StreamOwned::new(conn, tcp);
+        // A legacy-only host would try RemoteAuth, fail, and close. It never
+        // sends a compact challenge and the client never retries as snx1.
+        let _ = read_frame(&mut conn);
+    });
+    let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(2))
+        .expect_err("no compact challenge");
+    assert!(
+        error.to_string().contains("authentication") || error.to_string().contains("compact"),
+        "unexpected: {error}"
+    );
+    host.join().expect("host");
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn one_absolute_deadline_covers_the_whole_exchange() {
+    let (owner, _device, info) = started();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
+    let addr = listener.local_addr().expect("addr");
+    let host = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
+        server_complete_tls(&mut conn, &mut tcp).expect("handshake");
+        let mut conn = rustls::StreamOwned::new(conn, tcp);
+        let _ = read_frame(&mut conn);
+        // Send the challenge, then stall past the client's deadline.
+        let body = serde_json::to_vec(&CompactChallenge::new([4u8; 16])).unwrap();
+        write_frame(&mut conn, &body).expect("challenge");
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+    let started = std::time::Instant::now();
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_millis(300))
+        .expect_err("stalled host must time out");
+    assert!(started.elapsed() < Duration::from_secs(2), "one deadline");
+    assert!(
+        format!("{error}").to_lowercase().contains("time")
+            || format!("{error}").contains("compact"),
         "unexpected: {error}"
     );
     host.join().expect("host");

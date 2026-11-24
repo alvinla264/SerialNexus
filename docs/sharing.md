@@ -51,8 +51,8 @@ a `RemoteAuth` frame inside TLS:
 
 ### Sharing keys
 
-For the normal pairing experience the terminal bundles the existing values
-into one copy-and-paste **sharing key**, one per role:
+For the **Long format** the terminal bundles the existing values into one
+copy-and-paste **long sharing key** per role:
 
 ```
 snx1.<human|ai>.<base64url-nopad JSON>
@@ -316,8 +316,8 @@ local access after stop.
 
 ## Compact pairing keys (default display)
 
-The Share page shows two **compact keys** by default: a human key and an
-MCP/AI key, each exactly **22 characters** of the Bitcoin base58 alphabet
+The Share page shows **one compact sharing key** by default, exactly **22
+characters** of the Bitcoin base58 alphabet
 (`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`), encoding
 exactly 16 bytes (128 bits) of `ring::rand::SystemRandom` output. The encoding
 is a fixed-length big-endian integer in base 58, left-padded with `1`; the
@@ -325,29 +325,46 @@ parser refuses any other length, padding, grouping, case folding or
 non-alphabet character. It never repairs a key. The compact key is **not** a
 truncated `snx1` long key.
 
-Select **Format: Compact / Long** on the Share page to show the long `snx1`
-keys instead. A build with `--no-default-features` (the `compact-keys` feature
-off) hides compact-key presentation and defaults to the long format; the wire
-protocol and legacy long-key path are unchanged. Each format has visible **Copy** and **Show** actions; Copy always
-copies the ungrouped 22 characters (or the whole long key), and Show prints the
-key as one selectable soft-wrapped line when OSC 52 is unavailable. Compact
-keys appear only on the Share page and in the two pairing forms; they are never
-written to settings, `mcp-peers.json`, logs, notices, error strings, device
-output or test proof artifacts.
+The one key deliberately grants two capabilities: it opens a **Human
+session** from the Connect form, and enrolls an AI peer from the MCP pairing
+form. Anyone who has the key can do both, and because the proof is a
+symmetric shared secret, can impersonate this host to another holder of the
+same key. The Share page therefore renders a mandatory combined-access warning
+in the same panel and frame as the key, above it and its Copy/Show controls.
+The warning is not a dismissible notice and remains while the key can be
+copied. It also states that an AI enrollment hands out the session's long AI
+credential, which keeps working until Refresh keys, endpoint handover or Stop
+sharing.
+
+Select **Format: Compact / Long** on the Share page to show the two distinct
+long `snx1` keys instead. The long path still authenticates each role with its
+own credential and pins the host CA and leaf; the compact and long formats
+never cross-parse or downgrade into each other. A build with
+`--no-default-features` (the `compact-keys` feature off) hides compact-key
+presentation and defaults to the long format. Each format has visible **Copy**
+and **Show** actions; Copy always copies the exact ungrouped 22 characters (or
+the whole long key), and Show prints the key as one selectable soft-wrapped
+line when OSC 52 is unavailable. The compact key appears only on the Share page
+and in the two pairing forms; it is never written to settings,
+`mcp-peers.json`, logs, notices, error strings, device output or test proof
+artifacts.
 
 ### Wire protocol
 
 A compact key authenticates a mutual HMAC-SHA256 proof inside the existing
 TLS 1.3 connection on the same listener; no new port or transport is added.
-The first length-prefixed JSON frame selects the path by a top-level `cx` key:
+Envelope version is **2**, and the transcript label is
+`SNX2-COMPACT-AUTH-v2`, so a mixed v1/v2 pair fails closed rather than
+mis-deriving. The first length-prefixed JSON frame selects the path by a
+top-level `cx` key:
 
 ```
-C→H  {"cx":"h","v":1,"role":"human"|"ai","purpose":"session"|"enroll",
+C→H  {"cx":"h","v":2,"role":"human"|"ai","purpose":"session"|"enroll",
       "nc":"<16B canonical unpadded base64url>","name":"<≤64 chars>"}   ≤ 512B
-H→C  {"cx":"c","v":1,"ns":"<16B>"}                                      ≤ 256B
-C→H  {"cx":"p","v":1,"tag":"<32B>"}                                     ≤ 256B
-H→C  {"cx":"r","v":1,"tag":"<32B>","payload_b64":"<canonical base64url>"} ≤ 8KiB
-H→C  {"cx":"e","v":1,"code":"paused"|"refused"|"unsupported",
+H→C  {"cx":"c","v":2,"ns":"<16B>"}                                      ≤ 256B
+C→H  {"cx":"p","v":2,"tag":"<32B>"}                                     ≤ 256B
+H→C  {"cx":"r","v":2,"tag":"<32B>","payload_b64":"<canonical base64url>"} ≤ 8KiB
+H→C  {"cx":"e","v":2,"code":"paused"|"refused"|"unsupported",
       "retry_after_seconds":<0..3600, paused only>}                     ≤ 256B
 ```
 
@@ -360,54 +377,73 @@ after authentication is fatal on both authenticated paths.
 Derivation (`HKDF-SHA256` + `HMAC-SHA256`, `ring`):
 
 ```
-salt = "SNX2 compact key v1" || role
-prk  = HKDF-Extract(salt, key)
-k_c2h = HKDF-Expand(prk, "client-to-host" || purpose, 32)
-k_h2c = HKDF-Expand(prk, "host-to-client" || purpose, 32)
+cap_salt = "SNX2 compact capability v1" || role || purpose
+prk      = HKDF-Extract(cap_salt, key)
+k_c2h    = HKDF-Expand(prk, "client-to-host", 32)
+k_h2c    = HKDF-Expand(prk, "host-to-client", 32)
 ekm = TLS1.3 exporter("EXPORTER-Channel-Binding", context="", 32)
-transcript = "SNX2-COMPACT-AUTH-v1" || role || purpose || nc || ns || ekm
+transcript = "SNX2-COMPACT-AUTH-v2" || role || purpose || nc || ns || ekm
 client_tag = HMAC-SHA256(k_c2h, transcript)
 host_tag   = HMAC-SHA256(k_h2c, transcript || client_tag || SHA-256(payload))
 ```
 
-`role` in the transcript is the **candidate** role the host tests; the
-client's claimed role is validated separately, so a human key claimed as AI is
-refused. Both candidates are always computed and compared in constant time.
-The client verifies `host_tag` before parsing or trusting any payload. TLS 1.3
-is required on both ends; the compact client disables session resumption.
+The capability is the one the client **claims** and the host verifies exactly
+once against its one stored key. The claim is not a privilege boundary: the key
+grants both allowed capabilities. Role and purpose are in both the extract salt
+and the transcript, so a proof made for one capability never verifies for the
+other. The client verifies `host_tag` before parsing or trusting any payload.
+TLS 1.3 is required on both ends; the compact client disables session
+resumption.
 
-### Roles and enrollment
+### Capabilities and enrollment
 
-| Key that verifies | claimed purpose | outcome |
-| --- | --- | --- |
-| human | `session` | normal human remote session |
-| AI | `enroll` | the host's `PairedHost` + the session's normal AI `PairingSecret`; no device access |
-| human | `enroll` | refused |
-| AI | `session` | refused |
+| claimed capability | outcome |
+| --- | --- |
+| `(human, session)` | normal human remote session |
+| `(ai, enroll)` | the host's `PairedHost` + the session's normal AI `PairingSecret`; no device access |
+| `(human, enroll)` | refused before any key work |
+| `(ai, session)` | refused before any key work |
 
-A compact human key connects directly with the entered address and port. A
-compact AI key used in the **MCP pairing form** performs an explicit,
-user-initiated enrollment exchange, validates the authenticated host address,
-CA and pin, and asks for save consent for both a new and a replacing entry
-before writing the owner-only `mcp-peers.json`. Only the normal long AI
-credential is stored; the compact key never is. The MCP server and the long
-`snx1` path are unchanged, and a long AI key pasted into the same form still
-saves without dialing.
+The compact Human form connects directly with the entered address and port.
+The same key in the **MCP pairing form** performs an explicit, user-initiated
+enrollment exchange, validates the authenticated host address, CA and pin, and
+asks for save consent for both a new and a replacing entry before writing the
+owner-only `mcp-peers.json`. Only the normal long AI credential is stored; the
+compact key never is. Enrollment alone grants no device access; the saved long
+credential still follows the normal AI authentication and per-device control
+rules. The MCP server and the long `snx1` path are unchanged, and a long AI key
+pasted into the same form still saves without dialing.
 
 ### Refresh keys
 
-**Refresh keys** is a separate Share-page button (keyboard and mouse). It asks
-for confirmation, then rotates **both compact keys, both long credentials and
-the TLS CA/leaf material**, resets the compact cooldown, disconnects every
-remote client (including pending connections) and releases their device
-occupancy, while keeping the same listener, session id, bind, checked devices
-and owner. A failed generation or a definite error changes nothing and keeps
-the old session. An unknown outcome stops sharing rather than showing stale
-keys. A prepared endpoint handover is invalidated by a Refresh. Compact keys do
-not expire on a timer; they stop working on Refresh, Stop, owner loss, core
-shutdown or crash.
+**Refresh keys** is a separate Share-page button (keyboard and mouse). Its
+confirmation names the one sharing key, both long credentials and the TLS
+material. It then rotates the compact key, **both** long credentials and the
+TLS CA/leaf material, resets the compact cooldown, disconnects every remote
+client (including pending connections), and releases their device occupancy,
+while keeping the same listener, session id, bind, checked devices and owner.
+A failed generation or a definite error changes nothing and keeps the old
+session. An unknown outcome stops sharing rather than showing stale keys. A
+prepared endpoint handover is invalidated by a Refresh. Compact keys do not
+expire on a timer; they stop working on Refresh, Stop, owner loss, core
+shutdown or crash. Refresh also invalidates an AI credential issued by compact
+enrollment.
 
-Endpoint handover keeps the compact keys and the cooldown state, rotates the
+Endpoint handover keeps the compact key and the cooldown state, rotates both
+long keys and TLS material, and disconnects clients. A failed or cancelled
+handover keeps the old listener, keys and clients.
+
+### Rate limiting
+
+Five failed compact proofs pause **new compact pairing** for 60 seconds. The
+counter is shared by both capabilities and every peer. A paused attempt neither
+counts nor extends the pause, and expiry is lazy (no timer thread). Existing
+sessions, long-key pairing, device I/O and the owner are unaffected. The pause
+state lives with the compact key, survives endpoint handover, and is replaced on
+Refresh. Any LAN peer can deliberately burn five attempts and delay new compact
+pairings; this is accepted because it never affects existing clients or long
+keys, and 128-bit keys make guessing pointless.
+Endpoint handover keeps the compact key and the cooldown state, rotates the
 long keys and TLS material, and disconnects clients. A failed or cancelled
 handover keeps the old listener, keys and clients.
 
@@ -417,7 +453,7 @@ Five failed compact proofs pause **new compact pairing** for 60 seconds. The
 counter covers both roles and every peer. A paused attempt neither counts nor
 extends the pause, and expiry is lazy (no timer thread). Existing sessions,
 long-key pairing, device I/O and the owner are unaffected. The pause state lives
-with the compact keys, survives endpoint handover, and is replaced on Refresh.
+with the compact key, survives endpoint handover, and is replaced on Refresh.
 Any LAN peer can burn five attempts and pause new compact pairings for a minute;
 this is defence in depth, not the security boundary (128-bit keys are). A
 failed compact attempt also keeps its shared connection slot until it closes,

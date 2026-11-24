@@ -159,12 +159,8 @@ fn assert_no_secret_in(text: &str, info: &ShareSessionInfo) {
     assert!(!text.contains(&human_key(info)), "the human key leaked");
     assert!(!text.contains(&ai_key(info)), "the AI key leaked");
     assert!(
-        !text.contains(&info.compact_human.encode()),
-        "the compact human key leaked"
-    );
-    assert!(
-        !text.contains(&info.compact_ai.encode()),
-        "the compact AI key leaked"
+        !text.contains(&info.compact.encode()),
+        "the compact sharing key leaked"
     );
 }
 

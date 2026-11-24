@@ -23,7 +23,7 @@ use ring::rand::SecureRandom;
 use serial_nexus_protocol::share::tlsio;
 use serial_nexus_protocol::{
     classify_remote_frame, decode_bytes, encode_bytes, encode_frame, has_top_level_cx, CompactAuth,
-    CompactChallenge, CompactError, CompactFrame, CompactHello, CompactKeys, CompactResult,
+    CompactChallenge, CompactError, CompactFrame, CompactHello, CompactKey, CompactResult,
     ErrorBody, ErrorCode, FrameDecoder, PairedHost, PairingRole, PairingSecret, RemoteAuth,
     RemoteAuthResult, RemoteRequestMessage, ResponseData, ServerMessage, ShareSessionInfo,
     ShareStartParams, SharedDevice, SharingSnapshot, MAX_REMOTE_CONNECTIONS,
@@ -170,7 +170,7 @@ pub struct SessionKeys {
     /// enrollment. RAM only, never serialized.
     human_secret: PairingSecret,
     ai_secret: PairingSecret,
-    compact: CompactKeys,
+    compact: CompactKey,
     auth: Arc<Mutex<CompactAuth>>,
     pub(crate) epoch: u64,
 }
@@ -180,7 +180,7 @@ impl SessionKeys {
         self.epoch
     }
 
-    pub fn compact_keys(&self) -> &CompactKeys {
+    pub fn compact_key(&self) -> &CompactKey {
         &self.compact
     }
 
@@ -278,7 +278,7 @@ pub fn prepare(
     params: &ShareStartParams,
     devices: Vec<DeviceIdentity>,
     limits: ShareLimits,
-    compact: CompactKeys,
+    compact: CompactKey,
     auth: Arc<Mutex<CompactAuth>>,
     epoch: u64,
 ) -> Result<Prepared, String> {
@@ -341,8 +341,7 @@ pub fn prepare(
             role: PairingRole::Ai,
             credential: ai_credential,
         },
-        compact_human: compact.human,
-        compact_ai: compact.ai,
+        compact: compact.clone(),
     };
     let session = Arc::new(SharingSession {
         id: session_id,
@@ -370,7 +369,7 @@ pub fn build_session_keys(
     session_id: &str,
     bind: SocketAddr,
     epoch: u64,
-    compact: CompactKeys,
+    compact: CompactKey,
     auth: Arc<Mutex<CompactAuth>>,
 ) -> Result<SessionKeys, String> {
     let tls = tls::build(session_id, bind.ip())?;
@@ -448,8 +447,7 @@ impl SharingSession {
             host: keys.paired_host(self.bind),
             human: keys.human_secret.clone(),
             ai: keys.ai_secret.clone(),
-            compact_human: keys.compact.human.clone(),
-            compact_ai: keys.compact.ai.clone(),
+            compact: keys.compact.clone(),
         }
     }
 
@@ -806,6 +804,7 @@ impl SharingSession {
         let mut connections = self.connections.lock().expect("connections lock");
         let removed = connections.remove(&connection_id);
         if removed.is_some() {
+            crate::engine::lifecycle_test_hooks::pause_connection_close();
             let mut state = self.state.lock().expect("share state lock");
             if authenticated {
                 state.authenticated = state.authenticated.saturating_sub(1);

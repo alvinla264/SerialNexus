@@ -555,7 +555,7 @@ fn quitting_the_owner_terminal_closes_the_listener_without_stopping_first() {
     click_text(&mut tui, "[ Share: off ]");
     tui.wait_for_text("focus: share");
     start_sharing(&mut tui);
-    tui.wait_for_text("Human terminal key");
+    tui.wait_for_text("This one sharing key does two things");
     std::net::TcpStream::connect(("127.0.0.1", port)).expect("the listener is up");
 
     // Leave the pairing screen but keep sharing on, then quit through the
@@ -632,7 +632,7 @@ fn sidebar_entries_only_open_their_pages_and_keyboard_start_stop_confirms() {
 
     // The Connect entry opens its page and connects to nothing.
     tui.send_text("c");
-    tui.wait_for_text("Connect · sharing key");
+    tui.wait_for_text("Connect · Human session with sharing key");
     assert!(
         !tui.text().contains("Remote "),
         "opening the Connect page adds no host:\n{}",
@@ -657,7 +657,7 @@ fn sidebar_entries_only_open_their_pages_and_keyboard_start_stop_confirms() {
         tui.send(KEY_DOWN);
     }
     tui.send(KEY_ENTER);
-    tui.wait_for_text("Human terminal key");
+    tui.wait_for_text("This one sharing key does two things");
     tui.wait_for_text("[ Stop sharing ]");
     tui.send(KEY_ENTER);
     tui.wait_for_text("[ Confirm stop ]");
@@ -677,7 +677,7 @@ fn the_connect_page_accepts_a_long_paste_and_clears_only_the_key() {
     let mut tui = fixture.tui();
     tui.wait_for_text("focus: sidebar");
     tui.send_text("c");
-    tui.wait_for_text("Connect · sharing key");
+    tui.wait_for_text("Connect · Human session with sharing key");
     tui.send_text("192.0.2.10");
     tui.send(KEY_TAB);
     tui.send_text("7331");
@@ -724,11 +724,11 @@ fn an_ordinary_notice_clears_itself_in_the_real_terminal() {
     tui.quit();
 }
 
-/// The Share page defaults to the two 22-character compact keys, copies them
-/// byte-exactly, offers the Long format, and Refresh asks first, then rotates
-/// while keeping the listener.
+/// The Share page defaults to the one 22-character compact sharing key,
+/// shows the combined-access warning in the same frame, copies it byte-exactly,
+/// offers the Long format, and Refresh asks first, then rotates.
 #[test]
-fn the_share_page_shows_compact_keys_copies_them_and_refreshes_after_confirmation() {
+fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation() {
     let fixture = Fixture::new();
     let path = fixture.device.path.clone();
     let mut tui = fixture.tui();
@@ -743,58 +743,65 @@ fn the_share_page_shows_compact_keys_copies_them_and_refreshes_after_confirmatio
     tui.send_text("s");
     tui.wait_for_text("[ Start sharing ]");
     start_sharing(&mut tui);
-    tui.wait_for_text("Human terminal key");
+    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("Anyone who has it can do both, and can pretend to be this host.");
+    tui.wait_for_text("Sharing key (compact, 22 characters");
     assert!(
         !tui.text().contains("snx1.human."),
-        "compact keys are the default display"
+        "the compact sharing key is the default display"
+    );
+    assert!(
+        !tui.text().contains("compact human key") && !tui.text().contains("compact AI key"),
+        "the compact key is never labelled as one capability"
     );
 
-    activate_share_button(&mut tui, "[ Copy human key ]");
-    activate_share_button(&mut tui, "[ Copy MCP/AI key ]");
+    activate_share_button(&mut tui, "[ Copy sharing key ]");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut compact;
+    let compact;
     loop {
-        compact = copied_keys(&tui.raw_transcript());
-        if compact.len() >= 2 {
+        let copied = copied_keys(&tui.raw_transcript());
+        if let Some(key) = copied.last() {
+            compact = key.clone();
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "both compact copies");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the compact key copies"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let human = compact[0].clone();
-    let ai = compact[1].clone();
-    assert_eq!(human.len(), 22, "Copy gives the exact 22 characters");
-    assert_eq!(ai.len(), 22);
-    assert!(human != ai, "the two compact keys are distinct");
+    assert_eq!(compact.len(), 22, "Copy gives the exact 22 characters");
     assert!(
-        human
+        compact
             .bytes()
             .all(|b| b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&b)),
-        "compact keys use the base58 alphabet"
+        "the sharing key uses the base58 alphabet"
     );
 
-    // Long format is a visible, selectable alternative.
+    // Long format is a visible, selectable alternative and preserves the two
+    // distinct role-specific credentials.
     activate_share_button(&mut tui, "[ Format: Compact");
     tui.wait_for_text("[ Format: Long");
-    tui.wait_for_text("snx1.human.");
+    tui.wait_for_text("Human terminal key");
+    tui.wait_for_text("MCP/AI key");
     activate_share_button(&mut tui, "[ Format: Long");
     tui.wait_for_text("[ Format: Compact");
 
     // Refresh is a separate button with a clear confirmation.
     activate_share_button(&mut tui, "[ Refresh keys ]");
-    tui.wait_for_text("Rotate both compact keys");
+    tui.wait_for_text("Rotate the sharing key, both long credentials and TLS material");
     activate_share_button(&mut tui, "[ Confirm refresh ]");
     tui.wait_for_text("keys refreshed");
     tui.wait_for_text("focus: share");
 
     // The rotated compact key differs from the one copied before.
     let before = tui.raw_transcript().len();
-    activate_share_button(&mut tui, "[ Copy human key ]");
+    activate_share_button(&mut tui, "[ Copy sharing key ]");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let after = copied_keys(&tui.raw_transcript()[before..]);
         if let Some(key) = after.first() {
-            assert!(key != &human, "Refresh rotated the human compact key");
+            assert!(key != &compact, "Refresh rotated the sharing key");
             assert_eq!(key.len(), 22);
             break;
         }

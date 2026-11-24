@@ -21,9 +21,10 @@ and files in a private temporary directory. Inside the host container:
   the sidebar's Share button), and the pairing keys are taken from the OSC 52
   **copy requests the terminal itself emits**, never from a private back door.
 
-The client container runs the production `RemoteClient` adapter for the human
-role and the real `serial-nexus-mcp` binary for the AI role, through the real
-client terminal's gateway and a private pairing file.
+The client container runs the production `RemoteClient` adapter for the Human
+session and the real `serial-nexus-mcp` binary for the AI role after the
+production AI enrollment with the same compact key, through the real client terminal's gateway
+and a private pairing file. One compact sharing key deliberately serves both.
 
 The gate asserts, in order, and exits non-zero at the first failure:
 
@@ -311,16 +312,24 @@ to one exact head; if the head changes, run it again.
 ## Compact-key coverage
 
 Beside the long-key steps, the gate now copies the Share page's default
-22-character compact keys and asserts across the two real containers:
+22-character **one compact sharing key** and asserts across the two real
+containers:
 
-- a compact human key opens a real remote session;
-- a compact AI key performs the enrollment exchange and returns exactly the
-  session's normal long AI credential and host pin (which the real MCP server
-  then uses);
+- the combined-access warning is present with the key and names both
+  capabilities, host impersonation and the long-AI-credential lifetime;
+- the same compact key opens a real Human session;
+- the same compact key performs AI enrollment and returns exactly the session's
+  normal long AI credential and host pin (which the real MCP server then uses);
 - a wrong compact key is refused without echoing the key;
 - five wrong compact proofs pause only new compact pairing for 60 seconds,
-  while the rotated long session keeps working.
+  while the long session keeps working;
+- Refresh mid-session rotates the one compact key and both long credentials,
+  disconnects clients and invalidates the enrolled long AI credential; the new
+  compact key opens both capabilities;
+- owner shutdown disconnects every remote client and closes the listener.
 
-The announcement carries both formats privately (mode 0600); neither format
-ever appears in a container log. The gate still does not cover a
-TLS-terminating relay, hardware or a physical LAN.
+The announcement carries the one compact key and both long keys privately (mode
+0600); no key format ever appears in a container log. The gate does not cover a
+TLS-terminating relay, a second enrollment, endpoint handover or the framing
+parser cases; those are covered by the core/protocol test suites, not yet by two
+separate containers. The board gate covers hardware; there is no physical LAN.

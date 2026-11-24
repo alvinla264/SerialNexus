@@ -1124,17 +1124,23 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
             ),
         }
     } else {
+        // The combined-access warning is part of this panel, before the key and
+        // its Copy/Show controls. It is never a dismissible notice.
         lines.push(
-            "Human terminal key (compact, 22 characters; with the address and port, into another terminal's Connect form):"
+            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
                 .to_string(),
         );
-        lines.push(format!("  {}", pairing.compact_human.encode()));
+        lines.push("Anyone who has it can do both, and can pretend to be this host.".to_string());
+        lines.push(
+            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
+                .to_string(),
+        );
         lines.push(String::new());
         lines.push(
-            "MCP/AI key (compact, 22 characters; with the address and port, into this terminal's MCP pairing form):"
+            "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
                 .to_string(),
         );
-        lines.push(format!("  {}", pairing.compact_ai.encode()));
+        lines.push(format!("  {}", pairing.compact.encode()));
     }
     lines.push(String::new());
     if checked.is_empty() {
@@ -1160,7 +1166,7 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     );
     lines.push(String::new());
     lines.push(
-        "Compact keys expire only on Refresh keys or Stop sharing, not on a timer. Any holder of a compact key can impersonate this host to another holder of the same key (a compact key is a shared secret, not a host identity). A legitimate AI enrollment works only until this host's next Refresh or Stop. If someone else enrolls you to a rogue host, that saved trust keeps working after this host refreshes or stops until you delete it. Use the Long format for an independently authenticated host."
+        "The sharing key expires only on Refresh keys or Stop sharing, not on a timer. Any holder can impersonate this host to another holder of the same key (it is a shared secret, not a host identity). A legitimate AI enrollment works only until this host's next Refresh, handover or Stop. If someone else enrolls you to a rogue host, that saved trust keeps working after this host refreshes or stops until you delete it. Use the Long format for an independently authenticated host."
             .to_string(),
     );
     lines.push(
@@ -1340,9 +1346,21 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
                 }
             }
             crate::state::ShareRow::Cancel => format!("{marker} [ Cancel ]"),
-            crate::state::ShareRow::CopyHuman => format!("{marker} [ Copy human key ]"),
+            crate::state::ShareRow::CopyHuman => {
+                if state.pairing_long || !cfg!(feature = "compact-keys") {
+                    format!("{marker} [ Copy human key ]")
+                } else {
+                    format!("{marker} [ Copy sharing key ]")
+                }
+            }
             crate::state::ShareRow::CopyAi => format!("{marker} [ Copy MCP/AI key ]"),
-            crate::state::ShareRow::ShowHuman => format!("{marker} [ Show human key ]"),
+            crate::state::ShareRow::ShowHuman => {
+                if state.pairing_long || !cfg!(feature = "compact-keys") {
+                    format!("{marker} [ Show human key ]")
+                } else {
+                    format!("{marker} [ Show sharing key ]")
+                }
+            }
             crate::state::ShareRow::ShowAi => format!("{marker} [ Show MCP/AI key ]"),
             crate::state::ShareRow::KeyFormat => {
                 if state.pairing_long {
@@ -1422,7 +1440,7 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         let text = state.share_error.as_deref().unwrap_or(if rebind_warning {
             "Remote clients disconnect; fresh long keys are issued."
         } else if refresh_warning {
-            "Rotate both compact keys, both long credentials and TLS material, and disconnect every remote client?"
+            "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
         } else {
             ""
         });
@@ -1676,7 +1694,7 @@ fn draw_connect(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u1
     };
     if layout.title.height > 0 {
         let title = match form.mode {
-            FormMode::Key => " Connect · sharing key ",
+            FormMode::Key => " Connect · Human session with sharing key ",
             FormMode::Advanced => " Connect · older host fields (Ctrl+A for a key) ",
         };
         let title_style = focus_title_style(state.focus == Focus::Right);
@@ -3022,8 +3040,7 @@ mod tests {
                 role: PairingRole::Ai,
                 credential: "ai-test".into(),
             },
-            compact_human: serial_nexus_protocol::CompactKey::from_bytes([1u8; 16]),
-            compact_ai: serial_nexus_protocol::CompactKey::from_bytes([2u8; 16]),
+            compact: serial_nexus_protocol::CompactKey::from_bytes([1u8; 16]),
         });
     }
 

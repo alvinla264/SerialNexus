@@ -78,8 +78,8 @@ pub use peers::{
 };
 pub use remote::{enroll_compact_ai, RemoteClient, RemoteEndpoint};
 pub use serial_nexus_protocol::{
-    paths, ClientInfo, ClientKind, CompactEnrolled, CompactKey, CompactKeys, ControlReleaseReason,
-    ControlState, DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HistoryLine, Holder,
-    Limits, OpenResult, PairedHost, PairingRole, PairingSecret, ReadResult, Role, ShareBind,
+    paths, ClientInfo, ClientKind, CompactEnrolled, CompactKey, ControlReleaseReason, ControlState,
+    DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HistoryLine, Holder, Limits,
+    OpenResult, PairedHost, PairingRole, PairingSecret, ReadResult, Role, ShareBind,
     ShareSessionInfo, SharingSnapshot, Source, WaitSpec, WriteResult, PROTOCOL_VERSION,
 };

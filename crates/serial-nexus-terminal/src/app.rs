@@ -1499,8 +1499,8 @@ impl App {
         }
     }
 
-    /// The key shown and copied for the current display format: compact by
-    /// default, the long `snx1` key when Long is selected.
+    /// The key shown and copied for the current display format: the one compact
+    /// sharing key by default, the selected role's long `snx1` key in Long view.
     fn build_pairing_key(&self, role: PairingRole) -> Result<ClipboardCopy, String> {
         let pairing = self
             .state
@@ -1513,15 +1513,17 @@ impl App {
                 PairingRole::Human => &pairing.human,
                 PairingRole::Ai => &pairing.ai,
             };
-            let label = "long sharing key";
+            let label = match role {
+                PairingRole::Human => "long human sharing key",
+                PairingRole::Ai => "long MCP/AI sharing key",
+            };
             let key = SharingKey::encode(&pairing.host, secret)
                 .map_err(|error| format!("the {label} could not be built: {error}"))?;
             (label, key)
         } else {
-            match role {
-                PairingRole::Human => ("compact human key", pairing.compact_human.encode()),
-                PairingRole::Ai => ("compact MCP/AI key", pairing.compact_ai.encode()),
-            }
+            // One compact key serves both capabilities. The label never names
+            // a role, because possession grants both.
+            ("sharing key", pairing.compact.encode())
         };
         Ok(ClipboardCopy { label, key })
     }
@@ -1653,7 +1655,7 @@ impl App {
                 self.state.sharing.pairing = Some(info);
                 self.state.share_error = None;
                 self.state.set_notice(Notice::info(
-                    "keys refreshed: both compact keys, both long credentials and TLS material changed; remote clients were disconnected",
+                    "keys refreshed: the sharing key, both long credentials and TLS material changed; remote clients were disconnected",
                 ));
                 self.sync_share_status();
             }

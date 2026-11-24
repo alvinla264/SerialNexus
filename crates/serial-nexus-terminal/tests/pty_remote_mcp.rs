@@ -1108,7 +1108,7 @@ fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential(
 
     let address = info.host.address.ip().to_string();
     let port = info.host.address.port().to_string();
-    let compact = info.compact_ai.encode();
+    let compact = info.compact.encode();
 
     terminal.send_text("m");
     terminal.wait_for_text("Configure MCP pairing");

@@ -1401,10 +1401,17 @@ impl AppState {
             if cfg!(feature = "compact-keys") {
                 rows.push(ShareRow::KeyFormat);
             }
-            rows.push(ShareRow::CopyHuman);
-            rows.push(ShareRow::CopyAi);
-            rows.push(ShareRow::ShowHuman);
-            rows.push(ShareRow::ShowAi);
+            if self.pairing_long || !cfg!(feature = "compact-keys") {
+                // The Long view keeps its two role-specific credentials.
+                rows.push(ShareRow::CopyHuman);
+                rows.push(ShareRow::CopyAi);
+                rows.push(ShareRow::ShowHuman);
+                rows.push(ShareRow::ShowAi);
+            } else {
+                // One compact key, one Copy and one Show control.
+                rows.push(ShareRow::CopyHuman);
+                rows.push(ShareRow::ShowHuman);
+            }
             rows.push(ShareRow::RefreshKeys);
             rows.push(ShareRow::Advanced);
         }

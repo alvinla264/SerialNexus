@@ -309,10 +309,9 @@ pub struct ShareSessionInfo {
     pub host: PairedHost,
     pub human: PairingSecret,
     pub ai: PairingSecret,
-    /// Compact human key (22 base58 characters), shown by default.
-    pub compact_human: crate::compact::CompactKey,
-    /// Compact MCP/AI key (22 base58 characters), shown by default.
-    pub compact_ai: crate::compact::CompactKey,
+    /// One compact sharing key (22 base58 characters), shown by default.
+    /// It authorizes both a Human Connect session and AI enrollment.
+    pub compact: crate::compact::CompactKey,
 }
 
 /// Version of the single-string sharing key.

@@ -84,7 +84,7 @@ fn started() -> (SharedCore, Client, SimulatedDevice, ShareSessionInfo) {
 #[test]
 fn a_compact_human_key_opens_a_session_with_device_access() {
     let (_core, owner, mut device, info) = started();
-    let key = info.compact_human.clone();
+    let key = info.compact.clone();
     assert_eq!(key.encode().len(), 22, "compact key is exactly 22 chars");
     let client = connect_compact(&info, &key).expect("compact human connects");
     assert_eq!(client.role(), PairingRole::Human);
@@ -109,11 +109,11 @@ fn a_compact_human_key_opens_a_session_with_device_access() {
 }
 
 #[test]
-fn a_compact_ai_key_enrolls_the_normal_ai_credential_and_grants_no_device_session() {
+fn the_same_compact_key_enrolls_the_normal_ai_credential_and_grants_no_device_session() {
     let (_core, owner, device, info) = started();
     let enrolled = serial_nexus_client::enroll_compact_ai(
         endpoint(&info),
-        &info.compact_ai,
+        &info.compact,
         Duration::from_secs(5),
     )
     .expect("enroll");
@@ -122,6 +122,8 @@ fn a_compact_ai_key_enrolls_the_normal_ai_credential_and_grants_no_device_sessio
         enrolled.host.host_cert_fingerprint_sha256,
         info.host.host_cert_fingerprint_sha256
     );
+    // Enrollment itself created no remote session.
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
     let ai = RemoteClient::connect(
         &enrolled.host,
         &enrolled.secret,
@@ -132,8 +134,7 @@ fn a_compact_ai_key_enrolls_the_normal_ai_credential_and_grants_no_device_sessio
     assert_eq!(ai.role(), PairingRole::Ai);
     let devices = ai.list_devices().expect("list");
     assert!(devices.devices.iter().any(|d| d.path == device.path));
-    // The compact AI key itself never opens a human session.
-    assert!(connect_compact(&info, &info.compact_ai).is_err());
+    drop(ai);
     owner.stop_sharing().expect("stop");
 }
 
@@ -151,7 +152,7 @@ fn a_wrong_compact_key_is_refused_and_five_failures_pause_new_compact_pairing() 
     );
     // The correct key is refused while the pause is active; long keys and
     // existing sessions are unaffected.
-    let paused = connect_compact(&info, &info.compact_human).expect_err("paused");
+    let paused = connect_compact(&info, &info.compact).expect_err("paused");
     assert!(paused.contains("paused"), "{paused}");
     let long = RemoteClient::connect(
         &info.host,
@@ -165,26 +166,34 @@ fn a_wrong_compact_key_is_refused_and_five_failures_pause_new_compact_pairing() 
 }
 
 #[test]
-fn the_compact_key_of_one_role_is_refused_for_the_other() {
+fn one_compact_key_connects_human_and_enrolls_ai_in_turn() {
     let (_core, owner, _device, info) = started();
-    // `connect_compact` claims human; an AI key must fail the proof.
-    assert!(connect_compact(&info, &info.compact_ai).is_err());
+    let human = connect_compact(&info, &info.compact).expect("human connect");
+    assert_eq!(human.role(), PairingRole::Human);
+    drop(human);
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("AI enrollment with the same key");
+    assert_eq!(enrolled.secret.role, PairingRole::Ai);
     owner.stop_sharing().expect("stop");
 }
 
 #[test]
-fn refresh_rotates_both_compact_and_long_material_and_disconnects_clients() {
+fn refresh_rotates_the_compact_and_both_long_credentials_and_disconnects_clients() {
     let (_core, owner, _device, info) = started();
-    let client = connect_compact(&info, &info.compact_human).expect("connect");
+    let client = connect_compact(&info, &info.compact).expect("connect");
     let rotated = owner.rotate_share_keys().expect("refresh");
     wait_disconnected(&client);
     assert!(
-        rotated.compact_human.encode() != info.compact_human.encode(),
-        "refresh must rotate the human compact key"
+        rotated.compact.encode() != info.compact.encode(),
+        "refresh must rotate the sharing key"
     );
     assert!(
-        rotated.compact_ai.encode() != info.compact_ai.encode(),
-        "refresh must rotate the AI compact key"
+        rotated.compact.encode() != info.compact.encode(),
+        "the one compact key serves both capabilities"
     );
     assert!(
         rotated.human.credential != info.human.credential,
@@ -197,10 +206,10 @@ fn refresh_rotates_both_compact_and_long_material_and_disconnects_clients() {
     assert_eq!(rotated.bind, info.bind, "same listener and bind");
     assert_eq!(rotated.session_id, info.session_id, "same session identity");
     assert!(
-        connect_compact(&info, &info.compact_human).is_err(),
+        connect_compact(&info, &info.compact).is_err(),
         "an old compact key fails after refresh"
     );
-    let fresh = connect_compact(&rotated, &rotated.compact_human).expect("new key works");
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key works");
     drop(fresh);
     assert!(
         RemoteClient::connect(
@@ -218,7 +227,7 @@ fn refresh_rotates_both_compact_and_long_material_and_disconnects_clients() {
 #[test]
 fn endpoint_handover_keeps_compact_keys_and_cooldown_while_long_keys_rotate() {
     let (_core, owner, device, info) = started();
-    let client = connect_compact(&info, &info.compact_human).expect("connect");
+    let client = connect_compact(&info, &info.compact).expect("connect");
     let prepared = owner
         .prepare_share_rebind_expected(
             localhost_bind(),
@@ -229,19 +238,19 @@ fn endpoint_handover_keeps_compact_keys_and_cooldown_while_long_keys_rotate() {
     let handed = owner.commit_share_rebind(prepared.token).expect("commit");
     wait_disconnected(&client);
     assert!(
-        handed.compact_human.encode() == info.compact_human.encode(),
-        "the human compact key survives handover"
+        handed.compact.encode() == info.compact.encode(),
+        "the sharing key survives handover"
     );
     assert!(
-        handed.compact_ai.encode() == info.compact_ai.encode(),
-        "the AI compact key survives handover"
+        handed.compact.encode() == info.compact.encode(),
+        "the one compact key serves both capabilities"
     );
     assert!(
         handed.human.credential != info.human.credential,
         "handover must rotate the human long credential"
     );
     assert_ne!(handed.host.address, info.host.address);
-    let fresh = connect_compact(&handed, &handed.compact_human).expect("compact key still works");
+    let fresh = connect_compact(&handed, &handed.compact).expect("compact key still works");
     drop(fresh);
     assert!(
         RemoteClient::connect(
@@ -261,13 +270,13 @@ fn stop_invalidates_compact_keys() {
     let (core, owner, _device, info) = started();
     owner.stop_sharing().expect("stop");
     let _ = core;
-    assert!(connect_compact(&info, &info.compact_human).is_err());
+    assert!(connect_compact(&info, &info.compact).is_err());
 }
 
 #[test]
 fn compact_and_long_pairing_work_side_by_side() {
     let (_core, owner, _device, info) = started();
-    let compact = connect_compact(&info, &info.compact_human).expect("compact");
+    let compact = connect_compact(&info, &info.compact).expect("compact");
     let long = RemoteClient::connect(
         &info.host,
         &info.human,
@@ -299,12 +308,12 @@ fn cooldown_state_is_shared_across_endpoint_handover_and_replaced_on_refresh() {
     let handed = owner.commit_share_rebind(prepared.token).expect("commit");
     let fifth = connect_compact(&handed, &wrong).expect_err("fifth failure");
     assert!(fifth.contains("paused"), "{fifth}");
-    let paused = connect_compact(&handed, &handed.compact_human).expect_err("paused");
+    let paused = connect_compact(&handed, &handed.compact).expect_err("paused");
     assert!(paused.contains("paused"), "{paused}");
 
     // Refresh installs a fresh cooldown with the new keys.
     let rotated = owner.rotate_share_keys().expect("refresh");
-    let fresh = connect_compact(&rotated, &rotated.compact_human).expect("fresh cooldown");
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("fresh cooldown");
     drop(fresh);
     owner.stop_sharing().expect("stop");
 }
@@ -314,7 +323,7 @@ fn cooldown_state_is_shared_across_endpoint_handover_and_replaced_on_refresh() {
 #[test]
 fn handover_with_a_remote_only_device_completes() {
     let (_core, owner, device, info) = started();
-    let remote = connect_compact(&info, &info.compact_human).expect("remote");
+    let remote = connect_compact(&info, &info.compact).expect("remote");
     remote
         .open(&device.path, None, false)
         .expect("remote-only attachment");
@@ -356,9 +365,73 @@ fn handover_with_a_remote_only_device_completes() {
 /// revoked by Refresh even though the remote already closed and its device is
 /// draining outside the engine map.
 #[test]
+fn human_and_ai_failures_share_one_cooldown_counter() {
+    let (_core, owner, _device, info) = started();
+    let wrong = CompactKey::generate().expect("key");
+    for _ in 0..4 {
+        connect_compact(&info, &wrong).expect_err("bad human proof");
+    }
+    // The fifth failure is an AI enrollment attempt; it pauses the one shared
+    // counter, proving the capability does not get its own budget.
+    let fifth =
+        serial_nexus_client::enroll_compact_ai(endpoint(&info), &wrong, Duration::from_secs(5))
+            .expect_err("the fifth failure pauses");
+    assert!(fifth.to_string().contains("paused"), "{fifth}");
+    let good_ai = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect_err("a good AI proof is paused too");
+    assert!(good_ai.to_string().contains("paused"), "{good_ai}");
+    // Long pairing and the owner are unaffected during the pause.
+    let long = RemoteClient::connect(
+        &info.host,
+        &info.ai,
+        Some("long-ai".into()),
+        Duration::from_secs(5),
+    )
+    .expect("long AI pairing is never paused");
+    drop(long);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn refresh_and_handover_invalidate_an_enrolled_long_ai_credential() {
+    let (_core, owner, _device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    let ai = RemoteClient::connect(
+        &enrolled.host,
+        &enrolled.secret,
+        Some("enrolled".into()),
+        Duration::from_secs(5),
+    )
+    .expect("enrolled AI credential works");
+    drop(ai);
+    let rotated = owner.rotate_share_keys().expect("refresh");
+    let refused = RemoteClient::connect(
+        &enrolled.host,
+        &enrolled.secret,
+        Some("enrolled".into()),
+        Duration::from_secs(5),
+    );
+    assert!(refused.is_err(), "Refresh kills the enrolled AI credential");
+    // The compact key itself was rotated too.
+    assert!(connect_compact(&info, &info.compact).is_err());
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key works");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn refresh_revokes_a_queued_write_after_a_remote_close() {
     let (_core, owner, mut device, info) = started();
-    let remote = connect_compact(&info, &info.compact_human).expect("remote");
+    let remote = connect_compact(&info, &info.compact).expect("remote");
     let opened = remote.open(&device.path, None, false).expect("open");
     // Close the local attachment so the remote is the last client.
     owner
@@ -389,7 +462,7 @@ fn refresh_revokes_a_queued_write_after_a_remote_close() {
     // Refresh must complete and revoke the queued marker's generation.
     let rotated = owner.rotate_share_keys().expect("refresh");
     assert!(
-        rotated.compact_human.encode() != info.compact_human.encode(),
+        rotated.compact.encode() != info.compact.encode(),
         "refresh rotates the compact key"
     );
     let drained = device.read_available(Duration::from_millis(500));
@@ -530,10 +603,9 @@ fn a_tls_terminating_relay_cannot_translate_the_compact_proof() {
     });
     let endpoint =
         RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), relay_addr.port());
-    let error =
-        RemoteClient::connect_compact(endpoint, &info.compact_human, Duration::from_secs(5))
-            .expect_err("a TLS-terminating relay must not authenticate")
-            .to_string();
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(5))
+        .expect_err("a TLS-terminating relay must not authenticate")
+        .to_string();
     assert!(
         error.contains("authentication") || error.contains("host"),
         "the relay failed for an unexpected reason: {error}"
@@ -564,7 +636,7 @@ fn concurrent_wrong_proofs_are_serialized_and_pause_once() {
     for handle in handles {
         assert!(handle.join().expect("join"), "a wrong key was accepted");
     }
-    let paused = connect_compact(&info, &info.compact_human).expect_err("paused");
+    let paused = connect_compact(&info, &info.compact).expect_err("paused");
     assert!(paused.contains("paused"), "{paused}");
     owner.stop_sharing().expect("stop");
 }
@@ -574,7 +646,7 @@ fn compact_enrollment_through_a_same_ip_forward_reconnects_over_the_long_path() 
     let (_core, owner, device, info) = started();
     let enrolled = serial_nexus_client::enroll_compact_ai(
         endpoint(&info),
-        &info.compact_ai,
+        &info.compact,
         Duration::from_secs(5),
     )
     .expect("enroll");

@@ -133,12 +133,15 @@ the file, then performs the paired TLS connection itself:
    created for this session only. See
    [`docs/sharing.md`](../../docs/sharing.md) for the core contract.
 2. On this machine, start `serial-nexus-terminal`, focus the sidebar and press
-   `m`. Enter the host's address and port, paste the MCP/AI key, and press
-   `Enter`. The terminal saves the entry to the default pairing file
+   `m`. Enter the host's address and port, paste the compact sharing key, and
+   press `Enter`. The terminal performs a user-initiated AI enrollment and asks
+   for explicit save consent before writing the long AI credential to the
+   default pairing file
    (`$XDG_CONFIG_HOME/serial-nexus/mcp-peers.json`, else
    `~/.config/serial-nexus/mcp-peers.json`) with mode `600`, preserving every
    other endpoint. If the endpoint is already paired, press `Enter` again to
-   replace it or `Esc` to cancel. Saving never connects or changes sharing.
+   replace it or `Esc` to cancel. Saving requests no control and changes no
+   sharing; a long `snx1` AI key still only saves without dialing.
    A hand-written file still works; `SERIAL_NEXUS_MCP_PEERS` names another
    file (if that override is relative, it is resolved against the MCP
    process's working directory; if no path can be configured, the server says
