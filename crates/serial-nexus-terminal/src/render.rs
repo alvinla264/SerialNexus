@@ -1096,19 +1096,19 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     ];
     let compact_view = !state.pairing_long && cfg!(feature = "compact-keys");
     if compact_view {
-        // The combined-access warning is part of this panel, before the key,
-        // its Copy/Show controls, and the Advanced fields. It is never a
-        // dismissible notice and is not omitted by any format/advanced state.
-        lines.push(
+        // The combined-access warning is the first, fixed content of this
+        // panel, before the key, its Copy/Show controls, and the Advanced
+        // fields. It is never a dismissible notice and is not omitted by any
+        // format/advanced state.
+        let warning = vec![
             "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
                 .to_string(),
-        );
-        lines.push("Anyone who has it can do both, and can pretend to be this host.".to_string());
-        lines.push(
+            "Anyone who has it can do both, and can pretend to be this host.".to_string(),
             "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
                 .to_string(),
-        );
-        lines.push(String::new());
+            String::new(),
+        ];
+        lines.splice(0..0, warning);
     }
     if state.pairing_advanced {
         lines.push("Older host fields (for terminals without sharing keys):".to_string());
@@ -3116,6 +3116,10 @@ mod tests {
         assert!(
             text.contains("[ Copy sharing key ]"),
             "Copy remains available only with the warning: {text}"
+        );
+        assert!(
+            text.contains("endpoint handover"),
+            "the credential-lifetime warning must fit with the key: {text}"
         );
     }
 

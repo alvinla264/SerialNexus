@@ -235,9 +235,10 @@ security boundary against trusted same-UID programs.
 
 ## Test seams
 
-Two `#[doc(hidden)]` process-wide hooks exist so automated tests can exercise
+Four `#[doc(hidden)]` process-wide hooks exist so automated tests can exercise
 real authorization paths deterministically. Production code never installs
-them; they only replace discovery or the I/O implementation:
+them; they only replace discovery, the I/O implementation, the compact host
+nonce/exporter transcript, or pause a teardown window:
 
 - `enumerate::install_port_lister`: makes an existing real device node appear
   in detection, so a checked-but-never-opened device can be shared and opened
@@ -247,9 +248,18 @@ them; they only replace discovery or the I/O implementation:
   identity validated, replaces only the read/write implementation. Tests use
   it to fail after a known prefix and prove uncertainty reporting and no
   replay.
+- `share::compact_test_hooks`: pins the host nonce or omits the exporter from
+  the transcript for the replay/no-exporter control. It never weakens a
+  production path unless an in-process test installs it.
+- `engine::lifecycle_test_hooks`: pauses the claim-and-detach and
+  connection-slot windows so tests can observe the serialized locks.
 
-`crates/serial-nexus-core/tests/seams.rs` runs both seams and holds a lock while
-installing them. They are test infrastructure, not a configuration surface.
+`crates/serial-nexus-core/tests/seams.rs` serializes the device seams;
+`crates/serial-nexus-core/tests/lifecycle_pause.rs` serializes the lifecycle
+pauses. The compact hook is used only by its own test binary. They are test
+infrastructure, not a configuration surface. The owner-only
+`ShareRebindPrepare`, `ShareRebindCommit` and `ShareRebindCancel` requests
+remain the endpoint-handover operations; `ShareRotateKeys` is Refresh.
 
 ## Security regression coverage
 

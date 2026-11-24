@@ -798,15 +798,17 @@ impl SharingSession {
         state.authenticated += 1;
     }
 
-    /// Release the slot. `authenticated` comes from the connection thread; a
-    /// connection already drained by a revocation is a no-op.
-    pub fn connection_closed(&self, connection_id: u64, authenticated: bool) {
+    /// Release the slot using the flag stored on the socket entry, not a
+    /// caller's later guess. A connection already drained by a revocation is a
+    /// no-op. This keeps a failed result write after `mark_authenticated` from
+    /// decrementing the wrong counter.
+    pub fn connection_closed(&self, connection_id: u64, _authenticated: bool) {
         let mut connections = self.connections.lock().expect("connections lock");
         let removed = connections.remove(&connection_id);
-        if removed.is_some() {
+        if let Some(entry) = removed {
             crate::engine::lifecycle_test_hooks::pause_connection_close();
             let mut state = self.state.lock().expect("share state lock");
-            if authenticated {
+            if entry.authenticated {
                 state.authenticated = state.authenticated.saturating_sub(1);
             } else {
                 state.pending = state.pending.saturating_sub(1);
