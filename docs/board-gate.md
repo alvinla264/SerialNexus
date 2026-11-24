@@ -12,10 +12,12 @@ and one real LAN address, and never flashes the board or changes firmware.
    session, host pin and both long credentials, and the terminal's pairing view
    renders one compact sharing key with its combined-access warning plus the
    two distinct long keys in Long view.
-4. A remote human client pairs over TLS, verifies the host CA and pinned leaf,
-   authenticates with the credential bundled in the human sharing key and
-   derives its role from it. The older separate fields (address, port, CA,
-   fingerprint, credential) remain accepted by the advanced Connect form.
+4. A remote human client pairs over TLS. With the default compact sharing key
+   it verifies the exporter-bound host proof and claims the Human session
+   capability; with a Long Human key it verifies the host CA and pinned leaf,
+   authenticates with the bundled credential and derives its role from it. The
+   older separate fields (address, port, CA, fingerprint, credential) remain
+   accepted by the advanced Connect form.
 5. Remote discovery lists the checked board, and the remote client joins it.
 6. Remote history reads real firmware output; an optional probe can be written
    and an optional firmware echo confirmed.

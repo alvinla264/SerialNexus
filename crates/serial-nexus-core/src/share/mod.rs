@@ -1146,10 +1146,15 @@ fn run_compact_exchange(
             host_tag,
             payload,
         } => {
-            *client_id = Some(id);
             let result = CompactResult::new(host_tag, Some(&payload));
             let frame = encode_frame(&result).map_err(|_| ())?;
-            tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
+            if tlsio::write_frame(connection, tcp, &frame, deadline).is_err() {
+                // The peer never received a verified result: revoke the
+                // registration so no half-published session remains.
+                engine.unregister_client(id);
+                return Err(());
+            }
+            *client_id = Some(id);
             Ok(CompactExchange::Session)
         }
         CompactAuthOutcome::Enroll { host_tag, payload } => {

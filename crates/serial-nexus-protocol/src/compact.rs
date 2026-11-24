@@ -193,8 +193,8 @@ impl CompactRole {
     }
 }
 
-/// What a compact proof is for. Purpose is bound into the transcript and the
-/// HKDF info, so a session proof can never be replayed as enrollment.
+/// What a compact proof is for. Purpose and role enter the HKDF extract salt
+/// and the transcript, so a session proof can never be replayed as enrollment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactPurpose {

@@ -456,6 +456,37 @@ fn a_success_in_either_capability_resets_the_shared_failure_budget() {
 }
 
 #[test]
+fn enrollment_does_not_leak_the_eight_connection_slots() {
+    let (_core, owner, _device, info) = started();
+    for _ in 0..8 {
+        let enrolled = serial_nexus_client::enroll_compact_ai(
+            endpoint(&info),
+            &info.compact,
+            Duration::from_secs(5),
+        )
+        .expect("enrollment");
+        assert_eq!(enrolled.secret.role, PairingRole::Ai);
+    }
+    assert_eq!(
+        owner.sharing_status().expect("status").remote_clients,
+        0,
+        "closed enrollments must not leave authenticated slots"
+    );
+    // The ninth connection is accepted, proving no slot leak.
+    let human = connect_compact(&info, &info.compact).expect("ninth compact connection");
+    drop(human);
+    let long = RemoteClient::connect(
+        &info.host,
+        &info.human,
+        Some("after-enrollments".into()),
+        Duration::from_secs(5),
+    )
+    .expect("long pairing after eight enrollments");
+    drop(long);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn refresh_revokes_a_queued_write_after_a_remote_close() {
     let (_core, owner, mut device, info) = started();
     let remote = connect_compact(&info, &info.compact).expect("remote");

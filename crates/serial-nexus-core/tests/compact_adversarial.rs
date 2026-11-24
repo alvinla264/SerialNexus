@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
+use serial_nexus_client::{Client, ClientError, ClientInfo, RemoteClient, RemoteEndpoint};
 use serial_nexus_core::share::compact_test_hooks;
 use serial_nexus_protocol::{
     classify_remote_frame, compact_client_tag, compact_host_tag, compact_transcript,
@@ -508,20 +508,19 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
         let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
             .expect_err("a hostile host must be refused");
-        let text = error.to_string();
-        if mode == "signed-enroll-schema" {
-            assert!(
-                text.contains("protocol error"),
-                "a correctly signed wrong-schema session payload must fail post-authentication schema parsing: {text}"
-            );
-        } else {
-            assert!(
-                text.contains("host")
-                    || text.contains("authentication")
-                    || text.contains("invalid")
-                    || text.contains("compact"),
-                "{mode} failed unexpectedly: {text}"
-            );
+        match mode {
+            "signed-enroll-schema" => assert!(
+                matches!(error, ClientError::Protocol(_)),
+                "a correctly signed wrong-schema payload must fail post-authentication parsing: {error}"
+            ),
+            "noncanonical-payload" => assert!(
+                matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
+                "a non-canonical payload must fail before parsing: {error}"
+            ),
+            _ => assert!(
+                matches!(error, ClientError::HostRejected(_)),
+                "{mode} must fail host proof verification, not framing/close: {error}"
+            ),
         }
         host.join().expect("host thread").expect("host completed");
     }
