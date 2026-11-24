@@ -1407,9 +1407,10 @@ impl AppState {
                 rows.push(ShareRow::CopyAi);
                 rows.push(ShareRow::ShowHuman);
                 rows.push(ShareRow::ShowAi);
-            } else if self.rows >= 18 && self.cols >= 60 {
-                // One compact key, one Copy and one Show control, only where
-                // the fixed warning block can share the frame with them.
+            } else {
+                // One compact key, one Copy and one Show control. The warning
+                // is reserved fixed panel content, so these never appear
+                // without it even on a short pane.
                 rows.push(ShareRow::CopyHuman);
                 rows.push(ShareRow::ShowHuman);
             }

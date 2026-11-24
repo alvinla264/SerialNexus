@@ -396,7 +396,7 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
         let compact = !state.pairing_long && cfg!(feature = "compact-keys");
         content_height
             .saturating_sub(1)
-            .min(if compact { 8 } else { 3 })
+            .min(if compact { 12 } else { 3 })
     } else {
         0
     };
@@ -3103,6 +3103,11 @@ mod tests {
         state.resize(24, 80);
         assert_eq!(share_max_scroll(&state), 0);
         state.pairing_scroll = usize::MAX;
+        state.share_row = state
+            .share_rows()
+            .iter()
+            .position(|row| *row == crate::state::ShareRow::CopyHuman)
+            .expect("compact Copy row");
         let text = screen(&state, 80, 24).join("\n");
         assert!(
             text.contains("This one sharing key does two things"),

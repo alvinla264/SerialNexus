@@ -150,21 +150,37 @@ fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 1);
 
     let (done_tx, done_rx) = mpsc::channel();
-    let owner_thread = std::thread::spawn(move || {
-        let result = owner.rotate_share_keys();
-        let _ = done_tx.send(result.is_ok());
-        result
+    let rotated = std::thread::scope(|scope| {
+        let owner_thread = scope.spawn(|| {
+            let result = owner.rotate_share_keys();
+            let _ = done_tx.send(result.is_ok());
+            result
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "Refresh must wait for the serialized slot decrement"
+        );
+        // The connections lock is held across the pause, so a new compact
+        // authentication cannot reserve a slot yet.
+        let contender = RemoteClient::connect_compact(
+            RemoteEndpoint::from_socket_addr(info.host.address).canonical(),
+            &info.compact,
+            Duration::from_secs(1),
+        );
+        assert!(
+            contender.is_err(),
+            "a new pairing reserved a slot while connection_closed was paused"
+        );
+        resume_tx.send(()).expect("resume close");
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("refresh done"));
+        owner_thread
+            .join()
+            .expect("refresh thread")
+            .expect("refresh")
     });
-    assert!(
-        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-        "Refresh must wait for the serialized slot decrement"
-    );
-    resume_tx.send(()).expect("resume close");
-    assert!(done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("refresh done"));
-    owner_thread
-        .join()
-        .expect("refresh thread")
-        .expect("refresh");
+    // After resume and Refresh the slot is reusable with the new key.
+    let after = remote(&rotated);
+    drop(after);
 }
