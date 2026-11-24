@@ -28,4 +28,5 @@ subtle = { workspace = true }
 
 [dev-dependencies]
 serial-nexus-client = { path = "../serial-nexus-client" }
+serde = { workspace = true }
 tempfile = "3"

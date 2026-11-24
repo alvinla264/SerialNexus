@@ -33,6 +33,44 @@ use serial_nexus_protocol::{
 use crate::device::DeviceIdentity;
 use crate::engine::{CompactAuthOutcome, Engine, PendingWrite, WriteStart};
 
+/// Test-only compact-exchange hooks. Production never sets them; they exist so
+/// integration tests can pin host nonces or omit the exporter (the required
+/// no-exporter control for the replay test). They carry no authority.
+#[doc(hidden)]
+pub mod compact_test_hooks {
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Default)]
+    pub struct Hooks {
+        pub host_nonce: Option<[u8; 16]>,
+        pub omit_exporter: bool,
+    }
+
+    fn hooks() -> &'static Mutex<Hooks> {
+        static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(Hooks::default()))
+    }
+
+    pub fn set(host_nonce: Option<[u8; 16]>, omit_exporter: bool) {
+        *hooks().lock().expect("compact test hooks") = Hooks {
+            host_nonce,
+            omit_exporter,
+        };
+    }
+
+    pub fn clear() {
+        set(None, false);
+    }
+
+    pub(crate) fn host_nonce() -> Option<[u8; 16]> {
+        hooks().lock().expect("compact test hooks").host_nonce
+    }
+
+    pub(crate) fn omit_exporter() -> bool {
+        hooks().lock().expect("compact test hooks").omit_exporter
+    }
+}
+
 /// Bind a sharing listener with `SO_REUSEADDR`, so stopping and restarting a
 /// session on the same port works even while an old accepted socket is still
 /// finishing its close (or in `TIME_WAIT`). Without it the kernel answers
@@ -1055,17 +1093,28 @@ fn run_compact_exchange(
         let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
         return Ok(CompactExchange::Closed);
     }
-    let ekm = connection
+    let mut ekm = connection
         .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
         .map_err(|_| ())?;
+    let hook_nonce = compact_test_hooks::host_nonce();
+    let omit_exporter = compact_test_hooks::omit_exporter();
+    if omit_exporter {
+        // Test-only no-exporter control: the transcript no longer binds the
+        // TLS connection, so only the nonces separate two attempts.
+        ekm = [0u8; 32];
+    }
     // Fresh host nonce; refuse an all-zero draw (defence in depth).
     let mut ns = [0u8; 16];
-    loop {
-        ring::rand::SystemRandom::new()
-            .fill(&mut ns)
-            .map_err(|_| ())?;
-        if ns != [0u8; 16] {
-            break;
+    if let Some(pinned) = hook_nonce {
+        ns = pinned;
+    } else {
+        loop {
+            ring::rand::SystemRandom::new()
+                .fill(&mut ns)
+                .map_err(|_| ())?;
+            if ns != [0u8; 16] {
+                break;
+            }
         }
     }
     let challenge = CompactChallenge::new(ns);

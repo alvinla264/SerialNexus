@@ -665,6 +665,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "serial-nexus-client",
  "serial-nexus-protocol",
