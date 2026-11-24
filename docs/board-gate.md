@@ -211,5 +211,5 @@ endpoint/path/baud information and pass/fail details.
 
 Record: gated SHA, LAN address/port used, board serial path, whether a probe
 was sent and its echo, and the test output. The gate is tied to one exact SHA:
-if the head changes for any reason, repeat it. Then the coordinator performs
-the Conventional Commit squash merge. Do not merge before this gate passes.
+if the head changes for any reason, repeat it. This is an acceptance procedure
+only; the task does not merge, and the coordinator decides any later merge.

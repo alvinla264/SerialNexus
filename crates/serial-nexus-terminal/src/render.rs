@@ -1206,6 +1206,15 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
 /// The highest useful scroll offset for the Share page's key/details area,
 /// sized to the pane it is actually drawn in.
 pub fn share_max_scroll(state: &AppState) -> usize {
+    if state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys")
+    {
+        // The combined-access warning is fixed panel content; never scroll it
+        // away while the compact key's Copy/Show controls are reachable.
+        return 0;
+    }
     // AppState's rows/cols are already the right-pane size.
     let right = Rect::new(
         0,
@@ -1429,7 +1438,10 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
                 .collect();
             let height = layout.details.height as usize;
             let max_first = wrapped.len().saturating_sub(height);
-            let first_detail = state.pairing_scroll.min(max_first);
+            let first_detail = state
+                .pairing_scroll
+                .min(max_first)
+                .min(share_max_scroll(state));
             for row in 0..height {
                 let Some(text) = wrapped.get(first_detail + row) else {
                     break;
@@ -3060,6 +3072,8 @@ mod tests {
         use serial_nexus_protocol::{PairingRole, PairingSecret, ShareSessionInfo};
         let bind: std::net::SocketAddr = "127.0.0.1:7331".parse().unwrap();
         state.sharing.active = true;
+        state.view = crate::state::View::Share;
+        state.focus = Focus::Right;
         state.sharing.pairing = Some(ShareSessionInfo {
             session_id: "test".into(),
             bind,
@@ -3082,20 +3096,21 @@ mod tests {
     }
 
     #[test]
-    fn the_share_scroll_limit_matches_the_keys_the_page_draws() {
+    fn compact_share_scrolling_never_drops_the_warning() {
         let mut state = demo();
         active_share(&mut state);
-        state.resize(27, 103);
-        let right = Rect::new(0, 0, 103, 27);
-        let layout = share_layout(&state, right).expect("layout");
-        let lines = pairing_lines(&state)
-            .iter()
-            .flat_map(|line| wrap_line(line, layout.details.width.max(1) as usize))
-            .count();
-        assert_eq!(
-            share_max_scroll(&state),
-            lines.saturating_sub(layout.details.height as usize),
-            "the scroll clamp uses the same pane the renderer does"
+        state.begin_share();
+        state.resize(24, 80);
+        assert_eq!(share_max_scroll(&state), 0);
+        state.pairing_scroll = usize::MAX;
+        let text = screen(&state, 80, 24).join("\n");
+        assert!(
+            text.contains("This one sharing key does two things"),
+            "the warning must stay in the frame: {text}"
+        );
+        assert!(
+            text.contains("[ Copy sharing key ]"),
+            "Copy remains available only with the warning: {text}"
         );
     }
 
