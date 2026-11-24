@@ -752,10 +752,14 @@ pub fn classify_remote_frame(body: &[u8]) -> Result<Option<CompactFrame>, Compac
 /// True when a frame carries a top-level `cx` key (used by the post-auth
 /// decoder, where any such frame is fatal on both authenticated paths).
 pub fn has_top_level_cx(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.as_object().map(|object| object.contains_key("cx")))
-        .unwrap_or(false)
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) => value
+            .as_object()
+            .is_some_and(|object| object.contains_key("cx")),
+        // Fail closed after authentication: a body the Value parser cannot
+        // understand must not slip through the permissive request parser.
+        Err(_) => true,
+    }
 }
 
 // ---- derivation ----------------------------------------------------------
@@ -1132,6 +1136,10 @@ mod tests {
         // request parsing: it is the request it names.
         let legacy_hybrid = br#"{"id":9,"method":"ping","credential":"x","protocol":1}"#;
         assert!(crate::RemoteRequestMessage::decode(legacy_hybrid).is_ok());
+        // The Value parser rejects 1e400 while the permissive request parser
+        // can skip it. Post-auth must still fail closed on the top-level cx.
+        let parse_failure = br#"{"id":7,"method":"ping","cx":"e","v":2,"ignored":1e400}"#;
+        assert!(crate::RemoteRequestMessage::decode(parse_failure).is_err());
     }
 
     #[test]

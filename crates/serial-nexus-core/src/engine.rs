@@ -1169,7 +1169,7 @@ impl Engine {
     }
 
     fn close(&self, client_id: u64, device_id: u64) -> Result<ResponseData, ErrorBody> {
-        let (events, removed) = self.close_parts(client_id, device_id)?;
+        let (events, removed) = self.close_parts(client_id, device_id, None)?;
         if let Some(device) = removed {
             self.finish_devices(vec![device]);
         }
@@ -1183,7 +1183,15 @@ impl Engine {
         &self,
         client_id: u64,
         device_id: u64,
+        session: Option<&Arc<SharingSession>>,
     ) -> Result<(Vec<Event>, Option<Device>), ErrorBody> {
+        // Re-check at the mutation point. The caller holds share_gate.read(),
+        // so a Refresh/handover writer cannot interleave with this check.
+        if let Some(session) = session {
+            if !self.remote_session_ok(client_id, session) {
+                return Err(Self::remote_denied());
+            }
+        }
         let (kind, name) = self.identity(client_id);
         let session = self.sharing_session();
         let mut state = self.state.lock().expect("state lock");
@@ -2992,7 +3000,7 @@ impl Engine {
                     self.revalidate_shared_instance_under_gate(device.device_id, &session);
                     Err(Self::remote_denied())
                 } else {
-                    match self.close_parts(client_id, device.device_id) {
+                    match self.close_parts(client_id, device.device_id, Some(&session)) {
                         Ok((events, removed)) => {
                             drop(gate);
                             if let Some(device) = removed {

@@ -535,26 +535,21 @@ fn a_tls12_only_client_is_refused_without_a_session() {
         TcpStream::connect_timeout(&info.host.address, Duration::from_secs(3)).expect("connect");
     let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
     let mut client = rustls::ClientConnection::new(config, server_name).expect("client");
-    let handshake = complete_tls(&mut client, &mut tcp);
-    if handshake.is_ok() {
-        // If the host negotiated 1.2, it must answer a compact hello with the
-        // bounded unsupported error and close, never downgrade.
-        let hello = CompactHello::new([1u8; 16], CompactRole::Human, CompactPurpose::Session, None);
-        let body = serde_json::to_vec(&hello).expect("hello");
-        let _ = write_frame(&mut client.writer(), &body);
-        let mut length = [0u8; 4];
-        if client.reader().read(&mut length).is_ok() {
-            let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
-            let _ = client.reader().read(&mut body);
-            let frame = classify_remote_frame(&body)
-                .expect("frame")
-                .expect("compact");
-            assert!(
-                matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Unsupported),
-                "TLS 1.2 compact must be unsupported: {frame:?}"
-            );
-        }
-    }
+    complete_tls(&mut client, &mut tcp).expect("the host negotiates TLS 1.2");
+    // A successfully negotiated TLS 1.2 compact hello must receive the bounded
+    // unsupported error and close, never a challenge or downgrade.
+    let hello = CompactHello::new([1u8; 16], CompactRole::Human, CompactPurpose::Session, None);
+    let body = serde_json::to_vec(&hello).expect("hello");
+    let mut stream = rustls::StreamOwned::new(client, tcp);
+    write_frame(&mut stream, &body).expect("write compact hello over TLS 1.2");
+    let body = read_frame(&mut stream).expect("the host answers unsupported before closing");
+    let frame = classify_remote_frame(&body)
+        .expect("frame")
+        .expect("compact");
+    assert!(
+        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Unsupported),
+        "TLS 1.2 compact must be unsupported: {frame:?}"
+    );
     // Either the handshake failed cleanly or the compact path refused; no
     // session may exist.
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
