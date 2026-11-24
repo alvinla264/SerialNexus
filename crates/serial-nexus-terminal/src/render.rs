@@ -396,7 +396,7 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
         let compact = !state.pairing_long && cfg!(feature = "compact-keys");
         content_height
             .saturating_sub(1)
-            .min(if compact { 12 } else { 3 })
+            .min(if compact { 16 } else { 3 })
     } else {
         0
     };
@@ -1475,7 +1475,7 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         let rebind_warning = state.share_confirm == Some(crate::state::ShareConfirm::Rebind);
         let refresh_warning = state.share_confirm == Some(crate::state::ShareConfirm::Refresh);
         let text = state.share_error.as_deref().unwrap_or(if rebind_warning {
-            "Remote clients disconnect; fresh long keys are issued."
+            "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
         } else if refresh_warning {
             "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
         } else {

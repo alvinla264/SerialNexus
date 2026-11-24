@@ -565,7 +565,7 @@ impl Engine {
                         let _ = waiter.tx.send(WaitOutcome {
                             lines: waiter.lines,
                             timed_out: false,
-                            failed: Some("client disconnected".into()),
+                            failed: Some("revoked".into()),
                         });
                     } else {
                         kept.push(waiter);

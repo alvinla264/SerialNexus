@@ -296,6 +296,7 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     tui.wait_for_text("This one sharing key does two things");
     tui.wait_for_text("to be this host");
     tui.wait_for_text("An AI enrollment also receives");
+    tui.wait_for_text("endpoint handover");
     tui.resize(ROWS, COLS);
     std::thread::sleep(Duration::from_millis(300));
     // The selectable fallback is not a bare key screen either: it carries the
