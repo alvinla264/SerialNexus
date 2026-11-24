@@ -115,7 +115,8 @@ fn draw_key_for_copy(
 ) -> io::Result<()> {
     use std::io::Write;
     write!(stdout, "\x1b[2J\x1b[H")?;
-    let key_rows = view.key.len().div_ceil(columns.max(1) as usize) + 4;
+    let warning_rows = usize::from(view.label == "sharing key") * 3;
+    let key_rows = view.key.len().div_ceil(columns.max(1) as usize) + 4 + warning_rows;
     if key_rows > rows as usize {
         // Never draw a key that does not fit: rows would scroll off and the
         // selection could not contain the whole string. After enlarging, the

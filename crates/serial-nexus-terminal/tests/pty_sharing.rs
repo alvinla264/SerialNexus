@@ -308,6 +308,23 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
             && shown.contains("AI credential"),
         "the Show surface must carry the warning with the key"
     );
+    // Shrinking the pane while Show is open must not redraw a clipped key or
+    // a key without the warning.
+    let before_shrink = tui.raw_transcript().len();
+    tui.resize(7, 30);
+    std::thread::sleep(Duration::from_millis(400));
+    let shrunk = &tui.raw_transcript()[before_shrink..];
+    let shrunk_text = String::from_utf8_lossy(shrunk);
+    assert!(
+        !shrunk_text.contains("select the whole line below"),
+        "a shrunken Show pane redrew the key instead of refusing"
+    );
+    assert!(
+        shrunk_text.contains("too small"),
+        "a shrunken Show pane must explain why it refused"
+    );
+    tui.resize(ROWS, COLS);
+    std::thread::sleep(Duration::from_millis(300));
     tui.send_text("x");
     tui.wait_for_text("focus: share");
     tui.quit();
@@ -428,7 +445,7 @@ fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() 
     );
     // Shrinking the pane while the key is shown must not clip it either.
     let before_resize = tui.raw_transcript().len();
-    tui.resize(10, 40);
+    tui.resize(7, 30);
     std::thread::sleep(Duration::from_millis(400));
     assert!(
         !tui.raw_transcript()[before_resize..]
@@ -471,7 +488,7 @@ fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() 
 
     // A pane too short for the whole soft-wrapped line is refused rather
     // than clipped or written to disk. Enlarging it makes v work again.
-    tui.resize(10, 40);
+    tui.resize(7, 30);
     tui.wait_until("the Share page redrawn at a narrow width", |text| {
         !text.contains("Esc back")
     });

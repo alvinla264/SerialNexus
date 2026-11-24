@@ -451,6 +451,9 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if RemoteClient::connect_compact(second_endpoint, &compact_key, STEP).is_ok() {
                 return Err("the old compact key still paired after Refresh".to_string());
             }
+            if human.list_devices().is_ok() {
+                return Err("an old compact Human session survived Refresh".to_string());
+            }
             let compact_human =
                 RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
                     .map_err(|error| format!("new compact Human connect: {error}"))?;
@@ -485,6 +488,21 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             };
             if !paused.contains("paused") {
                 return Err(format!("the correct key was not paused: {paused}"));
+            }
+            // Long pairing and an already-open long session are not paused.
+            let long_during_pause = connect(&second_endpoint, &second_human, "lan-gate-pause-long")
+                .map_err(|error| format!("long pairing during compact pause: {error}"))?;
+            drop(long_during_pause);
+            // The AI credential issued before Refresh is dead.
+            if RemoteClient::connect(
+                &enrolled_ai.host,
+                &enrolled_ai.secret,
+                Some("lan-gate-old-enrolled".into()),
+                STEP,
+            )
+            .is_ok()
+            {
+                return Err("the pre-Refresh enrolled AI credential still connected".to_string());
             }
 
             // Attach the rotated MCP session, so the shutdown check later

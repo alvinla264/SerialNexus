@@ -88,8 +88,8 @@ fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
     let (_core, owner, _device, info) = started();
     let client = remote(&info);
     let opened = client
-        .open(&_device.path, Some(115_200), false)
-        .expect("remote open");
+        .open(&_device.path, Some(115_200), true)
+        .expect("remote open with control");
     let (reached_tx, reached_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     lifecycle_test_hooks::install_detach_pause(reached_tx, resume_rx);
@@ -100,6 +100,17 @@ fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
     reached_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("detach pause reached");
+    // The claim lock is retained through occupancy detachment, so a new
+    // compact authentication cannot even be registered while the pause holds.
+    let contender = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(info.host.address).canonical(),
+        &info.compact,
+        Duration::from_secs(1),
+    );
+    assert!(
+        contender.is_err(),
+        "a new client registered while detachment was paused"
+    );
 
     let (done_tx, done_rx) = mpsc::channel();
     let owner_thread = std::thread::spawn(move || {
@@ -134,6 +145,9 @@ fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
     reached_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("connection close pause reached");
+    // The slot decrement is serialized behind the pause: the authenticated
+    // count still includes the closing connection.
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 1);
 
     let (done_tx, done_rx) = mpsc::channel();
     let owner_thread = std::thread::spawn(move || {

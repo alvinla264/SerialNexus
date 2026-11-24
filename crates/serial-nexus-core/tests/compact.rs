@@ -191,9 +191,9 @@ fn refresh_rotates_the_compact_and_both_long_credentials_and_disconnects_clients
         rotated.compact.encode() != info.compact.encode(),
         "refresh must rotate the sharing key"
     );
-    assert!(
-        rotated.compact.encode() != info.compact.encode(),
-        "the one compact key serves both capabilities"
+    assert_ne!(
+        rotated.host.host_cert_fingerprint_sha256, info.host.host_cert_fingerprint_sha256,
+        "Refresh rotates the TLS leaf and pin"
     );
     assert!(
         rotated.human.credential != info.human.credential,
@@ -241,9 +241,9 @@ fn endpoint_handover_keeps_compact_keys_and_cooldown_while_long_keys_rotate() {
         handed.compact.encode() == info.compact.encode(),
         "the sharing key survives handover"
     );
-    assert!(
-        handed.compact.encode() == info.compact.encode(),
-        "the one compact key serves both capabilities"
+    assert_ne!(
+        handed.host.host_cert_fingerprint_sha256, info.host.host_cert_fingerprint_sha256,
+        "handover rotates the TLS leaf and pin"
     );
     assert!(
         handed.human.credential != info.human.credential,
