@@ -727,10 +727,15 @@ pub fn classify_remote_frame(body: &[u8]) -> Result<Option<CompactFrame>, Compac
     // for data, authorization or re-serialisation.
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        // A parsing failure does not prove the frame lacks `cx`: serde_json
-        // can reject a number for `Value` while the permissive legacy parser
-        // skips it as an unknown field. Fail closed rather than fall back.
-        Err(_) => return Err(CompactFrameError),
+        // A Value-rejected body may still be a valid lenient legacy
+        // RemoteAuth. Only a raw top-level-looking `"cx"` keeps the compact
+        // path fatal; post-auth has_top_level_cx still fails closed.
+        Err(_) => {
+            if body.windows(4).any(|window| window == b"\"cx\"") {
+                return Err(CompactFrameError);
+            }
+            return Ok(None);
+        }
     };
     let Some(object) = value.as_object() else {
         return Ok(None);
@@ -1214,6 +1219,11 @@ mod tests {
         assert!(serde_json::from_slice::<serde_json::Value>(hybrid).is_err());
         assert_eq!(classify_remote_frame(hybrid), Err(CompactFrameError));
         assert!(serde_json::from_slice::<crate::RemoteAuth>(hybrid).is_ok());
+        // A legacy frame with no cx and a Value-rejected number keeps today's
+        // lenient RemoteAuth path; only a raw cx marker is fatal.
+        let legacy = br#"{"credential":"x","protocol":1,"ignored":1e400}"#;
+        assert_eq!(classify_remote_frame(legacy), Ok(None));
+        assert!(serde_json::from_slice::<crate::RemoteAuth>(legacy).is_ok());
     }
 
     #[test]

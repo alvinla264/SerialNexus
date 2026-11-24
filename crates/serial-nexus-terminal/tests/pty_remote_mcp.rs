@@ -1047,7 +1047,7 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     let before = std::fs::read(&peers_path).expect("read");
     fill(&mut terminal);
     terminal.send(KEY_ENTER);
-    terminal.wait_for_text("already paired");
+    terminal.wait_for_text("Save this MCP/AI pairing");
     terminal.send(KEY_ESC);
     terminal.wait_for_text("focus: sidebar");
     assert_eq!(std::fs::read(&peers_path).expect("read"), before);
@@ -1055,7 +1055,7 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     // Pressing Enter again confirms the replacement.
     fill(&mut terminal);
     terminal.send(KEY_ENTER);
-    terminal.wait_for_text("already paired");
+    terminal.wait_for_text("Save this MCP/AI pairing");
     terminal.send(KEY_ENTER);
     terminal.wait_for_text("MCP pairing replaced");
     let peers = serial_nexus_client::Peers::load(&peers_path).expect("load after replace");

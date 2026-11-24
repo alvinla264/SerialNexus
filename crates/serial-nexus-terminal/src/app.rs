@@ -1395,16 +1395,15 @@ impl App {
         // Explicit consent for both a new and a replacing entry, for either
         // key format.
         if !form.confirm_replace {
-            form.pending_prompt = Some(if existing {
-                "this endpoint is already paired; press Enter again to replace it, or Esc to cancel"
-                    .to_string()
-            } else {
-                format!(
-                    "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
-                    form.address.trim(),
-                    form.port.trim()
-                )
-            });
+            let mut prompt = format!(
+                "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
+                form.address.trim(),
+                form.port.trim()
+            );
+            if existing {
+                prompt.push_str(" (replaces the existing entry)");
+            }
+            form.pending_prompt = Some(prompt);
             return Err(McpSave::NeedsConfirmation);
         }
         let outcome = serial_nexus_client::save_peer(&path, endpoint, paired, secret, true)

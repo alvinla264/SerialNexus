@@ -446,7 +446,7 @@ fn the_mcp_pairing_form_adds_replaces_and_preserves_entries_and_never_connects()
     );
     terminal.app.submit_mcp_pair();
     let error = terminal.mcp_error();
-    assert!(error.contains("already paired"), "{error}");
+    assert!(error.contains("replaces the existing entry"), "{error}");
     assert_no_secret_in(&error, &host.info);
     assert_eq!(std::fs::read(&peers).expect("read"), before);
     terminal.app.handle_key(Key::Esc);

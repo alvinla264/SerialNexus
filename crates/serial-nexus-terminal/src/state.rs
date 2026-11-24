@@ -775,6 +775,11 @@ impl McpPairForm {
         let last = McpField::ALL.len() - 1;
         let next = (index as i32 + delta).clamp(0, last as i32) as usize;
         self.field = McpField::ALL[next];
+        // Moving the selection is an edit boundary: never let a later Enter
+        // confirm a replaced/new enrollment obtained before the move.
+        self.confirm_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 }
 
@@ -3264,7 +3269,10 @@ mod sharing_tests {
         );
         form.confirm_replace = true;
         form.next_field(1);
-        assert!(form.confirm_replace, "moving fields is not an edit");
+        assert!(
+            !form.confirm_replace,
+            "moving fields clears a pending confirmation so Enter cannot re-dial"
+        );
         form.backspace();
         assert!(!form.confirm_replace);
     }

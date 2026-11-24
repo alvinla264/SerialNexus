@@ -1107,6 +1107,10 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
             "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
                 .to_string(),
             String::new(),
+            "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
+                .to_string(),
+            format!("  {}", pairing.compact.encode()),
+            String::new(),
         ];
         lines.splice(0..0, warning);
     }
@@ -1150,12 +1154,6 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
                     .to_string(),
             ),
         }
-    } else {
-        lines.push(
-            "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
-                .to_string(),
-        );
-        lines.push(format!("  {}", pairing.compact.encode()));
     }
     lines.push(String::new());
     if checked.is_empty() {
@@ -3120,6 +3118,17 @@ mod tests {
         assert!(
             text.contains("endpoint handover"),
             "the credential-lifetime warning must fit with the key: {text}"
+        );
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        assert!(
+            text.contains(&key),
+            "the key must be visible beside its warning and Copy control: {text}"
         );
     }
 
