@@ -1070,9 +1070,10 @@ fn draw_settings(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
 /// The Share page's key text, before wrapping. Bounded and secret-bearing:
 /// only the owner's Share page draws it.
 ///
-/// The normal view shows two labelled, distinct sharing keys, one per role.
-/// The advanced view shows the separate host certificate, fingerprint and
-/// credentials an older terminal needs. Neither is ever written anywhere.
+/// The compact view shows one sharing key and its combined-access warning;
+/// the Long view shows two labelled, distinct role keys. The advanced view
+/// shows the separate host certificate, fingerprint and credentials an older
+/// terminal needs. None of it is ever written anywhere.
 fn pairing_lines(state: &AppState) -> Vec<String> {
     let Some(pairing) = &state.sharing.pairing else {
         return Vec::new();
@@ -1244,7 +1245,8 @@ pub fn pairing_max_scroll(state: &AppState) -> usize {
 }
 
 /// The owner's Share page: the address, port and device checklist with
-/// explicit Start/Stop controls, then the running session's keys. Opening the
+/// explicit Start/Stop controls, then the running session's one compact key
+/// (with its combined-access warning) and the Long-format keys. Opening the
 /// page never acts; every network action is a separate button that may need a
 /// second, explicit confirmation.
 fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16, u16)> {

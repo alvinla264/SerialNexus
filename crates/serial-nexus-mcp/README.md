@@ -128,9 +128,10 @@ the file, then performs the paired TLS connection itself:
 
 1. On the host, open the terminal's Share page (`s`/`p` or the sidebar
    button), choose the detected devices to share, and press its explicit Start
-   sharing button. The page shows the bound address and an **MCP/AI sharing
-   key**, plus visible Copy buttons. Treat that key as a password; it is
-   created for this session only. See
+   sharing button. The page shows the bound address and the **compact sharing
+   key**, plus visible Copy buttons. The same key also opens a Human session;
+   it is not an AI-only key. Treat it as a password; it is created for this
+   session only. See
    [`docs/sharing.md`](../../docs/sharing.md) for the core contract.
 2. On this machine, start `serial-nexus-terminal`, focus the sidebar and press
    `m`. Enter the host's address and port, paste the compact sharing key, and

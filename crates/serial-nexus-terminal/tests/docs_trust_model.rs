@@ -92,6 +92,7 @@ fn retired_two_key_default_language_does_not_reappear() {
         for forbidden in [
             "compact human key",
             "compact ai key",
+            "mcp/ai sharing key",
             "two compact keys",
             "both compact keys",
             "saving never connects",

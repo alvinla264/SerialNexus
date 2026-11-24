@@ -52,10 +52,11 @@ The gate asserts, in order, and exits non-zero at the first failure:
    host-authentication failure.
 9. **ACL revocation.** Unchecking the device on the host immediately removes it
    from the remote listing, refuses remote writes and fails remote MCP reads.
-10. **Key rotation rejects old keys.** After the host stops and restarts
-    sharing, both old keys are refused; the new human key reads and echoes; the
-    real MCP process is restarted with the new AI key and reaches the new
-    session.
+10. **Refresh rejects old keys.** A mid-session Refresh rotates the compact key
+    and both long credentials; the old keys are refused; the new compact key
+    opens both a Human session and AI enrollment, and the new long keys read and
+    echo; the real MCP process is restarted with the new AI key and reaches the
+    new session.
 11. **Owner shutdown disconnects the remote clients.** Quitting the host
     terminal closes the listener and a new TCP connection is refused. The
     human session and a second, independent AI-role connection made with the
@@ -329,7 +330,7 @@ containers:
 - owner shutdown disconnects every remote client and closes the listener.
 
 The announcement carries the one compact key and both long keys privately (mode
-0600); no key format ever appears in a container log. The gate does not cover a
-TLS-terminating relay, a second enrollment, endpoint handover or the framing
-parser cases; those are covered by the core/protocol test suites, not yet by two
-separate containers. The board gate covers hardware; there is no physical LAN.
+0600); no key format ever appears in a container log. The gate covers a second
+enrollment with the same key. It does not cover a TLS-terminating relay,
+endpoint handover, real 60-second expiry or the framing parser cases; those are
+covered by the core/protocol test suites, not yet by two separate containers. The board gate covers hardware; there is no physical LAN.
