@@ -248,7 +248,7 @@ fn start_sharing(tui: &mut Tui) -> Result<(), String> {
     click_text(tui, "[ Share: off ]")?;
     tui.wait_for_text("focus: share", STEP)?;
     click_text(tui, "[ Start sharing ]")?;
-    tui.wait_for_text("This one sharing key does two things", STEP)
+    tui.wait_for_text("One sharing key: a Human client can connect", STEP)
 }
 
 fn announce(
@@ -270,8 +270,8 @@ fn announce(
         .map_err(|error| format!("the terminal copied an invalid compact sharing key: {error}"))?;
     // The combined-access warning must be visible with the key.
     for line in [
-        "This one sharing key does two things",
-        "Anyone who has it can do both, and can pretend to be this host.",
+        "One sharing key: a Human client can connect",
+        "can do both and can pretend to be this host.",
         "An AI enrollment also receives this session's AI credential",
     ] {
         tui.wait_for_text(line, STEP)?;
@@ -437,7 +437,7 @@ fn rotate(tui: &mut Tui, state: &Path, path: &str) -> Result<Option<String>, Str
     )?;
     click_text(tui, "[ Confirm refresh ]")?;
     tui.wait_for_text("keys refreshed", STEP)?;
-    tui.wait_for_text("This one sharing key does two things", STEP)?;
+    tui.wait_for_text("One sharing key: a Human client can connect", STEP)?;
     let (bind, _) = announce(tui, state, 2)?;
     Ok(Some(format!(
         "host: refreshed keys mid-session on {bind}; previous keys are revoked"

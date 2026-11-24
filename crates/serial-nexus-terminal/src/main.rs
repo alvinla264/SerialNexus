@@ -132,15 +132,11 @@ fn draw_key_for_copy(
     if view.label == "sharing key" {
         writeln!(
             stdout,
-            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
+            "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host."
         )?;
         writeln!(
             stdout,
-            "Anyone who has it can do both, and can pretend to be this host."
-        )?;
-        writeln!(
-            stdout,
-            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
+            "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing."
         )?;
         writeln!(stdout)?;
     }

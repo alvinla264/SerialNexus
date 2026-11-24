@@ -1101,10 +1101,9 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         // fields. It is never a dismissible notice and is not omitted by any
         // format/advanced state.
         let warning = vec![
-            "This one sharing key does two things: it lets a Human client connect, and it enrolls an AI peer."
+            "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host."
                 .to_string(),
-            "Anyone who has it can do both, and can pretend to be this host.".to_string(),
-            "An AI enrollment also receives this session's AI credential, which keeps working only while this session's credentials stay valid (until Refresh keys, endpoint handover, or Stop sharing)."
+            "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing."
                 .to_string(),
             String::new(),
             "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
@@ -3108,7 +3107,7 @@ mod tests {
             .expect("compact Copy row");
         let text = screen(&state, 80, 24).join("\n");
         assert!(
-            text.contains("This one sharing key does two things"),
+            text.contains("One sharing key: a Human client can connect"),
             "the warning must stay in the frame: {text}"
         );
         assert!(
@@ -3116,7 +3115,7 @@ mod tests {
             "Copy remains available only with the warning: {text}"
         );
         assert!(
-            text.contains("endpoint handover"),
+            text.contains("works until Refresh keys"),
             "the credential-lifetime warning must fit with the key: {text}"
         );
         let key = state

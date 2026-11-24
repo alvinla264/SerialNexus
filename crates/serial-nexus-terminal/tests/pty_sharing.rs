@@ -287,16 +287,16 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     tui.wait_for_text("[ Start sharing ]");
     start_sharing(&mut tui);
     // At the normal size the warning and the Copy control share a frame.
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
     tui.wait_for_text("[ Copy sharing key ]");
     // A short 80x24 pane still shows the warning before any key action that
     // remains reachable in that layout.
     tui.resize(24, 80);
     std::thread::sleep(Duration::from_millis(300));
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
     tui.wait_for_text("to be this host");
     tui.wait_for_text("An AI enrollment also receives");
-    tui.wait_for_text("endpoint handover");
+    tui.wait_for_text("works until Refresh keys");
     tui.resize(ROWS, COLS);
     std::thread::sleep(Duration::from_millis(300));
     // The selectable fallback is not a bare key screen either: it carries the
@@ -306,7 +306,7 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     tui.wait_for_text("select the whole line");
     let shown = String::from_utf8_lossy(&tui.raw_transcript()[before..]).to_string();
     assert!(
-        shown.contains("This one sharing key does two things")
+        shown.contains("One sharing key: a Human client can connect")
             && shown.contains("can pretend to be this host")
             && shown.contains("AI credential"),
         "the Show surface must carry the warning with the key"
@@ -618,7 +618,7 @@ fn quitting_the_owner_terminal_closes_the_listener_without_stopping_first() {
     click_text(&mut tui, "[ Share: off ]");
     tui.wait_for_text("focus: share");
     start_sharing(&mut tui);
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
     std::net::TcpStream::connect(("127.0.0.1", port)).expect("the listener is up");
 
     // Leave the pairing screen but keep sharing on, then quit through the
@@ -720,7 +720,7 @@ fn sidebar_entries_only_open_their_pages_and_keyboard_start_stop_confirms() {
         tui.send(KEY_DOWN);
     }
     tui.send(KEY_ENTER);
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
     tui.wait_for_text("[ Stop sharing ]");
     tui.send(KEY_ENTER);
     tui.wait_for_text("[ Confirm stop ]");
@@ -806,8 +806,8 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     tui.send_text("s");
     tui.wait_for_text("[ Start sharing ]");
     start_sharing(&mut tui);
-    tui.wait_for_text("This one sharing key does two things");
-    tui.wait_for_text("Anyone who has it can do both, and can pretend to be this host.");
+    tui.wait_for_text("One sharing key: a Human client can connect");
+    tui.wait_for_text("can do both and can pretend to be this host.");
     tui.wait_for_text("Sharing key (compact, 22 characters");
     assert!(
         !tui.text().contains("snx1.human."),
@@ -843,9 +843,9 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     // The Advanced fields do not replace the combined-access warning.
     activate_share_button(&mut tui, "[ Older host fields ]");
     tui.wait_for_text("Older host fields");
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
     activate_share_button(&mut tui, "[ Hide older host fields ]");
-    tui.wait_for_text("This one sharing key does two things");
+    tui.wait_for_text("One sharing key: a Human client can connect");
 
     // Long format is a visible, selectable alternative and preserves the two
     // distinct role-specific credentials.

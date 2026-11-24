@@ -3034,7 +3034,11 @@ impl Engine {
                     self.revalidate_shared_instance_under_gate(params.device_id, &session);
                     Err(Self::remote_denied())
                 } else {
-                    self.handle(client_id, Request::Read(params))
+                    if !self.remote_session_ok(client_id, &session) {
+                        Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"))
+                    } else {
+                        self.handle(client_id, Request::Read(params))
+                    }
                 }
             }
             Request::Status(device) => {
@@ -3045,7 +3049,11 @@ impl Engine {
                     self.revalidate_shared_instance_under_gate(device.device_id, &session);
                     Err(Self::remote_denied())
                 } else {
-                    self.handle(client_id, Request::Status(device))
+                    if !self.remote_session_ok(client_id, &session) {
+                        Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"))
+                    } else {
+                        self.handle(client_id, Request::Status(device))
+                    }
                 }
             }
             Request::Open(_) => unreachable!("handled above"),

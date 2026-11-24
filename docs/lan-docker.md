@@ -26,8 +26,9 @@ session and the real `serial-nexus-mcp` binary for the AI role after the
 production AI enrollment with the same compact key, through the real client terminal's gateway
 and a private pairing file. One compact sharing key deliberately serves both.
 
-The compact checks run first (reported as steps 1-3), so the long-path items
-below are reported as steps 4-15. The gate exits non-zero at the first failure.
+The compact checks run first; the numbered list below is a descriptive
+long-path checklist, not the gate's `PASS N` numbering. The gate exits non-zero
+at the first failure.
 
 1. **TLS host authentication and role from credential (Long path).** The host certificate
    chain is verified against the session CA, the leaf SHA-256 is pinned, and
