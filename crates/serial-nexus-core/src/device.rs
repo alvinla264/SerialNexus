@@ -1022,6 +1022,9 @@ mod tests {
     use super::*;
     use std::os::unix::io::AsRawFd;
 
+    /// Serializes the two tests that use the process-local fail-writer hook.
+    static IO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn opening_normalizes_framing_and_flow_control() {
         use nix::pty::openpty;
@@ -1266,6 +1269,7 @@ mod tests {
 
     #[test]
     fn quiescent_workers_perform_no_io_before_activation() {
+        let _guard = IO_TEST_LOCK.lock().expect("io test lock");
         use nix::pty::openpty;
         use std::io::Write as _;
         use std::os::unix::io::AsRawFd;
@@ -1339,6 +1343,7 @@ mod tests {
     }
     #[test]
     fn partial_activation_stops_and_joins_the_live_reader() {
+        let _guard = IO_TEST_LOCK.lock().expect("io test lock");
         use nix::pty::openpty;
         use std::os::unix::io::AsRawFd;
         use std::sync::atomic::AtomicU64;

@@ -768,3 +768,97 @@ fn compact_enrollment_through_a_same_ip_forward_reconnects_over_the_long_path() 
         .any(|d| d.path == device.path));
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_handover_token_prepared_before_refresh_is_refused() {
+    let (_core, owner, device, info) = started();
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare");
+    let rotated = owner.rotate_share_keys().expect("refresh");
+    assert!(
+        owner.commit_share_rebind(prepared.token).is_err(),
+        "a token prepared before Refresh must not commit"
+    );
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("refresh key works");
+    drop(fresh);
+    assert!(
+        connect_compact(&rotated, &info.compact).is_err(),
+        "the old key stays dead"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn handover_invalidates_an_enrolled_long_ai_credential() {
+    let (_core, owner, device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare");
+    let handed = owner.commit_share_rebind(prepared.token).expect("commit");
+    let refused = RemoteClient::connect(
+        &enrolled.host,
+        &enrolled.secret,
+        Some("enrolled".into()),
+        Duration::from_secs(5),
+    );
+    assert!(
+        refused.is_err(),
+        "handover kills the enrolled AI credential"
+    );
+    let fresh = connect_compact(&handed, &handed.compact).expect("key survives");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn refresh_is_owner_only_and_does_nothing_when_sharing_is_off() {
+    let (core, owner, _device, info) = started();
+    let other = local_owner(&core);
+    assert!(
+        other.rotate_share_keys().is_err(),
+        "a non-owner cannot rotate sharing keys"
+    );
+    let still = connect_compact(&info, &info.compact).expect("unrotated key still works");
+    drop(still);
+    owner.stop_sharing().expect("stop");
+    assert!(
+        owner.rotate_share_keys().is_err(),
+        "Refresh while sharing is off is refused"
+    );
+    assert!(connect_compact(&info, &info.compact).is_err());
+}
+
+#[test]
+fn a_real_sixty_second_pause_expires_lazily_without_disconnecting_clients() {
+    let (_core, owner, _device, info) = started();
+    let existing = connect_compact(&info, &info.compact).expect("existing client");
+    let wrong = CompactKey::generate().expect("wrong");
+    let mut last = String::new();
+    for _ in 0..5 {
+        last = connect_compact(&info, &wrong).expect_err("wrong key");
+    }
+    assert!(last.contains("paused"), "{last}");
+    std::thread::sleep(Duration::from_secs(61));
+    let fresh = connect_compact(&info, &info.compact).expect("pause expired lazily");
+    assert!(
+        existing.is_connected(),
+        "the pause never disconnects clients"
+    );
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}

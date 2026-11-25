@@ -481,6 +481,32 @@ fn fake_host(
                 );
                 serde_json::to_vec(&CompactResult::new(tag, Some(wrong_schema))).unwrap()
             }
+            "malformed-inner" => {
+                let wrong = b"{";
+                let tag =
+                    compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, wrong);
+                serde_json::to_vec(&CompactResult::new(tag, Some(wrong))).unwrap()
+            }
+            "bad-enroll-ca" | "bad-enroll-pin" => {
+                let ca = if mode == "bad-enroll-ca" { "" } else { "AA==" };
+                let pin = if mode == "bad-enroll-pin" {
+                    "00"
+                } else {
+                    &"ab".repeat(32)
+                };
+                let payload = format!(
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"{ca}","host_cert_fingerprint_sha256":"{pin}"}},"secret":{{"role":"ai","credential":"eA"}}}}"#
+                );
+                let tag = compact_host_tag(
+                    &key,
+                    role,
+                    hello.purpose,
+                    &transcript,
+                    &client_tag,
+                    payload.as_bytes(),
+                );
+                serde_json::to_vec(&CompactResult::new(tag, Some(payload.as_bytes()))).unwrap()
+            }
             "noncanonical-payload" => {
                 let canonical = serial_nexus_protocol::encode_bytes(&payload);
                 let padded = format!("{canonical}==");
@@ -510,6 +536,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         "bad-tag",
         "signed-enroll-schema",
         "noncanonical-payload",
+        "malformed-inner",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
         let addr = listener.local_addr().expect("addr");
@@ -526,6 +553,10 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
             "noncanonical-payload" => assert!(
                 matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
                 "a non-canonical payload must fail before parsing: {error}"
+            ),
+            "malformed-inner" => assert!(
+                matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
+                "a valid MAC over malformed inner JSON must fail post-authentication parsing: {error}"
             ),
             _ => assert!(
                 matches!(error, ClientError::HostRejected(_)),
@@ -643,5 +674,105 @@ fn one_absolute_deadline_covers_the_whole_exchange() {
         "unexpected: {error}"
     );
     host.join().expect("host");
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_tls12_only_host_cannot_complete_the_tls13_compact_handshake() {
+    let (owner, _device, info) = started();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let host = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        let key = rcgen::KeyPair::generate().expect("key");
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).expect("params");
+        let cert = params.self_signed(&key).expect("cert");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("config");
+        let mut conn = rustls::ServerConnection::new(Arc::new(config)).expect("server");
+        let _ = server_complete_tls(&mut conn, &mut tcp);
+    });
+    let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
+        .expect_err("a TLS 1.2-only host is unusable");
+    assert!(
+        format!("{error}").to_lowercase().contains("tls")
+            || format!("{error}").to_lowercase().contains("protocol")
+            || format!("{error}").to_lowercase().contains("connect"),
+        "unexpected: {error}"
+    );
+    let _ = host.join();
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
+    let (owner, _device, info) = started();
+    let addr = info.host.address;
+    // v1 hello: the host refuses/version-checks it and never derives v1 labels.
+    let mut peer = RawPeer::connect(addr).expect("tls");
+    let v1 =
+        br#"{"cx":"h","v":1,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#;
+    write_frame(&mut peer.stream, v1).expect("v1 hello");
+    let _ = peer.recv();
+    drop(peer);
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+
+    // Confirm before hello is out of order.
+    let mut peer = RawPeer::connect(addr).expect("tls");
+    peer.send(&CompactConfirm::new([7u8; 32])).expect("confirm");
+    let _ = peer.recv();
+    drop(peer);
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+
+    // A four-byte length with no body cannot be framed.
+    let mut peer = RawPeer::connect(addr).expect("tls");
+    peer.stream
+        .write_all(&u32::MAX.to_be_bytes())
+        .expect("oversized length");
+    let _ = peer.stream.flush();
+    drop(peer);
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
+    let (owner, _device, info) = started();
+    let mut peers = Vec::new();
+    for _ in 0..8 {
+        peers.push(RawPeer::connect(info.host.address).expect("pre-gate TLS"));
+    }
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh disconnects pending sockets");
+    drop(peers);
+    // Revocation is asynchronous: allow the old handshake threads to observe
+    // the shutdown and release their reservations before pairing again.
+    let mut fresh = None;
+    for _ in 0..100 {
+        match RemoteClient::connect_compact(
+            RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rotated.host.address.port()),
+            &rotated.compact,
+            Duration::from_secs(5),
+        ) {
+            Ok(client) => {
+                fresh = Some(client);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let fresh = fresh.expect("a new pairing works after Refresh released the slots");
+    drop(fresh);
     owner.stop_sharing().expect("stop");
 }
