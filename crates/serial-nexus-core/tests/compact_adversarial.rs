@@ -362,6 +362,28 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
 }
 
 #[test]
+fn a_tag_computed_for_one_capability_is_refused_when_the_same_hello_claims_another() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let (frame, _) = raw_exchange(
+        info.host.address,
+        &info.compact,
+        CompactRole::Human,
+        CompactPurpose::Session,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        [0x5au8; 16],
+        false,
+    )
+    .expect("same-connection capability confusion exchange");
+    assert!(
+        matches!(&frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+        "a Human-session tag under an AI-enroll claim must be refused: {frame:?}"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn a_recorded_human_proof_cannot_be_relabelled_as_ai_enrollment() {
     let _guard = test_lock();
     let (owner, _device, info) = started();
@@ -836,7 +858,7 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
         Ok(CompactFrame::Hello(_) | CompactFrame::Confirm(_)) => {
             panic!("the host sent a client frame")
         }
-        Err(_) => {}
+        Err(_) => panic!("a v1 hello closed without the unsupported frame"),
     }
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);

@@ -1385,7 +1385,7 @@ impl Engine {
         let remote = session.is_some();
         if let Some(session) = &session {
             if !self.remote_session_ok(client_id, session) {
-                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+                return Err(Self::remote_denied());
             }
         }
         let data = decode_bytes(&params.data_b64)
@@ -2965,7 +2965,7 @@ impl Engine {
                 drop(gate);
                 self.flush_pending_events();
                 self.flush_pending_cleanup();
-                return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+                return Err(Self::remote_denied());
             }
             let identity = match session.authorize(&params.port) {
                 Ok(identity) => identity,
@@ -3002,7 +3002,7 @@ impl Engine {
             drop(gate);
             self.flush_pending_events();
             self.flush_pending_cleanup();
-            return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+            return Err(Self::remote_denied());
         }
         let result = match request {
             Request::Ping => Ok(ResponseData::Pong),
@@ -3076,7 +3076,7 @@ impl Engine {
                     Err(Self::remote_denied())
                 } else {
                     if !self.remote_session_ok(client_id, &session) {
-                        Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"))
+                        Err(Self::remote_denied())
                     } else {
                         self.handle(client_id, Request::Read(params))
                     }
@@ -3091,7 +3091,7 @@ impl Engine {
                     Err(Self::remote_denied())
                 } else {
                     if !self.remote_session_ok(client_id, &session) {
-                        Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"))
+                        Err(Self::remote_denied())
                     } else {
                         self.handle(client_id, Request::Status(device))
                     }
@@ -3148,7 +3148,7 @@ impl Engine {
             drop(gate);
             self.flush_pending_events();
             self.flush_pending_cleanup();
-            return Err(ErrorBody::new(ErrorCode::ShuttingDown, "sharing stopped"));
+            return Err(Self::remote_denied());
         }
         if let Err(error) = self.authorize_remote_device_only(&session, params.device_id) {
             // Revoke under the SAME gate/epoch transaction. Never release the

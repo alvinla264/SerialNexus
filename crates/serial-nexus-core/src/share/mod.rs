@@ -916,6 +916,23 @@ fn serve_connection(
     let _ = tcp.shutdown(Shutdown::Both);
 }
 
+fn compact_unsupported_version(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(cx) = object.get("cx").and_then(|cx| cx.as_str()) else {
+        return false;
+    };
+    matches!(cx, "h" | "c" | "p" | "r" | "e")
+        && object
+            .get("v")
+            .and_then(|version| version.as_u64())
+            .is_some_and(|version| version != u64::from(serial_nexus_protocol::COMPACT_VERSION))
+}
+
 fn run_connection(
     engine: &Arc<Engine>,
     session: &Arc<SharingSession>,
@@ -950,7 +967,18 @@ fn run_connection(
         &mut decoder,
         auth_deadline,
     )?;
-    let classified = classify_remote_frame(&first_body).map_err(|_| ())?;
+    let classified = match classify_remote_frame(&first_body) {
+        Ok(frame) => frame,
+        Err(_) => {
+            // A well-formed compact envelope with a different version gets the
+            // bounded unsupported answer; other malformed frames close.
+            if compact_unsupported_version(&first_body) {
+                let frame = encode_frame(&CompactError::unsupported()).map_err(|_| ())?;
+                let _ = tlsio::write_frame(&mut connection, &mut tcp, &frame, auth_deadline);
+            }
+            return Ok(());
+        }
+    };
     match classified {
         Some(CompactFrame::Hello(hello)) => {
             match run_compact_exchange(
