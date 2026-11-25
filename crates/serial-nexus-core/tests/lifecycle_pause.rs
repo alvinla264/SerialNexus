@@ -208,3 +208,188 @@ fn a_decoded_request_paused_before_dispatch_is_denied_after_refresh() {
         "a request decoded before Refresh must not read after it"
     );
 }
+
+#[test]
+fn a_late_connection_close_after_refresh_does_not_leak_or_detach_the_new_session() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, info) = started();
+    let client = remote(&info);
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_connection_close_pause(reached_tx, resume_rx);
+    drop(client);
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connection close pause reached");
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let rotated = std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            let result = owner.rotate_share_keys();
+            let _ = refresh_tx.send(result.is_ok());
+            result
+        });
+        assert!(
+            refresh_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "Refresh must wait for the paused close that holds the connections lock"
+        );
+        resume_tx.send(()).expect("resume close");
+        refresh.join().expect("refresh thread").expect("refresh")
+    });
+    wait_until(Duration::from_secs(5), || {
+        owner.sharing_status().expect("status").remote_clients == 0
+    });
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("new key works after the late close");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn refresh_waits_for_a_proof_paused_before_registration_then_revokes_it() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, info) = started();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_registration_pause(reached_tx, resume_rx);
+    let endpoint = RemoteEndpoint::from_socket_addr(info.host.address).canonical();
+    let key = info.compact.clone();
+    let connector = std::thread::spawn(move || {
+        RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(5))
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("registration pause reached");
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let rotated = std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            let result = owner.rotate_share_keys();
+            let _ = refresh_tx.send(result.is_ok());
+            result
+        });
+        assert!(
+            refresh_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "Refresh must wait for a paused proof that still holds the gate"
+        );
+        resume_tx.send(()).expect("resume registration");
+        let _connector = connector.join().expect("connector");
+        refresh.join().expect("refresh thread").expect("refresh")
+    });
+    wait_until(Duration::from_secs(5), || {
+        owner.sharing_status().expect("status").remote_clients == 0
+    });
+    assert!(
+        RemoteClient::connect_compact(
+            RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
+            &info.compact,
+            Duration::from_secs(5)
+        )
+        .is_err(),
+        "the pre-Refresh proof's key is dead"
+    );
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("the new key works");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_local_write_and_refresh_do_not_deadlock() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, _info) = started();
+    let local_id = owner
+        .list_devices()
+        .expect("devices")
+        .devices
+        .iter()
+        .find(|entry| entry.open)
+        .and_then(|entry| entry.device_id)
+        .expect("local open");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            owner.write_bytes(
+                local_id,
+                b"local-through-gate",
+                Some(serial_nexus_protocol::WaitSpec {
+                    lines: 1,
+                    timeout_ms: Some(2_000),
+                }),
+            )
+        });
+        let rotated = owner
+            .rotate_share_keys()
+            .expect("Refresh during local write");
+        let written = writer.join().expect("writer");
+        assert!(written.is_ok(), "the local write must complete");
+        drop(rotated);
+    });
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_legacy_request_paused_before_dispatch_is_denied_after_refresh() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, device, info) = started();
+    let client = RemoteClient::connect(
+        &info.host,
+        &info.human,
+        Some("legacy".into()),
+        Duration::from_secs(5),
+    )
+    .expect("legacy remote");
+    let opened = client
+        .open(&device.path, Some(115_200), false)
+        .expect("open");
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+    let reader = std::thread::spawn(move || client.read(opened.device_id, Some(10)));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("legacy dispatch pause");
+    let _rotated = owner.rotate_share_keys().expect("Refresh");
+    resume_tx.send(()).expect("resume dispatch");
+    assert!(
+        reader.join().expect("reader").is_err(),
+        "a legacy request decoded before Refresh must not read after it"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_compact_request_paused_before_dispatch_is_denied_after_handover() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, device, info) = started();
+    let client = remote(&info);
+    let opened = client
+        .open(&device.path, Some(115_200), false)
+        .expect("open");
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+    let reader = std::thread::spawn(move || client.read(opened.device_id, Some(10)));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dispatch pause");
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            ShareBind::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare");
+    let _handed = owner.commit_share_rebind(prepared.token).expect("handover");
+    resume_tx.send(()).expect("resume dispatch");
+    assert!(
+        reader.join().expect("reader").is_err(),
+        "a request decoded before handover must not read after it"
+    );
+    owner.stop_sharing().expect("stop");
+}

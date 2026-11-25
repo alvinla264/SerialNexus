@@ -249,6 +249,29 @@ fn raw_exchange(
     Ok((peer.recv()?, tag))
 }
 
+/// Like `raw_exchange`, but keeps the authenticated peer so a post-auth frame
+/// can be sent on the real connection loop.
+#[allow(clippy::too_many_arguments)]
+fn raw_exchange_keep_peer(
+    addr: std::net::SocketAddr,
+    key: &CompactKey,
+    role: CompactRole,
+    purpose: CompactPurpose,
+    nc: [u8; 16],
+) -> Result<(RawPeer, CompactFrame), String> {
+    let mut peer = RawPeer::connect(addr)?;
+    peer.send(&CompactHello::new(nc, role, purpose, None))?;
+    let ns = match peer.recv()? {
+        CompactFrame::Challenge(challenge) => challenge.nonce().ok_or("bad ns")?,
+        other => return Err(format!("unexpected frame {other:?}")),
+    };
+    let transcript = compact_transcript(role, purpose, &nc, &ns, &peer.ekm);
+    let tag = compact_client_tag(key, role, purpose, &transcript);
+    peer.send(&CompactConfirm::new(tag))?;
+    let result = peer.recv()?;
+    Ok((peer, result))
+}
+
 #[test]
 fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
     let (owner, _device, info) = started();
@@ -774,5 +797,40 @@ fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
     }
     let fresh = fresh.expect("a new pairing works after Refresh released the slots");
     drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
+    let (owner, _device, info) = started();
+    let (mut peer, result) = raw_exchange_keep_peer(
+        info.host.address,
+        &info.compact,
+        CompactRole::Human,
+        CompactPurpose::Session,
+        [0x33u8; 16],
+    )
+    .expect("authenticated exchange");
+    assert!(matches!(result, CompactFrame::Result(_)));
+    let extra = serde_json::to_vec(&CompactHello::new(
+        [0x44u8; 16],
+        CompactRole::Human,
+        CompactPurpose::Session,
+        None,
+    ))
+    .unwrap();
+    write_frame(&mut peer.stream, &extra).expect("post-auth frame");
+    // The real connection loop treats any post-auth compact frame as fatal and
+    // closes; it must never dispatch it as a request.
+    let _ = peer.recv();
+    drop(peer);
+    wait_until(Duration::from_secs(5), || {
+        owner.sharing_status().expect("status").remote_clients == 0
+    });
+    assert_eq!(
+        owner.sharing_status().expect("status").remote_clients,
+        0,
+        "the closed authenticated session leaked its slot"
+    );
     owner.stop_sharing().expect("stop");
 }

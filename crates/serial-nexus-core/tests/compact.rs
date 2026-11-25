@@ -975,3 +975,35 @@ fn an_unknown_handover_token_is_refused_and_keeps_sharing() {
     drop(still);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
+    let (_core, owner, device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    owner.stop_sharing().expect("stop");
+    let restarted = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("restart");
+    assert!(
+        RemoteClient::connect(
+            &enrolled.host,
+            &enrolled.secret,
+            Some("rogue".into()),
+            Duration::from_secs(3)
+        )
+        .is_err(),
+        "a credential from before the restart must not connect"
+    );
+    assert!(
+        connect_compact(&info, &info.compact).is_err(),
+        "the old compact key is dead"
+    );
+    let fresh = connect_compact(&restarted, &restarted.compact).expect("new session key");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
