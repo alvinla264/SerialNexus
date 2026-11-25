@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
 use serial_nexus_core::engine::lifecycle_test_hooks;
-use serial_nexus_protocol::{ShareBind, ShareSessionInfo};
+use serial_nexus_protocol::{ShareBind, ShareSessionInfo, WaitSpec};
 use support::{connect, wait_until, SimulatedDevice};
 use tempfile::TempDir;
 
@@ -391,5 +391,51 @@ fn a_compact_request_paused_before_dispatch_is_denied_after_handover() {
         reader.join().expect("reader").is_err(),
         "a request decoded before handover must not read after it"
     );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn refresh_fails_an_admitted_write_waiter_and_releases_it() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, mut device, info) = started();
+    let remote = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(info.host.address).canonical(),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("remote");
+    let opened = remote.open(&device.path, None, false).expect("open");
+    // Keep the device silent so the write stays an admitted engine waiter.
+    let writer = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let result = remote.write_bytes(
+            opened.device_id,
+            b"WAITING-FOR-OUTPUT",
+            Some(WaitSpec {
+                lines: 1,
+                timeout_ms: Some(10_000),
+            }),
+        );
+        (result, started.elapsed())
+    });
+    // Let the request be admitted and install its engine waiter.
+    std::thread::sleep(Duration::from_millis(300));
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh with an admitted waiter");
+    let (result, elapsed) = writer.join().expect("writer");
+    assert!(result.is_err(), "a Refresh-failed waiter must not succeed");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the waiter was not released by Refresh: {elapsed:?}"
+    );
+    let _ = device.read_available(Duration::from_millis(200));
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("new key");
+    drop(fresh);
     owner.stop_sharing().expect("stop");
 }

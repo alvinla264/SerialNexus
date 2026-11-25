@@ -1157,20 +1157,23 @@ impl Engine {
                 }
             }
             Err(_) => {
-                let removed = state.devices.remove(&device_id);
+                let mut removed = state.devices.remove(&device_id);
                 self.live_writes
                     .lock()
                     .expect("live writes lock")
                     .remove(&device_id);
                 drop(state);
                 drop(gate);
-                // Explicitly stop and join the quiescent workers only after
-                // the share gate is released; Drop performs the join.
-                drop(quiescent);
-                if let Some(mut device) = removed {
+                // Close the write channel and stop the workers before joining:
+                // the surviving writer may be waiting on this channel.
+                if let Some(device) = removed.as_mut() {
                     device.write_tx = None;
                     device.stop.store(true, Ordering::SeqCst);
                 }
+                // Explicitly stop and join the quiescent workers only after
+                // the share gate is released; Drop performs the join.
+                drop(quiescent);
+                drop(removed);
                 return CommitOpen::Failed(ErrorBody::new(
                     ErrorCode::Internal,
                     "an I/O worker exited before activation",

@@ -313,13 +313,12 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     );
     // The exact accepted height still keeps the warning and key; one row less
     // must refuse rather than scroll the warning away.
-    let before_boundary = tui.raw_transcript().len();
     tui.resize(9, 80);
     std::thread::sleep(Duration::from_millis(400));
-    let boundary = String::from_utf8_lossy(&tui.raw_transcript()[before_boundary..]).to_string();
+    let boundary = tui.text();
     assert!(
         boundary.contains("One sharing key: a Human client can connect"),
-        "the exact Show boundary lost its warning"
+        "the exact Show boundary lost its warning on the visible screen"
     );
     assert!(
         !boundary.contains("too small"),
@@ -327,7 +326,7 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     );
     tui.resize(8, 80);
     std::thread::sleep(Duration::from_millis(400));
-    let below = String::from_utf8_lossy(&tui.raw_transcript()[before_boundary..]).to_string();
+    let below = tui.text();
     assert!(
         below.contains("too small"),
         "one row below the boundary must refuse"
@@ -888,7 +887,7 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(key) = copied_keys(&tui.raw_transcript()[before_cancel..]).first() {
-            assert_eq!(key, &compact, "Esc must not rotate the sharing key");
+            assert!(key == &compact, "Esc must not rotate the sharing key");
             break;
         }
         assert!(

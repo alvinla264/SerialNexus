@@ -139,7 +139,9 @@ fn draw_key_for_copy(
             // logical line, and the cursor cannot scroll the warning off.
             write!(stdout, "{line}")?;
         } else {
-            writeln!(stdout, "{line}")?;
+            // Raw mode keeps the column on LF; emit CRLF so every logical line
+            // starts at column zero and wrapping is predictable.
+            write!(stdout, "{line}\r\n")?;
         }
     }
     stdout.flush()

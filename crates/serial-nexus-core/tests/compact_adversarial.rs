@@ -617,7 +617,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
                 assert!(
                     !format!("{error}").contains(&info.compact.encode())
                         && !format!("{error:?}").contains(&info.compact.encode()),
-                    "a rejected secret-bearing payload leaked the compact key: {error}"
+                    "a rejected secret-bearing payload leaked the compact key"
                 );
             }
             _ => assert!(
@@ -883,25 +883,24 @@ fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
     let rotated = owner
         .rotate_share_keys()
         .expect("Refresh disconnects pending sockets");
-    drop(peers);
-    // Revocation is asynchronous: allow the old handshake threads to observe
-    // the shutdown and release their reservations before pairing again.
-    let mut fresh = None;
-    for _ in 0..100 {
-        match RemoteClient::connect_compact(
-            RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rotated.host.address.port()),
-            &rotated.compact,
-            Duration::from_secs(5),
-        ) {
-            Ok(client) => {
-                fresh = Some(client);
-                break;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    let fresh = fresh.expect("a new pairing works after Refresh released the slots");
+    assert_eq!(
+        owner.sharing_status().expect("status").pending_connections,
+        0,
+        "Refresh must release pre-gate reservations before returning"
+    );
+    // Keep every old peer open: the first new authentication must work from
+    // released accounting, not from ordinary cleanup after dropping them.
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rotated.host.address.port()),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("the first new pairing works before old peers are dropped");
     drop(fresh);
+    drop(peers);
+    wait_until(Duration::from_secs(5), || {
+        owner.sharing_status().expect("status").pending_connections == 0
+    });
     owner.stop_sharing().expect("stop");
 }
 
@@ -926,10 +925,18 @@ fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
     ))
     .unwrap();
     write_frame(&mut peer.stream, &extra).expect("post-auth frame");
-    // The real connection loop treats any post-auth compact frame as fatal and
-    // closes; it must never dispatch it as a request.
-    let _ = peer.recv();
-    drop(peer);
+    // The real connection loop must close before the client drops; an
+    // ordinary request error or a still-authenticated connection fails here.
+    peer.stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let mut byte = [0u8; 1];
+    let closed = matches!(peer.stream.read(&mut byte), Ok(0) | Err(_));
+    assert!(
+        closed,
+        "the host did not close after a post-auth compact frame"
+    );
     wait_until(Duration::from_secs(5), || {
         owner.sharing_status().expect("status").remote_clients == 0
     });
@@ -938,5 +945,6 @@ fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
         0,
         "the closed authenticated session leaked its slot"
     );
+    drop(peer);
     owner.stop_sharing().expect("stop");
 }

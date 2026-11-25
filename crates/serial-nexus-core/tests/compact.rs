@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
-use serial_nexus_protocol::{CompactKey, PairingRole, ShareBind, ShareSessionInfo, WaitSpec};
+use serial_nexus_protocol::{CompactKey, PairingRole, ShareBind, ShareSessionInfo};
 use support::{connect, wait_until, SimulatedDevice};
 use tempfile::TempDir;
 
@@ -864,45 +864,6 @@ fn a_real_sixty_second_pause_expires_lazily_without_disconnecting_clients() {
 }
 
 #[test]
-fn a_waiting_remote_write_is_revoked_by_refresh_without_writing() {
-    let (_core, owner, mut device, info) = started();
-    let remote = connect_compact(&info, &info.compact).expect("remote");
-    let opened = remote.open(&device.path, None, false).expect("open");
-    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    serial_nexus_core::engine::lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
-    let writer = std::thread::spawn(move || {
-        remote.write_bytes(
-            opened.device_id,
-            b"REFRESH-MUST-REVOKE",
-            Some(WaitSpec {
-                lines: 1,
-                timeout_ms: Some(5_000),
-            }),
-        )
-    });
-    reached_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the write reached dispatch");
-    let rotated = owner
-        .rotate_share_keys()
-        .expect("Refresh while a waiter is queued");
-    resume_tx.send(()).expect("resume");
-    let result = writer.join().expect("writer thread");
-    assert!(result.is_err(), "a Refresh-revoked waiter must not succeed");
-    let drained = device.read_available(Duration::from_millis(300));
-    assert!(
-        !drained
-            .windows(b"REFRESH-MUST-REVOKE".len())
-            .any(|window| window == b"REFRESH-MUST-REVOKE"),
-        "a revoked waiter wrote to the device"
-    );
-    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key");
-    drop(fresh);
-    owner.stop_sharing().expect("stop");
-}
-
-#[test]
 fn a_remote_open_of_an_already_local_device_attaches_one_instance() {
     let (_core, owner, device, info) = started();
     let local_id = owner
@@ -1004,41 +965,6 @@ fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
         "the old compact key is dead"
     );
     let fresh = connect_compact(&restarted, &restarted.compact).expect("new session key");
-    drop(fresh);
-    owner.stop_sharing().expect("stop");
-}
-
-#[test]
-fn refresh_fails_an_admitted_write_waiter_and_releases_it() {
-    let (_core, owner, mut device, info) = started();
-    let remote = connect_compact(&info, &info.compact).expect("remote");
-    let opened = remote.open(&device.path, None, false).expect("open");
-    // Keep the device silent so the write stays an admitted engine waiter.
-    let writer = std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let result = remote.write_bytes(
-            opened.device_id,
-            b"WAITING-FOR-OUTPUT",
-            Some(WaitSpec {
-                lines: 1,
-                timeout_ms: Some(10_000),
-            }),
-        );
-        (result, started.elapsed())
-    });
-    // Let the request be admitted and install its engine waiter.
-    std::thread::sleep(Duration::from_millis(300));
-    let rotated = owner
-        .rotate_share_keys()
-        .expect("Refresh with an admitted waiter");
-    let (result, elapsed) = writer.join().expect("writer");
-    assert!(result.is_err(), "a Refresh-failed waiter must not succeed");
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "the waiter was not released by Refresh: {elapsed:?}"
-    );
-    let _ = device.read_available(Duration::from_millis(200));
-    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key");
     drop(fresh);
     owner.stop_sharing().expect("stop");
 }

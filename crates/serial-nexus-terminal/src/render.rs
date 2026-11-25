@@ -1153,13 +1153,13 @@ pub fn compact_disclosure_fits(state: &AppState) -> bool {
     let Some(pairing) = state.sharing.pairing.as_ref() else {
         return true;
     };
-    let right = panes(Rect::new(
+    // AppState already holds the right-pane dimensions; do not split again.
+    let right = Rect::new(
         0,
         0,
         state.cols().min(u16::MAX as usize) as u16,
         state.rows().min(u16::MAX as usize) as u16,
-    ))
-    .right;
+    );
     let Some(layout) = share_layout(state, right) else {
         return false;
     };
