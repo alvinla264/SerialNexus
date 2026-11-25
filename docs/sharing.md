@@ -39,9 +39,12 @@ to the prepared listener and revokes the old session.
 ## Pairing and roles
 
 `ShareStart` and the owner-only `ShareRotateKeys` answer with
-`ShareSessionInfo`, the only server responses that issue pairing secrets. A
-remote then authenticates either with a long credential in a `RemoteAuth`
-frame or with the one-key compact exchange, inside TLS:
+`ShareSessionInfo`; that owner-response flow is the only one that issues the
+session's pairing secrets. The separate intentional compact AI-enrollment flow
+returns the existing session AI credential in an authenticated remote payload
+after the exporter-bound proof, never a new credential. A remote then
+authenticates either with a long credential in a `RemoteAuth` frame or with the
+one-key compact exchange, inside TLS:
 
 - `session_id` (random, 128-bit);
 - `bind` (the actual bound `SocketAddr`, including the port when 0 was asked);

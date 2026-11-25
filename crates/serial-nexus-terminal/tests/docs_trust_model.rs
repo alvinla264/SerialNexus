@@ -107,3 +107,52 @@ fn retired_two_key_default_language_does_not_reappear() {
         }
     }
 }
+
+fn markdown_files(directory: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(directory).expect("read dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            markdown_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "md") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn role_specific_language_is_scoped_to_the_long_path_repository_wide() {
+    let mut files = Vec::new();
+    markdown_files(&root(), &mut files);
+    assert!(files.len() > 10, "the inventory found the repository docs");
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("read markdown");
+        let lower = text.to_lowercase();
+        for term in [
+            "human key",
+            "ai key",
+            "per role",
+            "verify the host certificate",
+            "never connects",
+        ] {
+            let mut from = 0;
+            while let Some(found) = lower[from..].find(term) {
+                let absolute = from + found;
+                let start = absolute.saturating_sub(240);
+                let end = (absolute + term.len() + 240).min(lower.len());
+                let scope = &lower[start..end];
+                assert!(
+                    scope.contains("long") || scope.contains("legacy") || scope.contains("snx1"),
+                    "{}: {:?} is not scoped to Long/legacy near byte {absolute}",
+                    path.display(),
+                    term
+                );
+                from = absolute + term.len();
+            }
+        }
+    }
+}

@@ -379,9 +379,22 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     let error_height = if right.height < 2 {
         0
     } else if confirmation {
-        3
-    } else if state.share_error.is_some() {
-        1
+        let text = match state.share_confirm {
+            Some(crate::state::ShareConfirm::Rebind) => {
+                "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
+            }
+            Some(crate::state::ShareConfirm::Refresh) => {
+                "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
+            }
+            _ => "",
+        };
+        wrap_line(&format!(" {text} "), right.width.max(1) as usize)
+            .len()
+            .min(right.height.saturating_sub(2) as usize) as u16
+    } else if let Some(error) = state.share_error.as_deref() {
+        wrap_line(&format!(" {error} "), right.width.max(1) as usize)
+            .len()
+            .min(right.height.saturating_sub(1) as usize) as u16
     } else {
         0
     };
@@ -402,8 +415,35 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     };
     let form_height = rows.min(content_height.saturating_sub(detail_reserve).max(1));
     let title = Rect::new(right.x, right.y, right.width, title_height);
-    let form = Rect::new(right.x, right.y + title_height, right.width, form_height);
-    let details_y = form.y + form.height;
+    let compact_disclosure = state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys");
+    let (form, details) = if compact_disclosure {
+        // The mandatory warning and key must be above the Copy/Show rows, so
+        // the disclosure occupies the upper details area and the form follows.
+        let details_height = content_height.saturating_sub(form_height);
+        (
+            Rect::new(
+                right.x,
+                right.y + title_height + details_height,
+                right.width,
+                form_height,
+            ),
+            Rect::new(right.x, right.y + title_height, right.width, details_height),
+        )
+    } else {
+        let details_height = content_height.saturating_sub(form_height);
+        (
+            Rect::new(right.x, right.y + title_height, right.width, form_height),
+            Rect::new(
+                right.x,
+                right.y + title_height + form_height,
+                right.width,
+                details_height,
+            ),
+        )
+    };
     let error = (error_height > 0).then(|| {
         Rect::new(
             right.x,
@@ -412,8 +452,6 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
             error_height,
         )
     });
-    let details_height = content_height.saturating_sub(form_height);
-    let details = Rect::new(right.x, details_y, right.width, details_height);
     let hints = Rect::new(
         right.x,
         right.y + right.height - hints_height,
@@ -1129,17 +1167,31 @@ pub fn compact_disclosure_fits(state: &AppState) -> bool {
         >= compact_disclosure_rows(pairing, layout.details.width.max(1) as usize)
 }
 
-/// Rows required by the full-screen Show surface, including its warning.
+/// Every line the full-screen Show surface emits, in order. The warning is
+/// shared with the Share panel, and sizing wraps these exact strings.
+pub fn show_key_lines(label: &str, key: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if label == "sharing key" {
+        lines.extend(COMPACT_WARNING_LINES.iter().map(|line| (*line).to_string()));
+        lines.push(String::new());
+    }
+    lines.push(format!(
+        "SerialNexus {label} — select the whole line below and copy it, then press any key to return."
+    ));
+    lines.push(String::new());
+    lines.push(key.to_string());
+    // The drawing ends with one blank line after the key.
+    lines.push(String::new());
+    lines
+}
+
+/// Rows required by the full-screen Show surface, including wrapped warning,
+/// title and the trailing blank line.
 pub fn show_key_required_rows(label: &str, key: &str, columns: usize) -> usize {
-    let warning_rows = if label == "sharing key" {
-        COMPACT_WARNING_LINES
-            .iter()
-            .flat_map(|line| wrap_line(line, columns.max(1)))
-            .count()
-    } else {
-        0
-    };
-    warning_rows + key.len().div_ceil(columns.max(1)) + 4
+    show_key_lines(label, key)
+        .iter()
+        .map(|line| wrap_line(line, columns.max(1)).len())
+        .sum()
 }
 
 fn pairing_lines(state: &AppState) -> Vec<String> {
@@ -1263,9 +1315,32 @@ pub fn share_max_scroll(state: &AppState) -> usize {
         && !state.pairing_long
         && cfg!(feature = "compact-keys")
     {
-        // The combined-access warning is fixed panel content; never scroll it
-        // away while the compact key's Copy/Show controls are reachable.
-        return 0;
+        // The warning and key are fixed at the top; only the remaining detail
+        // lines scroll, never the disclosure itself.
+        let Some(pairing) = state.sharing.pairing.as_ref() else {
+            return 0;
+        };
+        let right = Rect::new(
+            0,
+            0,
+            state.cols().min(u16::MAX as usize) as u16,
+            state.rows().min(u16::MAX as usize) as u16,
+        );
+        let Some(layout) = share_layout(state, right) else {
+            return 0;
+        };
+        let width = layout.details.width.max(1) as usize;
+        let disclosure = compact_disclosure_rows(pairing, width);
+        let height = layout.details.height as usize;
+        if height <= disclosure {
+            return 0;
+        }
+        let rest = pairing_lines(state)
+            .iter()
+            .flat_map(|line| wrap_line(line, width))
+            .count()
+            .saturating_sub(disclosure);
+        return rest.saturating_sub(height - disclosure);
     }
     // AppState's rows/cols are already the right-pane size.
     let right = Rect::new(
@@ -1506,20 +1581,46 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
                 .flat_map(|line| wrap_line(line, width))
                 .collect();
             let height = layout.details.height as usize;
-            let max_first = wrapped.len().saturating_sub(height);
+            let compact = !state.pairing_long && cfg!(feature = "compact-keys");
+            let disclosure = if compact {
+                state
+                    .sharing
+                    .pairing
+                    .as_ref()
+                    .map(|pairing| compact_disclosure_rows(pairing, width))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let (fixed, rest) = wrapped.split_at(disclosure.min(wrapped.len()));
+            let fixed_rows = fixed.len().min(height);
+            for (row, text) in fixed.iter().take(fixed_rows).enumerate() {
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    text,
+                    RStyle::default(),
+                );
+            }
+            let available = height.saturating_sub(fixed_rows);
             let first_detail = state
                 .pairing_scroll
-                .min(max_first)
-                .min(share_max_scroll(state));
-            for row in 0..height {
-                let Some(text) = wrapped.get(first_detail + row) else {
+                .min(rest.len().saturating_sub(available));
+            for row in 0..available {
+                let Some(text) = rest.get(first_detail + row) else {
                     break;
                 };
                 put(
                     buffer,
                     Rect::new(
                         layout.details.x,
-                        layout.details.y + row as u16,
+                        layout.details.y + (fixed_rows + row) as u16,
                         layout.details.width,
                         1,
                     ),
@@ -3170,7 +3271,10 @@ mod tests {
         active_share(&mut state);
         state.begin_share();
         state.resize(24, 80);
-        assert_eq!(share_max_scroll(&state), 0);
+        assert!(
+            share_max_scroll(&state) > 0,
+            "the details below the fixed disclosure must scroll"
+        );
         state.pairing_scroll = usize::MAX;
         state.share_row = state
             .share_rows()
@@ -3201,6 +3305,56 @@ mod tests {
             text.contains(&key),
             "the key must be visible beside its warning and Copy control: {text}"
         );
+    }
+
+    #[test]
+    fn a_narrow_refresh_confirmation_shows_its_whole_warning() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.share_confirm = Some(crate::state::ShareConfirm::Refresh);
+        state.share_error = None;
+        let text = screen(&state, 61, 24).join("\n");
+        assert!(
+            text.contains("every remote Human and AI client?"),
+            "the confirmation ending was truncated: {text}"
+        );
+    }
+
+    #[test]
+    fn compact_advanced_fields_scroll_below_the_fixed_disclosure() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.pairing_advanced = true;
+        state.resize(24, 80);
+        let max = share_max_scroll(&state);
+        assert!(max > 0);
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        let mut reached = false;
+        for offset in 0..=max {
+            state.pairing_scroll = offset;
+            let text = screen(&state, 80, 24).join("\n");
+            assert!(
+                text.contains("One sharing key: a Human client can connect"),
+                "the warning stays fixed at offset {offset}: {text}"
+            );
+            assert!(
+                text.contains(&key),
+                "the key stays fixed at offset {offset}: {text}"
+            );
+            if text.contains("human credential") && text.contains("MCP (AI) credential") {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "advanced fields were never reachable");
     }
 
     #[test]
@@ -3263,6 +3417,10 @@ mod tests {
         assert!(
             show_key_required_rows("sharing key", &key, 40) > 10,
             "the Show guard must count wrapped warning rows"
+        );
+        assert!(
+            show_key_required_rows("sharing key", &key, 80) > 9,
+            "the Show guard must count the wrapped title and blank lines"
         );
     }
 

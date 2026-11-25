@@ -32,7 +32,7 @@ at the first failure.
 
 1. **TLS host authentication and role from credential (Long path).** The host certificate
    chain is verified against the session CA, the leaf SHA-256 is pinned, and
-   both credentials authenticate; the human key pairs as human and the AI key
+   both credentials authenticate; the Long Human key pairs as human and the Long AI key
    as AI.
 2. **Checked-device discovery.** The remote session lists exactly the checked
    device, and its path is the container-local PTY.

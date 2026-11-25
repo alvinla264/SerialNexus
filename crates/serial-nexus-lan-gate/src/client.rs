@@ -70,7 +70,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
 
     // 0. One compact key: a human session directly, and AI enrollment that
     // returns the normal long AI credential, both across the real containers.
-    let _compact_human = steps.step(
+    let compact_human = steps.step(
         "compact Human session with the one sharing key",
         (|| -> Result<RemoteClient, String> {
             let client = RemoteClient::connect_compact(endpoint, &compact_key, STEP)
@@ -451,13 +451,16 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if RemoteClient::connect_compact(second_endpoint, &compact_key, STEP).is_ok() {
                 return Err("the old compact key still paired after Refresh".to_string());
             }
-            if human.list_devices().is_ok() {
+            if compact_human.list_devices().is_ok() {
                 return Err("an old compact Human session survived Refresh".to_string());
             }
-            let compact_human =
+            if human.list_devices().is_ok() {
+                return Err("an old Long Human session survived Refresh".to_string());
+            }
+            let new_compact_human =
                 RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
                     .map_err(|error| format!("new compact Human connect: {error}"))?;
-            if compact_human.role() != PairingRole::Human {
+            if new_compact_human.role() != PairingRole::Human {
                 return Err("the new compact key did not open a Human session".to_string());
             }
             let compact_enrolled =

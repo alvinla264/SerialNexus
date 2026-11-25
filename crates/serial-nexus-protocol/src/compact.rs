@@ -731,7 +731,11 @@ pub fn classify_remote_frame(body: &[u8]) -> Result<Option<CompactFrame>, Compac
         // RemoteAuth. Only a raw top-level-looking `"cx"` keeps the compact
         // path fatal; post-auth has_top_level_cx still fails closed.
         Err(_) => {
-            if body.windows(4).any(|window| window == b"\"cx\"") {
+            // A Value-rejected body can still be a legacy RemoteAuth, but a
+            // top-level `cx` (including an escaped spelling such as
+            // `"\u0063x"`) must stay on the fatal compact path. Decode keys
+            // structurally; never use a byte substring as the boundary.
+            if raw_top_level_has_cx(body) {
                 return Err(CompactFrameError);
             }
             return Ok(None);
@@ -754,6 +758,77 @@ pub fn classify_remote_frame(body: &[u8]) -> Result<Option<CompactFrame>, Compac
     parse_compact(body, tag).map(Some)
 }
 
+/// Decode top-level object keys without requiring the whole value to parse.
+/// JSON allows `"\u0063x"`; a byte substring check would miss it.
+fn raw_top_level_has_cx(body: &[u8]) -> bool {
+    fn skip_ws(body: &[u8], mut index: usize) -> usize {
+        while index < body.len() && body[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        index
+    }
+    fn skip_string(body: &[u8], mut index: usize) -> usize {
+        debug_assert_eq!(body.get(index), Some(&b'"'));
+        index += 1;
+        while index < body.len() {
+            match body[index] {
+                b'\\' => index = (index + 2).min(body.len()),
+                b'"' => return index + 1,
+                _ => index += 1,
+            }
+        }
+        index
+    }
+    fn skip_value(body: &[u8], mut index: usize) -> usize {
+        let mut depth = 0usize;
+        while index < body.len() {
+            match body[index] {
+                b'"' => index = skip_string(body, index),
+                b'{' | b'[' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b'}' | b']' if depth > 0 => {
+                    depth -= 1;
+                    index += 1;
+                }
+                b',' | b'}' if depth == 0 => return index,
+                _ => index += 1,
+            }
+        }
+        index
+    }
+    let mut index = skip_ws(body, 0);
+    if body.get(index) != Some(&b'{') {
+        return false;
+    }
+    index += 1;
+    loop {
+        index = skip_ws(body, index);
+        if body.get(index) != Some(&b'"') {
+            return false;
+        }
+        let start = index;
+        index = skip_string(body, index);
+        let key = serde_json::from_slice::<String>(&body[start..index]).ok();
+        if key.as_deref() == Some("cx") {
+            return true;
+        }
+        index = skip_ws(body, index);
+        if body.get(index) != Some(&b':') {
+            return false;
+        }
+        index = skip_ws(body, index + 1);
+        index = skip_value(body, index);
+        index = skip_ws(body, index);
+        match body.get(index) {
+            Some(b',') => index += 1,
+            Some(b'}') => return false,
+            _ => return false,
+        }
+    }
+}
+
 /// True when a frame carries a top-level `cx` key (used by the post-auth
 /// decoder, where any such frame is fatal on both authenticated paths).
 pub fn has_top_level_cx(body: &[u8]) -> bool {
@@ -761,9 +836,11 @@ pub fn has_top_level_cx(body: &[u8]) -> bool {
         Ok(value) => value
             .as_object()
             .is_some_and(|object| object.contains_key("cx")),
-        // Fail closed after authentication: a body the Value parser cannot
-        // understand must not slip through the permissive request parser.
-        Err(_) => true,
+        // The Value parser can reject a field value (for example 1e400) while
+        // the permissive request parser can skip it. Decode top-level keys
+        // structurally, including escaped `cx`, instead of failing every such
+        // legacy request or routing an escaped compact frame to legacy auth.
+        Err(_) => raw_top_level_has_cx(body),
     }
 }
 
@@ -1145,6 +1222,18 @@ mod tests {
         // can skip it. Post-auth must still fail closed on the top-level cx.
         let parse_failure = br#"{"id":7,"method":"ping","cx":"e","v":2,"ignored":1e400}"#;
         assert!(crate::RemoteRequestMessage::decode(parse_failure).is_err());
+        // An escaped cx is still fatal even when an unrelated value makes the
+        // Value parser fail.
+        let escaped_parse_failure = br#"{"\u0063x":"e","id":7,"method":"ping","ignored":1e400}"#;
+        assert!(crate::RemoteRequestMessage::decode(escaped_parse_failure).is_err());
+    }
+
+    #[test]
+    fn an_escaped_cx_is_fatal_even_when_the_value_does_not_parse() {
+        let body = br#"{"\u0063x":"h","v":2,"credential":"x","protocol":1,"ignored":1e400}"#;
+        assert_eq!(classify_remote_frame(body), Err(CompactFrameError));
+        let legacy = br#"{"credential":"x","protocol":1,"ignored":1e400}"#;
+        assert_eq!(classify_remote_frame(legacy), Ok(None));
     }
 
     #[test]

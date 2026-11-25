@@ -23,10 +23,10 @@ use ring::rand::SecureRandom;
 use serial_nexus_protocol::share::tlsio;
 use serial_nexus_protocol::{
     classify_remote_frame, decode_bytes, encode_bytes, encode_frame, has_top_level_cx, CompactAuth,
-    CompactChallenge, CompactError, CompactFrame, CompactHello, CompactKey, CompactResult,
-    ErrorBody, ErrorCode, FrameDecoder, PairedHost, PairingRole, PairingSecret, RemoteAuth,
-    RemoteAuthResult, RemoteRequestMessage, ResponseData, ServerMessage, ShareSessionInfo,
-    ShareStartParams, SharedDevice, SharingSnapshot, MAX_REMOTE_CONNECTIONS,
+    CompactChallenge, CompactError, CompactFrame, CompactHello, CompactKey, CompactPurpose,
+    CompactResult, CompactRole, ErrorBody, ErrorCode, FrameDecoder, PairedHost, PairingRole,
+    PairingSecret, RemoteAuth, RemoteAuthResult, RemoteRequestMessage, ResponseData, ServerMessage,
+    ShareSessionInfo, ShareStartParams, SharedDevice, SharingSnapshot, MAX_REMOTE_CONNECTIONS,
     MAX_REMOTE_FRAME_BYTES, MAX_SHARED_DEVICES, SHARE_PROTOCOL_VERSION,
 };
 
@@ -1091,6 +1091,17 @@ fn run_compact_exchange(
     // The host refuses anything but TLS 1.3 on the compact path.
     if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
         let error = CompactError::unsupported();
+        let frame = encode_frame(&error).map_err(|_| ())?;
+        let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
+        return Ok(CompactExchange::Closed);
+    }
+    // Refuse a forbidden capability pair at the hello, before exporting key
+    // material, generating a nonce or touching the cooldown.
+    if !matches!(
+        (hello.role, hello.purpose),
+        (CompactRole::Human, CompactPurpose::Session) | (CompactRole::Ai, CompactPurpose::Enroll)
+    ) {
+        let error = CompactError::refused();
         let frame = encode_frame(&error).map_err(|_| ())?;
         let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
         return Ok(CompactExchange::Closed);

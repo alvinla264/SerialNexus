@@ -133,7 +133,9 @@ these words in their tool names and user-facing text.
 - **Pairing credential**: a random, high-entropy secret generated fresh for each
   sharing session, one for human clients and a distinct one for AI clients. Its
   role is decided by the core from which credential matched, never by the
-  client. Returned once, only to the local owner.
+  client. The owner-response flow returns them once to the local owner; the
+  intentional compact AI-enrollment flow returns the existing session AI
+  credential in an authenticated remote payload (never a new credential).
 - **Paired host**: the host information a remote client needs to authenticate
   the core: the session certificate authority, the host certificate's SHA-256
   fingerprint and the exact address to dial. A different certificate is never
@@ -207,16 +209,18 @@ LAN sharing and remote-client terms (the core contract is in
   (host name, fingerprint, CA certificate and the separate raw credentials) for
   a terminal that predates keys.
 - **Connect form**: the remote terminal's memory-only page for a host address,
-  port and one human sharing key, with explicit Connect and Clear key buttons;
+  port and one sharing key (the default Compact form opens a Human session; the
+  Long view has a distinct Human key), with explicit Connect and Clear key buttons;
   Clear removes the complete key and keeps the endpoint. Opening the page never
   connects. `Ctrl+A` switches it to the older host fields
   (address, port, CA certificate, fingerprint and human credential) for a host
   that predates keys. A wrong certificate or key is refused rather than
   trusted.
 - **MCP pairing form**: the terminal's explicit action (`m` in the sidebar) to
-  save an endpoint's address, port and AI key into the owner-only **pairing
-  file**. A long `snx1` AI key only saves (after explicit consent); the compact
-  sharing key first performs the user-initiated **AI enrollment** network
+  save an endpoint's address, port and a Long MCP/AI key or the default compact
+  sharing key into the owner-only **pairing file**. A long `snx1` MCP/AI key
+  only saves (after explicit consent); the compact sharing key first performs
+  the user-initiated **AI enrollment** network
   exchange, then asks before saving. It never requests control or changes sharing, and a
   new or replacing entry asks first.
 - **Endpoint**: one connected host. `Local` is this machine's core; each

@@ -21,8 +21,8 @@ use serial_nexus_protocol::{
     encode_frame, tags_equal, CompactConfirm, CompactEnrolled, CompactErrorCode, CompactFrame,
     CompactHello, CompactKey, CompactPurpose, CompactRole, DeviceRef, DeviceStatus, DevicesResult,
     Event, FrameDecoder, OpenParams, OpenResult, PairedHost, PairingRole, PairingSecret,
-    ReadParams, ReadResult, RemoteAuth, RemoteAuthResult, Request, RequestMessage, ResponseData,
-    ServerMessage, WaitSpec, WriteParams, WriteResult, SHARE_PROTOCOL_VERSION,
+    ProtocolError, ReadParams, ReadResult, RemoteAuth, RemoteAuthResult, Request, RequestMessage,
+    ResponseData, ServerMessage, WaitSpec, WriteParams, WriteResult, SHARE_PROTOCOL_VERSION,
 };
 
 use crate::ClientError;
@@ -332,8 +332,8 @@ impl RemoteClient {
             CompactPurpose::Session,
             timeout,
         )?;
-        let auth: RemoteAuthResult =
-            serde_json::from_slice(&auth).map_err(|error| ClientError::Protocol(error.into()))?;
+        let auth: RemoteAuthResult = serde_json::from_slice(&auth)
+            .map_err(|_| ClientError::Protocol(ProtocolError::InvalidCompactPayload))?;
         if auth.protocol != SHARE_PROTOCOL_VERSION {
             return Err(ClientError::UnsupportedProtocol {
                 core: auth.protocol,
@@ -985,8 +985,8 @@ pub fn enroll_compact_ai(
         CompactPurpose::Enroll,
         timeout,
     )?;
-    let enrolled: CompactEnrolled =
-        serde_json::from_slice(&payload).map_err(|error| ClientError::Protocol(error.into()))?;
+    let enrolled: CompactEnrolled = serde_json::from_slice(&payload)
+        .map_err(|_| ClientError::Protocol(ProtocolError::InvalidCompactPayload))?;
     enrolled.validate().map_err(|_| {
         ClientError::Authentication("the host sent an invalid compact enrollment".into())
     })?;

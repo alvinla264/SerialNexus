@@ -19,6 +19,8 @@ host leaf certificate's SHA-256 and derive the role from the matched credential.
 On the default **Compact** path the client uses a private accept-any-certificate
 verifier only to reach the exporter-bound mutual proof; it never falls back to
 the long path, and the long `connect_to` path cannot reach that verifier. The
+Long path's Human key is described below only for older terminals; it is not
+the default Connect form. The
 core applies the checked-device
 allowlist and device identity to every request and event, and enforces bounded
 frames, handshake/pairing deadlines, connection counts and pending-write
@@ -157,7 +159,7 @@ Further terminal coverage uses real core/client seams and dedicated PTY flows:
   endpoint groups, same-path isolation, a remote session's focus, scrollback
   and resize, unplug/disconnect notices, and remote write failures.
 - `pairing_keys.rs`: the versioned sharing-key codec's strict role/host checks,
-  a human key connecting to a real core, an old key refused after rotation, the
+  a Long Human key connecting to a real core, an old key refused after rotation, the
   older advanced fields, and the MCP pairing form's add/replace/cancel and
   failed-save paths preserving every other entry.
 - `pty_sharing.rs` and `pty_remote.rs`: the actual rendered and keyboard-driven

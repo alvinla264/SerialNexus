@@ -1007,3 +1007,38 @@ fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
     drop(fresh);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn refresh_fails_an_admitted_write_waiter_and_releases_it() {
+    let (_core, owner, mut device, info) = started();
+    let remote = connect_compact(&info, &info.compact).expect("remote");
+    let opened = remote.open(&device.path, None, false).expect("open");
+    // Keep the device silent so the write stays an admitted engine waiter.
+    let writer = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let result = remote.write_bytes(
+            opened.device_id,
+            b"WAITING-FOR-OUTPUT",
+            Some(WaitSpec {
+                lines: 1,
+                timeout_ms: Some(10_000),
+            }),
+        );
+        (result, started.elapsed())
+    });
+    // Let the request be admitted and install its engine waiter.
+    std::thread::sleep(Duration::from_millis(300));
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh with an admitted waiter");
+    let (result, elapsed) = writer.join().expect("writer");
+    assert!(result.is_err(), "a Refresh-failed waiter must not succeed");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the waiter was not released by Refresh: {elapsed:?}"
+    );
+    let _ = device.read_available(Duration::from_millis(200));
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}

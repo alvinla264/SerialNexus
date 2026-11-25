@@ -57,6 +57,8 @@ pub enum ProtocolError {
     Empty,
     #[error("compact frame after authentication")]
     CompactAfterAuth,
+    #[error("invalid compact payload")]
+    InvalidCompactPayload,
 }
 
 /// Who a client is. The core uses this to decide whether writes need control.

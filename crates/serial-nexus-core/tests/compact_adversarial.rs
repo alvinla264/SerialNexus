@@ -22,6 +22,13 @@ use serial_nexus_protocol::{
 use support::{connect, wait_until, SimulatedDevice};
 use tempfile::TempDir;
 
+/// These tests share process-global compact test hooks (pinned nonce and
+/// exporter omission), so they must not overlap.
+fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 struct SharedCore {
     _dir: TempDir,
     socket: PathBuf,
@@ -274,6 +281,7 @@ fn raw_exchange_keep_peer(
 
 #[test]
 fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let key = info.compact.clone();
     let nc = [0x42u8; 16];
@@ -355,6 +363,7 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
 
 #[test]
 fn a_recorded_human_proof_cannot_be_relabelled_as_ai_enrollment() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     // Obtain a real, accepted (human, session) confirm and its tag.
     let (first, recorded_tag) = raw_exchange(
@@ -429,6 +438,7 @@ fn fake_host(
     listener: TcpListener,
     key: CompactKey,
     mode: &'static str,
+    valid_ca: String,
 ) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
         let (mut tcp, _) = listener.accept().map_err(|e| e.to_string())?;
@@ -511,7 +521,11 @@ fn fake_host(
                 serde_json::to_vec(&CompactResult::new(tag, Some(wrong))).unwrap()
             }
             "bad-enroll-ca" | "bad-enroll-pin" => {
-                let ca = if mode == "bad-enroll-ca" { "" } else { "AA==" };
+                let ca = if mode == "bad-enroll-ca" {
+                    ""
+                } else {
+                    &valid_ca
+                };
                 let pin = if mode == "bad-enroll-pin" {
                     "00"
                 } else {
@@ -519,6 +533,22 @@ fn fake_host(
                 };
                 let payload = format!(
                     r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"{ca}","host_cert_fingerprint_sha256":"{pin}"}},"secret":{{"role":"ai","credential":"eA"}}}}"#
+                );
+                let tag = compact_host_tag(
+                    &key,
+                    role,
+                    hello.purpose,
+                    &transcript,
+                    &client_tag,
+                    payload.as_bytes(),
+                );
+                serde_json::to_vec(&CompactResult::new(tag, Some(payload.as_bytes()))).unwrap()
+            }
+            "secret-in-role" => {
+                let payload = format!(
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"{}","credential":"eA"}}}}"#,
+                    "ab".repeat(32),
+                    key.encode()
                 );
                 let tag = compact_host_tag(
                     &key,
@@ -551,6 +581,7 @@ fn fake_host(
 
 #[test]
 fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     for mode in [
         "reflection",
@@ -560,11 +591,12 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         "signed-enroll-schema",
         "noncanonical-payload",
         "malformed-inner",
+        "secret-in-role",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
         let addr = listener.local_addr().expect("addr");
         let key = info.compact.clone();
-        let host = fake_host(listener, key, mode);
+        let host = fake_host(listener, key, mode, info.host.ca_cert_der_b64.clone());
         let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
         let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
             .expect_err("a hostile host must be refused");
@@ -577,10 +609,17 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
                 matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
                 "a non-canonical payload must fail before parsing: {error}"
             ),
-            "malformed-inner" => assert!(
-                matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
-                "a valid MAC over malformed inner JSON must fail post-authentication parsing: {error}"
-            ),
+            "malformed-inner" | "secret-in-role" => {
+                assert!(
+                    matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
+                    "a valid MAC over rejected inner JSON must fail post-authentication parsing: {error}"
+                );
+                assert!(
+                    !format!("{error}").contains(&info.compact.encode())
+                        && !format!("{error:?}").contains(&info.compact.encode()),
+                    "a rejected secret-bearing payload leaked the compact key: {error}"
+                );
+            }
             _ => assert!(
                 matches!(error, ClientError::HostRejected(_)),
                 "{mode} must fail host proof verification, not framing/close: {error}"
@@ -592,7 +631,37 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
 }
 
 #[test]
+fn enrollment_rejects_invalid_ca_and_pin_payloads_before_any_save() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    for mode in ["bad-enroll-ca", "bad-enroll-pin"] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
+        let addr = listener.local_addr().expect("addr");
+        let host = fake_host(
+            listener,
+            info.compact.clone(),
+            mode,
+            info.host.ca_cert_der_b64.clone(),
+        );
+        let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+        let error =
+            serial_nexus_client::enroll_compact_ai(endpoint, &info.compact, Duration::from_secs(3))
+                .expect_err("invalid enrollment host material must be refused");
+        assert!(
+            matches!(
+                error,
+                ClientError::Protocol(_) | ClientError::Authentication(_)
+            ),
+            "{mode} failed for an unexpected reason: {error}"
+        );
+        host.join().expect("host thread").expect("host completed");
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn a_tls12_only_client_is_refused_without_a_session() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let config = client_config(&[&rustls::version::TLS12]);
     let mut tcp =
@@ -622,6 +691,7 @@ fn a_tls12_only_client_is_refused_without_a_session() {
 
 #[test]
 fn a_malformed_error_frame_is_treated_as_a_plain_close() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
     let addr = listener.local_addr().expect("addr");
@@ -647,6 +717,7 @@ fn a_malformed_error_frame_is_treated_as_a_plain_close() {
 
 #[test]
 fn a_legacy_only_host_gets_no_compact_fallback() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
     let addr = listener.local_addr().expect("addr");
@@ -672,6 +743,7 @@ fn a_legacy_only_host_gets_no_compact_fallback() {
 
 #[test]
 fn one_absolute_deadline_covers_the_whole_exchange() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
     let addr = listener.local_addr().expect("addr");
@@ -681,16 +753,22 @@ fn one_absolute_deadline_covers_the_whole_exchange() {
         server_complete_tls(&mut conn, &mut tcp).expect("handshake");
         let mut conn = rustls::StreamOwned::new(conn, tcp);
         let _ = read_frame(&mut conn);
-        // Send the challenge, then stall past the client's deadline.
+        // Consume most of the budget before the challenge, then stall so a
+        // per-frame timer would pass while an absolute deadline fails.
+        std::thread::sleep(Duration::from_millis(250));
         let body = serde_json::to_vec(&CompactChallenge::new([4u8; 16])).unwrap();
         write_frame(&mut conn, &body).expect("challenge");
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(500));
     });
     let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
     let started = std::time::Instant::now();
     let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_millis(300))
         .expect_err("stalled host must time out");
-    assert!(started.elapsed() < Duration::from_secs(2), "one deadline");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "a per-frame timer restarted after the challenge: {:?}",
+        started.elapsed()
+    );
     assert!(
         format!("{error}").to_lowercase().contains("time")
             || format!("{error}").contains("compact"),
@@ -702,6 +780,7 @@ fn one_absolute_deadline_covers_the_whole_exchange() {
 
 #[test]
 fn a_tls12_only_host_cannot_complete_the_tls13_compact_handshake() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -739,6 +818,7 @@ fn a_tls12_only_host_cannot_complete_the_tls13_compact_handshake() {
 
 #[test]
 fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let addr = info.host.address;
     // v1 hello: the host refuses/version-checks it and never derives v1 labels.
@@ -746,14 +826,31 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
     let v1 =
         br#"{"cx":"h","v":1,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#;
     write_frame(&mut peer.stream, v1).expect("v1 hello");
-    let _ = peer.recv();
+    match peer.recv() {
+        Ok(CompactFrame::Error(error)) => {
+            assert_eq!(error.code, CompactErrorCode::Unsupported)
+        }
+        Ok(CompactFrame::Challenge(_) | CompactFrame::Result(_)) => {
+            panic!("a v1 hello was accepted")
+        }
+        Ok(CompactFrame::Hello(_) | CompactFrame::Confirm(_)) => {
+            panic!("the host sent a client frame")
+        }
+        Err(_) => {}
+    }
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
 
     // Confirm before hello is out of order.
     let mut peer = RawPeer::connect(addr).expect("tls");
     peer.send(&CompactConfirm::new([7u8; 32])).expect("confirm");
-    let _ = peer.recv();
+    match peer.recv() {
+        Ok(CompactFrame::Challenge(_) | CompactFrame::Result(_)) => {
+            panic!("a confirm before hello was accepted")
+        }
+        Ok(CompactFrame::Error(_)) | Ok(CompactFrame::Hello(_) | CompactFrame::Confirm(_)) => {}
+        Err(_) => {}
+    }
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
 
@@ -763,6 +860,13 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
         .write_all(&u32::MAX.to_be_bytes())
         .expect("oversized length");
     let _ = peer.stream.flush();
+    peer.stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let mut byte = [0u8; 1];
+    let closed = matches!(peer.stream.read(&mut byte), Ok(0) | Err(_));
+    assert!(closed, "the host did not close an oversized frame");
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
     owner.stop_sharing().expect("stop");
@@ -770,6 +874,7 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
 
 #[test]
 fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let mut peers = Vec::new();
     for _ in 0..8 {
@@ -802,6 +907,7 @@ fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
 
 #[test]
 fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
+    let _guard = test_lock();
     let (owner, _device, info) = started();
     let (mut peer, result) = raw_exchange_keep_peer(
         info.host.address,
