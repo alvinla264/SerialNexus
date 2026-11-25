@@ -452,6 +452,15 @@ fn fake_host(
                 serde_json::to_vec(&CompactResult::new(host_tag, Some(b"tampered-payload")))
                     .unwrap()
             }
+            "substituted-enroll-payload" => {
+                // The unchanged session tag is valid for the original payload,
+                // but the host substitutes enrollment-shaped octets.
+                serde_json::to_vec(&CompactResult::new(
+                    host_tag,
+                    Some(br#"{"host":{},"secret":{"role":"ai","credential":"x"}}"#),
+                ))
+                .unwrap()
+            }
             "bad-tag" => {
                 let mut bad = host_tag;
                 bad[0] ^= 1;
@@ -497,6 +506,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
     for mode in [
         "reflection",
         "tampered-payload",
+        "substituted-enroll-payload",
         "bad-tag",
         "signed-enroll-schema",
         "noncanonical-payload",

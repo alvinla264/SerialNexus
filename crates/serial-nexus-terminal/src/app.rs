@@ -1444,6 +1444,12 @@ impl App {
 
     pub fn copy_pairing_key(&mut self, role: PairingRole) {
         let compact = !self.state.pairing_long && cfg!(feature = "compact-keys");
+        if compact && !crate::render::compact_disclosure_fits(&self.state) {
+            self.state.set_notice(Notice::error(
+                "enlarge this pane to show the whole sharing key and its combined-access warning",
+            ));
+            return;
+        }
         let fallback = if compact {
             "Show sharing key"
         } else {
@@ -1476,13 +1482,20 @@ impl App {
     /// whole line is refused with a short message: no part of a key is ever
     /// clipped, and nothing is written to disk.
     pub fn show_pairing_key(&mut self, role: PairingRole) {
+        let compact = !self.state.pairing_long && cfg!(feature = "compact-keys");
+        if compact && !crate::render::compact_disclosure_fits(&self.state) {
+            self.state.set_notice(Notice::error(
+                "enlarge this pane to show the whole sharing key and its combined-access warning",
+            ));
+            return;
+        }
         let Some(key) = self.pairing_key(role) else {
             return;
         };
         let (columns, rows) = crossterm::terminal::size()
             .map(|(columns, rows)| (columns as usize, rows as usize))
             .unwrap_or((self.state.cols(), self.state.rows()));
-        let key_rows = key.key.len().div_ceil(columns.max(1)) + 4;
+        let key_rows = crate::render::show_key_required_rows(key.label, &key.key, columns);
         if key_rows > rows {
             self.state.set_notice(Notice::info(format!(
                 "this pane is too short to show the whole {}; enlarge the terminal and activate its Show key button again",

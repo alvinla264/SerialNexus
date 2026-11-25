@@ -318,14 +318,15 @@ Beside the long-key steps, the gate now copies the Share page's default
 22-character **one compact sharing key** and asserts across the two real
 containers:
 
-- the combined-access warning is present with the key and names both
-  capabilities, host impersonation and the long-AI-credential lifetime;
+- the combined-access warning text is present in the host transcript and
+  names both capabilities, host impersonation and the long-AI-credential
+  lifetime (the PTY tests assert the same-frame layout);
 - the same compact key opens a real Human session;
 - the same compact key performs AI enrollment and returns exactly the session's
   normal long AI credential and host pin (which the real MCP server then uses);
 - a wrong compact key is refused without echoing the key;
-- five wrong compact proofs pause only new compact pairing for 60 seconds,
-  while the long session keeps working;
+- five wrong compact proofs return `paused` and long pairing still works; the
+  gate does not wait for the 60-second expiry;
 - Refresh mid-session rotates the one compact key and both long credentials,
   disconnects clients and invalidates the enrolled long AI credential; the new
   compact key opens both capabilities;

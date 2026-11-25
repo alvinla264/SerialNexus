@@ -1074,6 +1074,74 @@ fn draw_settings(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
 /// the Long view shows two labelled, distinct role keys. The advanced view
 /// shows the separate host certificate, fingerprint and credentials an older
 /// terminal needs. None of it is ever written anywhere.
+/// The mandatory combined-access warning. Kept as one shared value for the
+/// Share panel and the selectable Show screen.
+pub const COMPACT_WARNING_LINES: [&str; 2] = [
+    "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host.",
+    "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
+];
+
+/// Warning, blank, key label and key: the non-scrolling compact disclosure.
+pub fn compact_disclosure_lines(pairing: &serial_nexus_protocol::ShareSessionInfo) -> Vec<String> {
+    let mut lines: Vec<String> = COMPACT_WARNING_LINES
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+    lines.push(String::new());
+    lines.push(
+        "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
+            .to_string(),
+    );
+    lines.push(format!("  {}", pairing.compact.encode()));
+    lines
+}
+
+/// Wrapped rows needed by the compact disclosure at `width`.
+pub fn compact_disclosure_rows(
+    pairing: &serial_nexus_protocol::ShareSessionInfo,
+    width: usize,
+) -> usize {
+    compact_disclosure_lines(pairing)
+        .iter()
+        .flat_map(|line| wrap_line(line, width.max(1)))
+        .count()
+}
+
+/// Whether the full warning and the full key fit in the compact details rect.
+pub fn compact_disclosure_fits(state: &AppState) -> bool {
+    if state.pairing_long || !cfg!(feature = "compact-keys") {
+        return true;
+    }
+    let Some(pairing) = state.sharing.pairing.as_ref() else {
+        return true;
+    };
+    let right = panes(Rect::new(
+        0,
+        0,
+        state.cols().min(u16::MAX as usize) as u16,
+        state.rows().min(u16::MAX as usize) as u16,
+    ))
+    .right;
+    let Some(layout) = share_layout(state, right) else {
+        return false;
+    };
+    layout.details.height as usize
+        >= compact_disclosure_rows(pairing, layout.details.width.max(1) as usize)
+}
+
+/// Rows required by the full-screen Show surface, including its warning.
+pub fn show_key_required_rows(label: &str, key: &str, columns: usize) -> usize {
+    let warning_rows = if label == "sharing key" {
+        COMPACT_WARNING_LINES
+            .iter()
+            .flat_map(|line| wrap_line(line, columns.max(1)))
+            .count()
+    } else {
+        0
+    };
+    warning_rows + key.len().div_ceil(columns.max(1)) + 4
+}
+
 fn pairing_lines(state: &AppState) -> Vec<String> {
     let Some(pairing) = &state.sharing.pairing else {
         return Vec::new();
@@ -1096,22 +1164,9 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     ];
     let compact_view = !state.pairing_long && cfg!(feature = "compact-keys");
     if compact_view {
-        // The combined-access warning is the first, fixed content of this
-        // panel, before the key, its Copy/Show controls, and the Advanced
-        // fields. It is never a dismissible notice and is not omitted by any
-        // format/advanced state.
-        let warning = vec![
-            "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host."
-                .to_string(),
-            "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing."
-                .to_string(),
-            String::new(),
-            "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
-                .to_string(),
-            format!("  {}", pairing.compact.encode()),
-            String::new(),
-        ];
-        lines.splice(0..0, warning);
+        // The combined-access warning and key are the first, fixed content of
+        // this panel, before any status preamble and the Advanced fields.
+        lines.splice(0..0, compact_disclosure_lines(pairing));
     }
     if state.pairing_advanced {
         lines.push("Older host fields (for terminals without sharing keys):".to_string());
@@ -1380,6 +1435,8 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             crate::state::ShareRow::CopyHuman => {
                 if state.pairing_long || !cfg!(feature = "compact-keys") {
                     format!("{marker} [ Copy human key ]")
+                } else if !compact_disclosure_fits(state) {
+                    format!("{marker} [ Enlarge pane to show key ]")
                 } else {
                     format!("{marker} [ Copy sharing key ]")
                 }
@@ -1388,6 +1445,8 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             crate::state::ShareRow::ShowHuman => {
                 if state.pairing_long || !cfg!(feature = "compact-keys") {
                     format!("{marker} [ Show human key ]")
+                } else if !compact_disclosure_fits(state) {
+                    format!("{marker} [ Enlarge pane to show key ]")
                 } else {
                     format!("{marker} [ Show sharing key ]")
                 }
@@ -1426,7 +1485,20 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         }
     }
     if layout.details.height > 0 {
-        if state.sharing.active && state.sharing.pairing.is_some() {
+        if state.sharing.active
+            && state.sharing.pairing.is_some()
+            && !state.pairing_long
+            && cfg!(feature = "compact-keys")
+            && !compact_disclosure_fits(state)
+        {
+            put(
+                buffer,
+                layout.details,
+                0,
+                " Enlarge this pane to show the sharing key and its complete warning. ",
+                dim(),
+            );
+        } else if state.sharing.active && state.sharing.pairing.is_some() {
             let lines = pairing_lines(state);
             let width = layout.details.width.max(1) as usize;
             let wrapped: Vec<String> = lines
@@ -3128,6 +3200,69 @@ mod tests {
         assert!(
             text.contains(&key),
             "the key must be visible beside its warning and Copy control: {text}"
+        );
+    }
+
+    #[test]
+    fn compact_narrow_split_shows_the_key_or_hides_copy() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.resize(24, 61);
+        if compact_disclosure_fits(&state) {
+            state.share_row = state
+                .share_rows()
+                .iter()
+                .position(|row| *row == crate::state::ShareRow::CopyHuman)
+                .expect("compact Copy row");
+        }
+        let text = screen(&state, 61, 24).join("\n");
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        if compact_disclosure_fits(&state) {
+            assert!(text.contains(&key), "the key must be visible: {text}");
+            assert!(
+                text.contains("[ Copy sharing key ]"),
+                "Copy must be visible with the key: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("Enlarge this pane"),
+                "an insufficient pane must fail closed: {text}"
+            );
+            assert!(!text.contains(&key), "no key without its warning: {text}");
+        }
+    }
+
+    #[test]
+    fn a_very_short_compact_pane_hides_the_key_and_copy() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.resize(10, 30);
+        assert!(!compact_disclosure_fits(&state));
+        let text = screen(&state, 30, 10).join("\n");
+        assert!(text.contains("Enlarge this pane"), "{text}");
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        assert!(!text.contains(&key), "no key without its warning: {text}");
+        assert!(
+            !text.contains("[ Copy sharing key ]"),
+            "no Copy without the key and warning: {text}"
+        );
+        assert!(
+            show_key_required_rows("sharing key", &key, 40) > 10,
+            "the Show guard must count wrapped warning rows"
         );
     }
 

@@ -1130,6 +1130,9 @@ impl Engine {
                     .remove(&device_id);
                 drop(state);
                 drop(gate);
+                // Explicitly stop and join the quiescent workers only after
+                // the share gate is released; Drop performs the join.
+                drop(quiescent);
                 if let Some(mut device) = removed {
                     device.write_tx = None;
                     device.stop.store(true, Ordering::SeqCst);
