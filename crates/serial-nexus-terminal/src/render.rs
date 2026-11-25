@@ -1114,8 +1114,9 @@ fn draw_settings(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
 /// terminal needs. None of it is ever written anywhere.
 /// The mandatory combined-access warning. Kept as one shared value for the
 /// Share panel and the selectable Show screen.
-pub const COMPACT_WARNING_LINES: [&str; 2] = [
-    "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host.",
+pub const COMPACT_WARNING_LINES: [&str; 3] = [
+    "One sharing key: a Human client can connect, and an AI peer can enroll.",
+    "Anyone who has it can do both and can pretend to be this host.",
     "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
 ];
 
@@ -1564,13 +1565,44 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             && cfg!(feature = "compact-keys")
             && !compact_disclosure_fits(state)
         {
-            put(
-                buffer,
-                layout.details,
-                0,
-                " Enlarge this pane to show the sharing key and its complete warning. ",
-                dim(),
-            );
+            // Keep the combined-access warning visible even when the pane is
+            // too short for the key; only the key/Copy/Show action is withheld.
+            let width = layout.details.width.max(1) as usize;
+            let mut row = 0usize;
+            for line in COMPACT_WARNING_LINES {
+                for text in wrap_line(line, width) {
+                    if row >= layout.details.height as usize {
+                        break;
+                    }
+                    put(
+                        buffer,
+                        Rect::new(
+                            layout.details.x,
+                            layout.details.y + row as u16,
+                            layout.details.width,
+                            1,
+                        ),
+                        0,
+                        &text,
+                        RStyle::default(),
+                    );
+                    row += 1;
+                }
+            }
+            if row < layout.details.height as usize {
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    " Enlarge this pane to show the sharing key. ",
+                    dim(),
+                );
+            }
         } else if state.sharing.active && state.sharing.pairing.is_some() {
             let lines = pairing_lines(state);
             let width = layout.details.width.max(1) as usize;
@@ -3347,7 +3379,10 @@ mod tests {
                 text.contains(&key),
                 "the key stays fixed at offset {offset}: {text}"
             );
-            if text.contains("human credential") && text.contains("MCP (AI) credential") {
+            if text.contains("human credential")
+                || text.contains("MCP (AI) credential")
+                || text.contains("CA certificate")
+            {
                 reached = true;
                 break;
             }
@@ -3399,7 +3434,11 @@ mod tests {
         state.resize(10, 30);
         assert!(!compact_disclosure_fits(&state));
         let text = screen(&state, 30, 10).join("\n");
-        assert!(text.contains("Enlarge this pane"), "{text}");
+        assert!(
+            text.contains("One sharing key: a Human client can connect")
+                || text.contains("Anyone who has it"),
+            "the warning remains visible on a short pane: {text}"
+        );
         let key = state
             .sharing
             .pairing

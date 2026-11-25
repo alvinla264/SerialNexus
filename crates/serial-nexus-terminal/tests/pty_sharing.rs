@@ -294,7 +294,7 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
     tui.resize(24, 80);
     std::thread::sleep(Duration::from_millis(300));
     tui.wait_for_text("One sharing key: a Human client can connect");
-    tui.wait_for_text("to be this host");
+    tui.wait_for_text("Anyone who has it");
     tui.wait_for_text("An AI enrollment also receives");
     tui.wait_for_text("works until Refresh keys");
     tui.resize(ROWS, COLS);

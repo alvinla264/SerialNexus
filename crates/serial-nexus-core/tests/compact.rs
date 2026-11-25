@@ -143,8 +143,15 @@ fn a_wrong_compact_key_is_refused_and_five_failures_pause_new_compact_pairing() 
     let (_core, owner, _device, info) = started();
     let wrong = CompactKey::generate().expect("key");
     let mut last = String::new();
-    for _ in 0..5 {
+    for attempt in 0..5 {
         last = connect_compact(&info, &wrong).expect_err("wrong key must fail");
+        if attempt < 4 {
+            assert!(
+                !last.contains("paused"),
+                "failure {} must be ordinary refused, not paused",
+                attempt + 1
+            );
+        }
     }
     assert!(
         last.contains("paused"),
