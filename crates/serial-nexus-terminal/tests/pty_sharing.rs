@@ -311,6 +311,27 @@ fn the_compact_show_surface_and_short_pane_keep_the_combined_warning() {
             && shown.contains("AI credential"),
         "the Show surface must carry the warning with the key"
     );
+    // The exact accepted height still keeps the warning and key; one row less
+    // must refuse rather than scroll the warning away.
+    let before_boundary = tui.raw_transcript().len();
+    tui.resize(9, 80);
+    std::thread::sleep(Duration::from_millis(400));
+    let boundary = String::from_utf8_lossy(&tui.raw_transcript()[before_boundary..]).to_string();
+    assert!(
+        boundary.contains("One sharing key: a Human client can connect"),
+        "the exact Show boundary lost its warning"
+    );
+    assert!(
+        !boundary.contains("too small"),
+        "the exact Show boundary refused a fitting disclosure"
+    );
+    tui.resize(8, 80);
+    std::thread::sleep(Duration::from_millis(400));
+    let below = String::from_utf8_lossy(&tui.raw_transcript()[before_boundary..]).to_string();
+    assert!(
+        below.contains("too small"),
+        "one row below the boundary must refuse"
+    );
     // Shrinking the pane while Show is open must not redraw a clipped key or
     // a key without the warning.
     let before_shrink = tui.raw_transcript().len();

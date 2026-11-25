@@ -132,29 +132,16 @@ fn draw_key_for_copy(
         stdout.flush()?;
         return Ok(());
     }
-    if view.label == "sharing key" {
-        writeln!(
-            stdout,
-            "One sharing key: a Human client can connect, and an AI peer can enroll. Anyone who has it can do both and can pretend to be this host."
-        )?;
-        writeln!(
-            stdout,
-            "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing."
-        )?;
-        writeln!(stdout)?;
+    let lines = serial_nexus_terminal::render::show_key_lines(view.label, &view.key);
+    for line in &lines {
+        if line == &view.key {
+            // No trailing newline after the key: the terminal wraps it as one
+            // logical line, and the cursor cannot scroll the warning off.
+            write!(stdout, "{line}")?;
+        } else {
+            writeln!(stdout, "{line}")?;
+        }
     }
-    writeln!(
-        stdout,
-        "SerialNexus {} — select the whole line below and copy it, then press any key to return.",
-        view.label
-    )?;
-    writeln!(stdout)?;
-    // No newline until after the key: the terminal wraps it as one logical
-    // line, which terminals that mark wraps copy without inserting line
-    // breaks.
-    write!(stdout, "{}", view.key)?;
-    writeln!(stdout)?;
-    writeln!(stdout)?;
     stdout.flush()
 }
 

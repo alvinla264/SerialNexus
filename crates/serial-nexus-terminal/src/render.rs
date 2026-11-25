@@ -1180,8 +1180,6 @@ pub fn show_key_lines(label: &str, key: &str) -> Vec<String> {
     ));
     lines.push(String::new());
     lines.push(key.to_string());
-    // The drawing ends with one blank line after the key.
-    lines.push(String::new());
     lines
 }
 
@@ -3418,9 +3416,10 @@ mod tests {
             show_key_required_rows("sharing key", &key, 40) > 10,
             "the Show guard must count wrapped warning rows"
         );
-        assert!(
-            show_key_required_rows("sharing key", &key, 80) > 9,
-            "the Show guard must count the wrapped title and blank lines"
+        assert_eq!(
+            show_key_required_rows("sharing key", &key, 80),
+            9,
+            "the Show guard counts the wrapped warning, title, blanks and key"
         );
     }
 
