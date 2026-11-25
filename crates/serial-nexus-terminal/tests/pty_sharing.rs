@@ -856,7 +856,26 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     activate_share_button(&mut tui, "[ Format: Long");
     tui.wait_for_text("[ Format: Compact");
 
-    // Refresh is a separate button with a clear confirmation.
+    // Refresh is a separate button with a clear confirmation; Esc cancels
+    // without rotating the key.
+    activate_share_button(&mut tui, "[ Refresh keys ]");
+    tui.wait_for_text("AI client");
+    tui.send(KEY_ESC);
+    tui.wait_for_text("[ Refresh keys ]");
+    let before_cancel = tui.raw_transcript().len();
+    activate_share_button(&mut tui, "[ Copy sharing key ]");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(key) = copied_keys(&tui.raw_transcript()[before_cancel..]).first() {
+            assert_eq!(key, &compact, "Esc must not rotate the sharing key");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cancelled Refresh key copies"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     activate_share_button(&mut tui, "[ Refresh keys ]");
     tui.wait_for_text("AI client");
     activate_share_button(&mut tui, "[ Confirm refresh ]");
