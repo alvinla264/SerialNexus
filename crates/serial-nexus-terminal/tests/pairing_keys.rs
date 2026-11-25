@@ -567,3 +567,63 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
     assert!(!peers.exists(), "the unrelated path was never touched");
     terminal.app.shutdown();
 }
+
+#[test]
+fn compact_mcp_enrollment_asks_before_saving_and_a_bad_key_writes_nothing() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    let peers = terminal.peers.clone();
+
+    // A wrong compact key fails during enrollment, before any save prompt.
+    let wrong = serial_nexus_protocol::CompactKey::generate().expect("key");
+    terminal.fill_mcp(
+        &address_of(&host.info),
+        host.info.host.address.port(),
+        &wrong.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(!peers.exists(), "a refused key writes nothing");
+    assert!(
+        terminal
+            .app
+            .state
+            .mcp_pair
+            .as_ref()
+            .expect("form")
+            .error
+            .is_some(),
+        "the failure is shown"
+    );
+
+    // The right key enrolls and then asks for explicit save consent.
+    terminal.fill_mcp(
+        &address_of(&host.info),
+        host.info.host.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(!peers.exists(), "enrollment alone never saves");
+    let form = terminal.app.state.mcp_pair.as_ref().expect("form stays");
+    assert!(form.enrollment.is_some(), "a verified enrollment is held");
+    assert!(
+        form.confirm_replace && form.error.is_some(),
+        "the first Enter only asks for consent"
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(terminal.app.state.mcp_pair.is_none(), "confirming saves");
+    let loaded = serial_nexus_client::Peers::load(&peers).expect("load");
+    assert_eq!(
+        loaded
+            .find(&serial_nexus_client::RemoteEndpoint::from_socket_addr(
+                host.info.host.address
+            ))
+            .expect("saved")
+            .secret
+            .role,
+        PairingRole::Ai
+    );
+    terminal.app.shutdown();
+}

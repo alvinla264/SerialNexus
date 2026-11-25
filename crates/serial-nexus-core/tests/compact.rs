@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
-use serial_nexus_protocol::{CompactKey, PairingRole, ShareBind, ShareSessionInfo};
+use serial_nexus_protocol::{CompactKey, PairingRole, ShareBind, ShareSessionInfo, WaitSpec};
 use support::{connect, wait_until, SimulatedDevice};
 use tempfile::TempDir;
 
@@ -860,5 +860,118 @@ fn a_real_sixty_second_pause_expires_lazily_without_disconnecting_clients() {
         "the pause never disconnects clients"
     );
     drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_waiting_remote_write_is_revoked_by_refresh_without_writing() {
+    let (_core, owner, mut device, info) = started();
+    let remote = connect_compact(&info, &info.compact).expect("remote");
+    let opened = remote.open(&device.path, None, false).expect("open");
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    serial_nexus_core::engine::lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+    let writer = std::thread::spawn(move || {
+        remote.write_bytes(
+            opened.device_id,
+            b"REFRESH-MUST-REVOKE",
+            Some(WaitSpec {
+                lines: 1,
+                timeout_ms: Some(5_000),
+            }),
+        )
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the write reached dispatch");
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh while a waiter is queued");
+    resume_tx.send(()).expect("resume");
+    let result = writer.join().expect("writer thread");
+    assert!(result.is_err(), "a Refresh-revoked waiter must not succeed");
+    let drained = device.read_available(Duration::from_millis(300));
+    assert!(
+        !drained
+            .windows(b"REFRESH-MUST-REVOKE".len())
+            .any(|window| window == b"REFRESH-MUST-REVOKE"),
+        "a revoked waiter wrote to the device"
+    );
+    let fresh = connect_compact(&rotated, &rotated.compact).expect("new key");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_remote_open_of_an_already_local_device_attaches_one_instance() {
+    let (_core, owner, device, info) = started();
+    let local_id = owner
+        .list_devices()
+        .expect("local devices")
+        .devices
+        .iter()
+        .find(|entry| entry.path == device.path && entry.open)
+        .and_then(|entry| entry.device_id)
+        .expect("local device id");
+    let remote = connect_compact(&info, &info.compact).expect("remote");
+    let remote_id = remote
+        .open(&device.path, None, false)
+        .expect("remote open of the same device")
+        .device_id;
+    assert_eq!(
+        remote_id, local_id,
+        "a local and remote open of one path must not create two instances"
+    );
+    let listed = owner.list_devices().expect("devices");
+    assert_eq!(
+        listed
+            .devices
+            .iter()
+            .filter(|entry| entry.path == device.path)
+            .count(),
+        1
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_prepared_handover_cancelled_during_a_pause_leaves_the_source_untouched() {
+    let (_core, owner, device, info) = started();
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare");
+    let wrong = CompactKey::generate().expect("wrong");
+    for _ in 0..5 {
+        connect_compact(&info, &wrong).expect_err("wrong key");
+    }
+    owner
+        .cancel_share_rebind(prepared.token)
+        .expect("cancel prepared handover");
+    let paused = connect_compact(&info, &info.compact).expect_err("the shared pause remains");
+    assert!(paused.contains("paused"), "{paused}");
+    let long = RemoteClient::connect(
+        &info.host,
+        &info.human,
+        Some("long".into()),
+        Duration::from_secs(5),
+    )
+    .expect("the source session and long key are untouched by the cancelled handover");
+    drop(long);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn an_unknown_handover_token_is_refused_and_keeps_sharing() {
+    let (_core, owner, _device, info) = started();
+    assert!(
+        owner.commit_share_rebind("not-a-token".into()).is_err(),
+        "an unknown handover token must be refused"
+    );
+    let still = connect_compact(&info, &info.compact).expect("sharing still works");
+    drop(still);
     owner.stop_sharing().expect("stop");
 }
