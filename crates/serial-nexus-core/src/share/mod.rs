@@ -1017,6 +1017,7 @@ fn run_connection(
                 return Err(());
             }
             let message = RemoteRequestMessage::decode(&body).map_err(|_| ())?;
+            crate::engine::lifecycle_test_hooks::pause_before_dispatch();
             handle_remote_request(
                 engine,
                 session,

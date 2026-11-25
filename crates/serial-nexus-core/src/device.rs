@@ -873,6 +873,20 @@ pub fn spawn_io(
 
 /// Create the two I/O workers blocked and I/O-free. The caller publishes the
 /// device, then calls [`QuiescentIo::activate`] in a short gated commit.
+/// Test-only: make the writer exit before activation so the partial-activation
+/// cleanup path can be exercised. Process-local, consumed once.
+static FAIL_WRITER_BEFORE_ACTIVATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn fail_writer_before_activation_for_test() {
+    FAIL_WRITER_BEFORE_ACTIVATION.store(true, Ordering::SeqCst);
+}
+
+fn take_fail_writer() -> bool {
+    FAIL_WRITER_BEFORE_ACTIVATION.swap(false, Ordering::SeqCst)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_io_quiescent(
     device_id: u64,
@@ -936,7 +950,7 @@ pub fn spawn_io_quiescent(
     let writer = match thread::Builder::new()
         .name(format!("serial-write-{device_id}"))
         .spawn(move || {
-            if writer_ready.recv().is_err() {
+            if take_fail_writer() || writer_ready.recv().is_err() {
                 return;
             }
             // Drain every accepted write before exiting: a graceful close must
@@ -1322,5 +1336,46 @@ mod tests {
         drop(write_tx);
         stop.store(true, Ordering::SeqCst);
         threads.join();
+    }
+    #[test]
+    fn partial_activation_stops_and_joins_the_live_reader() {
+        use nix::pty::openpty;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicU64;
+
+        let pty = openpty(None, None).expect("pty");
+        let _master: std::fs::File = pty.master.into();
+        let slave: std::fs::File = pty.slave.into();
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))
+            .expect("path")
+            .to_string_lossy()
+            .into_owned();
+        let opened = open_serial(&path, 115_200).expect("open");
+        let write_port = opened.port.try_clone().expect("clone");
+        let (_write_tx, write_rx) = crossbeam_channel::unbounded();
+        let (events, _got) = crossbeam_channel::unbounded();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        fail_writer_before_activation_for_test();
+        let mut io = spawn_io_quiescent(
+            9,
+            &path,
+            opened.port,
+            write_port,
+            write_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&stop),
+            events,
+        )
+        .expect("quiescent");
+        // Let the writer observe the fail flag and exit before activation.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let error = match io.activate() {
+            Ok(_) => panic!("partial activation must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        drop(io);
+        assert!(stop.load(Ordering::SeqCst));
     }
 }

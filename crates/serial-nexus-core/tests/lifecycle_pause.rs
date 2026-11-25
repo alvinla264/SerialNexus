@@ -184,3 +184,27 @@ fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
     let after = remote(&rotated);
     drop(after);
 }
+
+#[test]
+fn a_decoded_request_paused_before_dispatch_is_denied_after_refresh() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, info) = started();
+    let client = remote(&info);
+    let opened = client
+        .open(&_device.path, Some(115_200), false)
+        .expect("open");
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+    let reader = std::thread::spawn(move || client.read(opened.device_id, Some(10)));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dispatch pause reached");
+    owner.rotate_share_keys().expect("refresh");
+    resume_tx.send(()).expect("resume dispatch");
+    let result = reader.join().expect("reader thread");
+    assert!(
+        result.is_err(),
+        "a request decoded before Refresh must not read after it"
+    );
+}

@@ -298,6 +298,16 @@ pub mod lifecycle_test_hooks {
         HOOK.get_or_init(|| Mutex::new(None))
     }
 
+    fn dispatch() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    fn registration() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
     pub fn install_detach_pause(reached: Sender<()>, resume: Receiver<()>) {
         *detach().lock().expect("detach hook") = Some(Pause { reached, resume });
     }
@@ -308,6 +318,30 @@ pub mod lifecycle_test_hooks {
 
     pub(crate) fn pause_detach() {
         let pause = detach().lock().expect("detach hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
+    }
+
+    pub fn install_dispatch_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *dispatch().lock().expect("dispatch hook") = Some(Pause { reached, resume });
+    }
+
+    pub fn install_registration_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *registration().lock().expect("registration hook") = Some(Pause { reached, resume });
+    }
+
+    pub(crate) fn pause_before_dispatch() {
+        let pause = dispatch().lock().expect("dispatch hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
+    }
+
+    pub(crate) fn pause_before_registration() {
+        let pause = registration().lock().expect("registration hook").take();
         if let Some(pause) = pause {
             let _ = pause.reached.send(());
             let _ = pause.resume.recv();
@@ -2742,6 +2776,7 @@ impl Engine {
         drop(auth);
         match purpose {
             CompactPurpose::Session => {
+                lifecycle_test_hooks::pause_before_registration();
                 let kind = ClientKind::Human;
                 let id = self.register_remote_client(
                     events,
