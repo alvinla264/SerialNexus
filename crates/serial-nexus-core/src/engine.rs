@@ -1387,6 +1387,15 @@ impl Engine {
             if !self.remote_session_ok(client_id, session) {
                 return Err(Self::remote_denied());
             }
+            if self
+                .authorize_remote_device_only(session, params.device_id)
+                .is_err()
+            {
+                // Revoke under the SAME gate/epoch transaction that refused
+                // admission; never release the gate and detach later.
+                self.revalidate_shared_instance_under_gate(params.device_id, session);
+                return Err(Self::remote_denied());
+            }
         }
         let data = decode_bytes(&params.data_b64)
             .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
@@ -3128,41 +3137,12 @@ impl Engine {
         result
     }
 
-    /// Validate a remote write's device before it is queued.
+    /// Validate a remote write's device and admit it in one gated commit.
     pub fn handle_remote_write(
         &self,
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
-        // The sharing gate keeps admission atomic with stop/revocation, but
-        // never covers a blocking device drain: a failed authorization drops
-        // the gate before detaching.
-        let gate = self.share_gate.read().expect("share gate");
-        let Some(session) = self.remote_scope(client_id) else {
-            return Err(ErrorBody::new(
-                ErrorCode::PermissionDenied,
-                "not an authenticated remote client",
-            ));
-        };
-        if session.is_stopped() || !self.remote_session_ok(client_id, &session) {
-            drop(gate);
-            self.flush_pending_events();
-            self.flush_pending_cleanup();
-            return Err(Self::remote_denied());
-        }
-        if let Err(error) = self.authorize_remote_device_only(&session, params.device_id) {
-            // Revoke under the SAME gate/epoch transaction. Never release the
-            // gate and later detach every remote of this session: a revoked
-            // handler could then mutate clients admitted by a later Refresh.
-            self.revalidate_shared_instance_under_gate(params.device_id, &session);
-            drop(gate);
-            self.flush_pending_events();
-            self.flush_pending_cleanup();
-            let _ = error;
-            return Err(Self::remote_denied());
-        }
-        drop(gate);
-        // The queue's own gated admission re-checks the session/epoch.
         self.begin_write_with_share_gate(client_id, params)
     }
 

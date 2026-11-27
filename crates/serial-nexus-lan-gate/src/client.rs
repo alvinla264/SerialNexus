@@ -558,6 +558,14 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if !paused.contains("paused") {
                 return Err(format!("the correct key was not paused: {paused}"));
             }
+            // Long pairing and an already-open long session work during the
+            // active pause, before the expiry wait.
+            let long_during_pause = connect(&second_endpoint, &second_human, "lan-gate-pause-long")
+                .map_err(|error| format!("long pairing during compact pause: {error}"))?;
+            new_human
+                .list_devices()
+                .map_err(|error| format!("existing long session during pause: {error}"))?;
+            drop(long_during_pause);
             // A paused attempt must not extend the deadline: wait past 60 s
             // and the same key must work without disconnecting long clients.
             std::thread::sleep(Duration::from_secs(61));
@@ -565,10 +573,9 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
                     .map_err(|error| format!("compact after pause expiry: {error}"))?;
             drop(after_expiry);
-            // Long pairing and an already-open long session are not paused.
-            let long_during_pause = connect(&second_endpoint, &second_human, "lan-gate-pause-long")
-                .map_err(|error| format!("long pairing during compact pause: {error}"))?;
-            drop(long_during_pause);
+            new_human
+                .list_devices()
+                .map_err(|error| format!("long session after pause expiry: {error}"))?;
             // The AI credential issued before Refresh is dead.
             if RemoteClient::connect(
                 &enrolled_ai.host,

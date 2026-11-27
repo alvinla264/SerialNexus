@@ -325,8 +325,10 @@ containers:
 - the same compact key performs AI enrollment and returns exactly the session's
   normal long AI credential and host pin (which the real MCP server then uses);
 - a wrong compact key is refused without echoing the key;
-- five wrong compact proofs return `paused` and long pairing still works; the
-  gate does not wait for the 60-second expiry;
+- five wrong compact proofs return `paused`; long pairing and an existing long
+  session still work during the pause; a real 61-second wait then shows the
+  same compact key works without extension; both forbidden capability hellos
+  receive `refused`;
 - Refresh mid-session rotates the one compact key and both long credentials,
   disconnects clients and invalidates the enrolled long AI credential; the new
   compact key opens both capabilities;
