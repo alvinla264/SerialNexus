@@ -1334,3 +1334,51 @@ mod tests {
         assert!(!error.contains(&key.encode()));
     }
 }
+
+#[cfg(test)]
+mod extra_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn base58_boundaries_grouping_and_secret_free_errors_are_refused() {
+        for (index, (text, expected)) in [
+            ("YcVfxkQb6JRzqk5kF2tNLw", CompactKeyError::OutOfRange),
+            ("1111 1111 1111 1111 1111", CompactKeyError::BadLength),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let error = CompactKey::decode(text).expect_err(&format!("invalid key {index}"));
+            assert_eq!(error, expected);
+            assert!(!format!("{error}").contains(text));
+        }
+        let key = CompactKey::from_bytes([0u8; 16]);
+        assert_eq!(key.encode(), "1111111111111111111111");
+        let trimmed = format!("  {}  ", key.encode());
+        assert_eq!(CompactKey::decode(&trimmed).expect("trimmed"), key);
+    }
+
+    #[test]
+    fn every_compact_struct_rejects_unknown_duplicate_and_wrong_shapes() {
+        let bad = [
+            br#"{"cx":"h","v":2,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA","extra":1}"#.as_slice(),
+            br#"{"cx":"h","cx":"h","v":2,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"h","v":1,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"h","v":3,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"h","v":2,"role":"robot","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"h","v":2,"role":"human","purpose":"Controller","nc":"AAAAAAAAAAAAAAAAAAAAAA"}"#.as_slice(),
+            br#"{"cx":"h","v":2,"role":"human","purpose":"session","nc":"short"}"#.as_slice(),
+            br#"{"cx":"h","v":2,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA","name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.as_slice(),
+            br#"{"cx":"e","v":2,"code":"refused","retry_after_seconds":null}"#.as_slice(),
+            br#"{"cx":"r","v":2,"tag":"AA","payload_b64":null}"#.as_slice(),
+            br#"{"cx":"p","v":2,"tag":"AA"}"#.as_slice(),
+        ];
+        for body in bad {
+            assert!(
+                classify_remote_frame(body).is_err(),
+                "accepted invalid compact frame: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+}

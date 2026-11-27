@@ -978,3 +978,66 @@ fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
     drop(fresh);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_success_in_the_other_capability_resets_the_shared_counter_both_ways() {
+    let (_core, owner, _device, info) = started();
+    let wrong = CompactKey::generate().expect("wrong");
+    for _ in 0..4 {
+        connect_compact(&info, &wrong).expect_err("human failures");
+    }
+    serial_nexus_client::enroll_compact_ai(endpoint(&info), &info.compact, Duration::from_secs(5))
+        .expect("AI success resets Human failures");
+    let next_human = connect_compact(&info, &wrong).expect_err("one Human failure");
+    assert!(
+        !next_human.contains("paused"),
+        "the other-capability success did not reset the counter: {next_human}"
+    );
+    // Reset again before accumulating the reverse-direction budget.
+    serial_nexus_client::enroll_compact_ai(endpoint(&info), &info.compact, Duration::from_secs(5))
+        .expect("second AI success resets");
+    for _ in 0..4 {
+        serial_nexus_client::enroll_compact_ai(endpoint(&info), &wrong, Duration::from_secs(5))
+            .expect_err("AI failures");
+    }
+    let human = connect_compact(&info, &info.compact).expect("Human success resets AI failures");
+    drop(human);
+    let next_ai =
+        serial_nexus_client::enroll_compact_ai(endpoint(&info), &wrong, Duration::from_secs(5))
+            .expect_err("one AI failure");
+    assert!(
+        !next_ai.to_string().contains("paused"),
+        "the reverse reset did not happen: {next_ai}"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn twenty_mixed_concurrent_bad_proofs_pause_once_without_overcount() {
+    let (_core, owner, _device, info) = started();
+    let wrong = CompactKey::generate().expect("wrong");
+    let mut handles = Vec::new();
+    for index in 0..20 {
+        let info = info.clone();
+        let wrong = wrong.clone();
+        handles.push(std::thread::spawn(move || {
+            if index % 2 == 0 {
+                connect_compact(&info, &wrong).is_err()
+            } else {
+                serial_nexus_client::enroll_compact_ai(
+                    endpoint(&info),
+                    &wrong,
+                    Duration::from_secs(5),
+                )
+                .is_err()
+            }
+        }));
+    }
+    for handle in handles {
+        assert!(handle.join().expect("join"), "a wrong proof was accepted");
+    }
+    let paused = connect_compact(&info, &info.compact).expect_err("paused");
+    assert!(paused.contains("paused"), "{paused}");
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+    owner.stop_sharing().expect("stop");
+}
