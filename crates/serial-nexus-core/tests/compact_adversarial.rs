@@ -584,7 +584,8 @@ fn fake_host(
             }
             "key-as-credential" => {
                 let payload = format!(
-                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"ai","credential":"{}"}}}}"#,
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"{}","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"ai","credential":"{}"}}}}"#,
+                    valid_ca,
                     "ab".repeat(32),
                     key.encode()
                 );
@@ -673,7 +674,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
 fn enrollment_rejects_invalid_ca_and_pin_payloads_before_any_save() {
     let _guard = test_lock();
     let (owner, _device, info) = started();
-    for mode in ["bad-enroll-ca", "bad-enroll-pin"] {
+    for mode in ["bad-enroll-ca", "bad-enroll-pin", "key-as-credential"] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
         let addr = listener.local_addr().expect("addr");
         let host = fake_host(

@@ -422,12 +422,15 @@ fn refresh_and_handover_invalidate_an_enrolled_long_ai_credential() {
     drop(ai);
     let rotated = owner.rotate_share_keys().expect("refresh");
     let refused = RemoteClient::connect(
-        &enrolled.host,
+        &rotated.host,
         &enrolled.secret,
         Some("enrolled".into()),
         Duration::from_secs(5),
     );
-    assert!(refused.is_err(), "Refresh kills the enrolled AI credential");
+    assert!(
+        refused.is_err(),
+        "Refresh rejects the old AI credential at the live rotated listener"
+    );
     // The compact key itself was rotated too.
     assert!(connect_compact(&info, &info.compact).is_err());
     let fresh = connect_compact(&rotated, &rotated.compact).expect("new key works");
@@ -821,14 +824,14 @@ fn handover_invalidates_an_enrolled_long_ai_credential() {
         .expect("prepare");
     let handed = owner.commit_share_rebind(prepared.token).expect("commit");
     let refused = RemoteClient::connect(
-        &enrolled.host,
+        &handed.host,
         &enrolled.secret,
         Some("enrolled".into()),
         Duration::from_secs(5),
     );
     assert!(
         refused.is_err(),
-        "handover kills the enrolled AI credential"
+        "handover rejects the old AI credential at the live replacement listener"
     );
     let fresh = connect_compact(&handed, &handed.compact).expect("key survives");
     drop(fresh);
