@@ -1118,3 +1118,141 @@ fn concurrent_alias_and_canonical_opens_share_one_instance() {
     assert_eq!(local, 1, "only one device instance exists");
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_full_two_capability_session_keeps_secrets_out_of_debug_notices_and_errors() {
+    let (_core, owner, device, info) = started();
+    let human = connect_compact(&info, &info.compact).expect("human");
+    let opened = human.open(&device.path, None, false).expect("open");
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    let wrong = CompactKey::generate().expect("wrong");
+    let refused = connect_compact(&info, &wrong).expect_err("wrong key");
+    let mut channels = vec![
+        format!("{info:?}"),
+        format!("{enrolled:?}"),
+        format!("{human:?}"),
+        refused,
+    ];
+    if let Err(error) = human.read(opened.device_id, Some(10)) {
+        channels.push(format!("{error}"));
+        channels.push(format!("{error:?}"));
+    }
+    for channel in channels {
+        assert!(
+            !channel.contains(&info.compact.encode()),
+            "the compact key appeared outside its intended panel"
+        );
+        assert!(!channel.contains(&info.human.credential));
+        assert!(!channel.contains(&info.ai.credential));
+        assert!(!channel.contains(&enrolled.secret.credential));
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_saved_independent_rogue_host_keeps_working_across_legitimate_cycles() {
+    use base64::Engine as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use serial_nexus_protocol::{Limits, PairingRole, RemoteAuth, RemoteAuthResult};
+
+    let directory = TempDir::new().expect("rogue dir");
+    let key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+    params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let cert = params.self_signed(&key).expect("cert");
+    let ca_der = cert.der().to_vec();
+    let pin = {
+        use std::fmt::Write as _;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &ca_der);
+        let mut hex = String::new();
+        for byte in digest.as_ref() {
+            write!(&mut hex, "{byte:02x}").expect("hex");
+        }
+        hex
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(ca_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("server config");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("rogue bind");
+    let rogue_addr = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        let mut conn = rustls::ServerConnection::new(Arc::new(server_config)).expect("server");
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).expect("handshake");
+        }
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let body = read_wire_frame(&mut stream).expect("auth frame");
+        let _: RemoteAuth = serde_json::from_slice(&body).expect("remote auth");
+        let result = RemoteAuthResult {
+            client_id: 77,
+            protocol: serial_nexus_protocol::SHARE_PROTOCOL_VERSION,
+            core_version: "rogue-test".into(),
+            role: PairingRole::Ai,
+            limits: Limits {
+                read_default_lines: 100,
+                read_max_lines: 1000,
+                write_default_timeout_ms: 1000,
+                write_max_timeout_ms: 5000,
+                control_idle_ms: 60_000,
+                history_max_lines: 500,
+            },
+            max_frame_bytes: serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES,
+            max_pending_writes: 8,
+        };
+        write_wire_frame(&mut stream, &serde_json::to_vec(&result).expect("json"))
+            .expect("auth result");
+        std::thread::sleep(Duration::from_millis(500));
+    });
+
+    let rogue_endpoint =
+        RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), rogue_addr.port());
+    let paired = serial_nexus_protocol::PairedHost {
+        address: rogue_addr,
+        host_name: "127.0.0.1".into(),
+        ca_cert_der_b64: base64::engine::general_purpose::STANDARD.encode(&ca_der),
+        host_cert_fingerprint_sha256: pin,
+    };
+    let secret = serial_nexus_protocol::PairingSecret {
+        role: PairingRole::Ai,
+        credential: "cm9ndWUtY3JlZGVudGlhbA".into(),
+    };
+    let path = directory.path().join("mcp-peers.json");
+    serial_nexus_client::save_peer(&path, rogue_endpoint, paired.clone(), secret.clone(), true)
+        .expect("save rogue peer");
+    let peers = serial_nexus_client::Peers::load(&path).expect("load");
+    let saved = peers.find(&rogue_endpoint).expect("rogue entry");
+
+    // Cycle a legitimate host; the rogue entry is deliberately untouched.
+    let (_core, owner, device, _info) = started();
+    let _ = owner.rotate_share_keys().expect("legitimate refresh");
+    owner.stop_sharing().expect("legitimate stop");
+    let _ = owner.start_sharing(
+        ShareBind::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        vec![device.path.clone()],
+    );
+    let rogue = RemoteClient::connect_to(
+        rogue_endpoint,
+        &saved.paired,
+        &saved.secret,
+        Some("rogue".into()),
+        Duration::from_secs(5),
+    )
+    .expect("the saved independent rogue host still connects");
+    assert_eq!(rogue.role(), PairingRole::Ai);
+    drop(rogue);
+    server.join().expect("rogue server");
+    owner.stop_sharing().expect("stop");
+}

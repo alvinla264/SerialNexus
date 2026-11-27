@@ -30,3 +30,5 @@ subtle = { workspace = true }
 serial-nexus-client = { path = "../serial-nexus-client" }
 serde = { workspace = true }
 tempfile = "3"
+
+base64 = { workspace = true }
