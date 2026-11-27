@@ -217,12 +217,12 @@ LAN sharing and remote-client terms (the core contract is in
   that predates keys. A wrong certificate or key is refused rather than
   trusted.
 - **MCP pairing form**: the terminal's explicit action (`m` in the sidebar) to
-  save an endpoint's address, port and a Long MCP/AI key or the default compact
-  sharing key into the owner-only **pairing file**. A long `snx1` MCP/AI key
-  only saves (after explicit consent); the compact sharing key first performs
-  the user-initiated **AI enrollment** network
-  exchange, then asks before saving. It never requests control or changes sharing, and a
-  new or replacing entry asks first.
+  pair an endpoint's address and port. A Long `snx1` MCP/AI key saves after
+  explicit consent. The compact sharing key is used to perform the
+  user-initiated **AI enrollment** exchange, then save only the verified Long
+  AI credential and host trust material into the owner-only **pairing file**
+  after consent; the compact key itself is never written there. It never
+  requests control or changes sharing, and a new or replacing entry asks first.
 - **Endpoint**: one connected host. `Local` is this machine's core; each
   connected remote host is a separate endpoint with its own transport and
   grouping heading. A **session key** is an endpoint plus that host's device

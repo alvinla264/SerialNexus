@@ -1023,6 +1023,13 @@ impl Engine {
         name: Option<String>,
     ) -> Result<Option<(ResponseData, Vec<Event>)>, ErrorBody> {
         let gate = self.share_gate.read().expect("share gate");
+        let active_session;
+        let session = if remote {
+            session
+        } else {
+            active_session = self.sharing_session();
+            active_session.as_ref()
+        };
         if remote {
             let Some(session) = session else {
                 return Err(Self::remote_denied());
@@ -2770,6 +2777,7 @@ impl Engine {
         ns: &[u8; 16],
         ekm: &[u8; 32],
         client_tag: &[u8; 32],
+        deadline: Instant,
         events: Sender<ServerMessage>,
         name: Option<String>,
     ) -> CompactAuthOutcome {
@@ -2783,6 +2791,9 @@ impl Engine {
             return CompactAuthOutcome::Refused;
         }
         let _gate = self.share_gate.read().expect("share gate");
+        if Instant::now() >= deadline {
+            return CompactAuthOutcome::Refused;
+        }
         if session.is_stopped() || !self.is_active_session(session) {
             return CompactAuthOutcome::Refused;
         }
@@ -2800,6 +2811,9 @@ impl Engine {
         // Sample the clock inside the dedicated critical section, so a thread
         // suspended before acquisition cannot install an already-expired pause.
         let now = Instant::now();
+        if now >= deadline {
+            return CompactAuthOutcome::Refused;
+        }
         if let Some(retry_after_seconds) = auth.pause_remaining(now) {
             return CompactAuthOutcome::Paused {
                 retry_after_seconds,

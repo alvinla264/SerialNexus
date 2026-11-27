@@ -991,13 +991,16 @@ fn run_connection(
     };
     match classified {
         Some(CompactFrame::Hello(hello)) => {
+            // The compact exchange has one absolute five-second deadline,
+            // independent of the configurable Long authentication timeout.
+            let compact_deadline = auth_deadline.min(Instant::now() + Duration::from_secs(5));
             match run_compact_exchange(
                 engine,
                 session,
                 &mut connection,
                 &mut tcp,
                 &mut decoder,
-                auth_deadline,
+                compact_deadline,
                 hello,
                 events_tx.clone(),
                 connection_id,
@@ -1195,6 +1198,7 @@ fn run_compact_exchange(
         &ns,
         &ekm,
         &client_tag,
+        deadline,
         events,
         name,
     );

@@ -554,7 +554,7 @@ fn fake_host(
                     &"ab".repeat(32)
                 };
                 let payload = format!(
-                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"{ca}","host_cert_fingerprint_sha256":"{pin}"}},"secret":{{"role":"ai","credential":"eA"}}}}"#
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"{ca}","host_cert_fingerprint_sha256":"{pin}"}},"secret":{{"role":"ai","credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}}"#
                 );
                 let tag = compact_host_tag(
                     &key,
@@ -568,7 +568,7 @@ fn fake_host(
             }
             "secret-in-role" => {
                 let payload = format!(
-                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"{}","credential":"eA"}}}}"#,
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"{}","credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}}"#,
                     "ab".repeat(32),
                     key.encode()
                 );
