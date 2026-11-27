@@ -439,3 +439,53 @@ fn refresh_fails_an_admitted_write_waiter_and_releases_it() {
     drop(fresh);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_delayed_pre_gate_open_from_an_old_ai_is_refused_after_refresh() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        RemoteEndpoint::from_socket_addr(info.host.address).canonical(),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    let ai = RemoteClient::connect(
+        &enrolled.host,
+        &enrolled.secret,
+        Some("ai-delayed".into()),
+        Duration::from_secs(5),
+    )
+    .expect("AI connects");
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    serial_nexus_core::engine::lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+    let path = device.path.clone();
+    let open = std::thread::spawn(move || ai.open(&path, Some(115_200), true));
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pre-gate open dispatch pause");
+    let rotated = owner.rotate_share_keys().expect("Refresh");
+    resume_tx.send(()).expect("resume open");
+    let result = open.join().expect("open thread");
+    assert!(
+        result.is_err(),
+        "a pre-gate Open from the old AI must be refused after Refresh"
+    );
+    let local = owner
+        .list_devices()
+        .expect("local devices")
+        .devices
+        .iter()
+        .filter(|entry| entry.path == device.path)
+        .count();
+    assert_eq!(local, 1, "no second remote device instance was published");
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("new key");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}

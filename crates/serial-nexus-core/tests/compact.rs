@@ -1041,3 +1041,51 @@ fn twenty_mixed_concurrent_bad_proofs_pause_once_without_overcount() {
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn refresh_releases_ai_control_and_lets_a_new_ai_take_it() {
+    let (_core, owner, device, info) = started();
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&info),
+        &info.compact,
+        Duration::from_secs(5),
+    )
+    .expect("enroll");
+    let ai = RemoteClient::connect(
+        &enrolled.host,
+        &enrolled.secret,
+        Some("ai-control".into()),
+        Duration::from_secs(5),
+    )
+    .expect("AI connects");
+    let opened = ai
+        .open(&device.path, Some(115_200), true)
+        .expect("AI opens with control");
+    assert!(ai
+        .write_bytes(opened.device_id, b"before-refresh", None)
+        .is_ok());
+    let rotated = owner.rotate_share_keys().expect("Refresh");
+    wait_disconnected(&ai);
+    assert!(
+        ai.write_bytes(opened.device_id, b"after-refresh", None)
+            .is_err(),
+        "the old AI session cannot write after Refresh"
+    );
+    let fresh = serial_nexus_client::enroll_compact_ai(
+        endpoint(&rotated),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("new enrollment");
+    let new_ai = RemoteClient::connect(
+        &fresh.host,
+        &fresh.secret,
+        Some("new-ai".into()),
+        Duration::from_secs(5),
+    )
+    .expect("new AI connects");
+    new_ai
+        .open(&device.path, Some(115_200), true)
+        .expect("the released control is available to a new AI");
+    owner.stop_sharing().expect("stop");
+}
