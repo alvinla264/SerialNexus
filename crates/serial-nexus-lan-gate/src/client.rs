@@ -7,6 +7,7 @@
 //! terminal's gateway and a private pairing file — never a credential in an
 //! argument, an environment variable or a log line.
 
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,7 +15,10 @@ use std::time::{Duration, Instant};
 use serial_nexus_client::{
     save_peer, ClientError, PairingRole, RemoteClient, RemoteEndpoint, WaitSpec,
 };
-use serial_nexus_protocol::{CompactKey, PairingSecret, SharingKey};
+use serial_nexus_protocol::{
+    classify_remote_frame, encode_frame, CompactErrorCode, CompactFrame, CompactHello, CompactKey,
+    CompactPurpose, CompactRole, PairingSecret, SharingKey,
+};
 
 use crate::exchange::{
     acknowledgement_path, announcement_path, command_path, completion_path, ensure_private_dir,
@@ -30,6 +34,57 @@ const ECHO_TIMEOUT_MS: u32 = 8_000;
 const DEVICE_BAUD: u32 = 9_600;
 const ROWS: u16 = 30;
 const COLS: u16 = 100;
+
+/// Send a well-formed forbidden capability hello to the real container
+/// listener and require the bounded `refused` frame, without sending a confirm.
+fn forbidden_compact_hello(
+    endpoint: RemoteEndpoint,
+    ca_cert_der_b64: &str,
+    role: CompactRole,
+    purpose: CompactPurpose,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(ca_cert_der_b64)
+        .map_err(|error| format!("decode session CA: {error}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca))
+        .map_err(|error| format!("add session CA: {error}"))?;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = endpoint.socket_addr();
+    let server_name = rustls::pki_types::ServerName::IpAddress(socket.ip().into());
+    let mut tcp = TcpStream::connect_timeout(&socket, STEP)
+        .map_err(|error| format!("forbidden hello connect: {error}"))?;
+    tcp.set_read_timeout(Some(STEP))
+        .map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(STEP))
+        .map_err(|e| e.to_string())?;
+    let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|error| error.to_string())?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .map_err(|error| error.to_string())?;
+    }
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let hello = CompactHello::new([7u8; 16], role, purpose, None);
+    let frame = encode_frame(&hello).map_err(|error| error.to_string())?;
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).map_err(|e| e.to_string())?;
+    let mut reply = vec![0u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut reply).map_err(|e| e.to_string())?;
+    match classify_remote_frame(&reply) {
+        Ok(Some(CompactFrame::Error(error))) if error.code == CompactErrorCode::Refused => Ok(()),
+        other => Err(format!("forbidden capability was not refused: {other:?}")),
+    }
+}
 
 /// Numbered steps; a failure names the step that failed and exits non-zero.
 struct Steps {
@@ -468,6 +523,17 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                     .map_err(|error| format!("new compact AI enrollment: {error}"))?;
             if compact_enrolled.secret.role != PairingRole::Ai {
                 return Err("the new compact key did not enroll AI".to_string());
+            }
+            for (role, purpose) in [
+                (CompactRole::Human, CompactPurpose::Enroll),
+                (CompactRole::Ai, CompactPurpose::Session),
+            ] {
+                forbidden_compact_hello(
+                    second_endpoint,
+                    &compact_enrolled.host.ca_cert_der_b64,
+                    role,
+                    purpose,
+                )?;
             }
             drop(compact_human);
 

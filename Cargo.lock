@@ -681,6 +681,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "nix 0.29.0",
+ "rustls",
  "serde",
  "serde_json",
  "serial-nexus-client",
