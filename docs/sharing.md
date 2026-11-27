@@ -87,7 +87,7 @@ use, so older hosts and clients keep working with the older separate fields.
 The Share page's **Advanced** control still shows those fields on a new host.
 
 Each session generates a fresh certificate authority and a leaf certificate
-for the bind address. A remote client must:
+for the bind address. On the Long path a remote client must:
 
 1. trust only the pairing CA (put it in its root store), verify the TLS name
    against `host_name`, and **additionally** compare the leaf certificate's

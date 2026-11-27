@@ -1089,3 +1089,32 @@ fn refresh_releases_ai_control_and_lets_a_new_ai_take_it() {
         .expect("the released control is available to a new AI");
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn concurrent_alias_and_canonical_opens_share_one_instance() {
+    let (_core, owner, device, info) = started();
+    let dir = TempDir::new().expect("alias dir");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&device.path, &alias).expect("symlink");
+    let alias = alias.to_string_lossy().into_owned();
+    let remote = connect_compact(&info, &info.compact).expect("remote");
+    let canonical_remote = remote
+        .open(&device.path, None, false)
+        .expect("canonical remote open");
+    let alias_remote = remote
+        .open(&alias, None, false)
+        .expect("alias remote open joins the same device");
+    assert_eq!(
+        canonical_remote.device_id, alias_remote.device_id,
+        "alias and canonical opens created two instances"
+    );
+    let local = owner
+        .list_devices()
+        .expect("local devices")
+        .devices
+        .iter()
+        .filter(|entry| entry.path == device.path || entry.path == alias)
+        .count();
+    assert_eq!(local, 1, "only one device instance exists");
+    owner.stop_sharing().expect("stop");
+}

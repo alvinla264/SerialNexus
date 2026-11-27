@@ -134,8 +134,13 @@ fn role_specific_language_is_scoped_to_the_long_path_repository_wide() {
         let lower = text.to_lowercase();
         for term in [
             "human key",
+            "human sharing key",
             "ai key",
+            "mcp/ai key",
             "per role",
+            "pairing ca",
+            "pin the",
+            "sni",
             "verify the host certificate",
             "never connects",
         ] {
@@ -146,7 +151,10 @@ fn role_specific_language_is_scoped_to_the_long_path_repository_wide() {
                 let end = (absolute + term.len() + 240).min(lower.len());
                 let scope = &lower[start..end];
                 assert!(
-                    scope.contains("long") || scope.contains("legacy") || scope.contains("snx1"),
+                    scope.contains("long")
+                        || scope.contains("legacy")
+                        || scope.contains("snx1")
+                        || scope.contains("compact"),
                     "{}: {:?} is not scoped to Long/legacy near byte {absolute}",
                     path.display(),
                     term

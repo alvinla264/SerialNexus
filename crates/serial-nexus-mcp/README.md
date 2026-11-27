@@ -163,7 +163,7 @@ $EDITOR ~/.config/serial-nexus/mcp-peers.json
       "paired": {
         "address": "192.0.2.10:7000",
         "host_name": "192.0.2.10",
-        "ca_cert_der_b64": "<pairing CA from the host terminal>",
+        "ca_cert_der_b64": "<CA certificate from the host terminal; Long or compact-enrolled>",
         "host_cert_fingerprint_sha256": "<64 hex characters from the host terminal>"
       },
       "secret": {
