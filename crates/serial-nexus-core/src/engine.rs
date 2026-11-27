@@ -2257,7 +2257,28 @@ impl Engine {
 
     fn finish_client_parts(&self, parts: Vec<ClientParts>) {
         for part in parts {
-            self.finish_devices(part.removed_devices);
+            // Emit lifecycle events immediately, but never join a stalled
+            // serial writer in the Refresh/Stop/handover caller. Remove the
+            // live-write entry first, then hand the device to a detached
+            // cleanup worker.
+            let devices = part.removed_devices;
+            {
+                let mut live = self.live_writes.lock().expect("live writes lock");
+                for device in &devices {
+                    live.remove(&device.id);
+                }
+            }
+            if !devices.is_empty() {
+                let spawned = std::thread::Builder::new()
+                    .name("serial-refresh-cleanup".into())
+                    .spawn(move || join_devices(devices));
+                if let Err(error) = spawned {
+                    // Spawn failure is rare; closing the channels and stopping
+                    // the workers is still attempted off the caller only when
+                    // a worker exists. Do not silently forget the device.
+                    eprintln!("device cleanup worker failed to start: {error}");
+                }
+            }
             self.emit(part.events);
         }
     }

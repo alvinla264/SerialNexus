@@ -21,7 +21,8 @@ pub fn redact(text: &str) -> String {
 }
 
 fn redact_token(token: &str) -> String {
-    let trimmed = token.trim_matches(|c: char| c == '"' || c == ',' || c == '\'' || c == ')');
+    let trimmed =
+        token.trim_matches(|c: char| c == '"' || c == ',' || c == '\'' || c == '(' || c == ')');
     let is_key = trimmed
         .strip_prefix("snx")
         .and_then(|rest| rest.split_once('.'))
@@ -38,7 +39,11 @@ fn redact_token(token: &str) -> String {
         && (lowered.contains("credential=")
             || lowered.contains("credential:")
             || lowered.contains("\"credential\""));
-    if is_key || credential_with_value {
+    let is_compact_key = trimmed.len() == 22
+        && trimmed.bytes().all(|byte| {
+            b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&byte)
+        });
+    if is_key || is_compact_key || credential_with_value {
         return "<redacted>".to_string();
     }
     token.to_string()
@@ -59,6 +64,9 @@ mod tests {
         assert!(!masked.contains("abc123"), "{masked}");
         assert!(masked.contains("172.18.0.2:7331"), "{masked}");
         assert!(masked.contains("authentication failed"), "{masked}");
+        let compact = "YcVfxkQb6JRzqk5kF2tNLv";
+        let masked = redact(&format!("({compact}) failed"));
+        assert!(!masked.contains(compact), "{masked}");
     }
 
     #[test]
