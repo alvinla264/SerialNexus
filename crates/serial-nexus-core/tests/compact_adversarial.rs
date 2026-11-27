@@ -987,3 +987,57 @@ fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
     drop(peer);
     owner.stop_sharing().expect("stop");
 }
+
+#[test]
+fn a_confirm_paused_before_compact_auth_cannot_charge_the_new_cooldown_or_register() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    serial_nexus_core::engine::lifecycle_test_hooks::install_compact_auth_pause(
+        reached_tx, resume_rx,
+    );
+    let addr = info.host.address;
+    let key = info.compact.clone();
+    let peer = std::thread::spawn(move || {
+        raw_exchange(
+            addr,
+            &key,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            [0x6bu8; 16],
+            false,
+        )
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("compact auth pause reached");
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh drains the reservation");
+    resume_tx.send(()).expect("resume compact auth");
+    let outcome = peer.join().expect("peer thread");
+    assert!(
+        outcome.is_err()
+            || matches!(
+                outcome.as_ref().map(|(frame, _)| frame),
+                Ok(CompactFrame::Error(_))
+            ),
+        "a drained proof must not authenticate: {outcome:?}"
+    );
+    assert_eq!(
+        owner.sharing_status().expect("status").remote_clients,
+        0,
+        "a drained proof registered a session"
+    );
+    let fresh = RemoteClient::connect_compact(
+        RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rotated.host.address.port()),
+        &rotated.compact,
+        Duration::from_secs(5),
+    )
+    .expect("fresh key works");
+    drop(fresh);
+    owner.stop_sharing().expect("stop");
+}

@@ -18,11 +18,12 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use serial_nexus_protocol::share::tlsio;
 use serial_nexus_protocol::{
     classify_remote_frame, compact_client_tag, compact_transcript, decode_bytes, encode_bytes,
-    encode_frame, tags_equal, CompactConfirm, CompactEnrolled, CompactErrorCode, CompactFrame,
-    CompactHello, CompactKey, CompactPurpose, CompactRole, DeviceRef, DeviceStatus, DevicesResult,
-    Event, FrameDecoder, OpenParams, OpenResult, PairedHost, PairingRole, PairingSecret,
-    ProtocolError, ReadParams, ReadResult, RemoteAuth, RemoteAuthResult, Request, RequestMessage,
-    ResponseData, ServerMessage, WaitSpec, WriteParams, WriteResult, SHARE_PROTOCOL_VERSION,
+    encode_frame, has_top_level_cx, tags_equal, CompactConfirm, CompactEnrolled, CompactErrorCode,
+    CompactFrame, CompactHello, CompactKey, CompactPurpose, CompactRole, DeviceRef, DeviceStatus,
+    DevicesResult, Event, FrameDecoder, OpenParams, OpenResult, PairedHost, PairingRole,
+    PairingSecret, ProtocolError, ReadParams, ReadResult, RemoteAuth, RemoteAuthResult, Request,
+    RequestMessage, ResponseData, ServerMessage, WaitSpec, WriteParams, WriteResult,
+    SHARE_PROTOCOL_VERSION,
 };
 
 use crate::ClientError;
@@ -296,6 +297,9 @@ impl RemoteClient {
                 }
             }
         };
+        if has_top_level_cx(&body) {
+            return Err(ClientError::Protocol(ProtocolError::CompactAfterAuth));
+        }
         let auth: RemoteAuthResult =
             serde_json::from_slice(&body).map_err(|error| ClientError::Protocol(error.into()))?;
         if auth.protocol != SHARE_PROTOCOL_VERSION {
@@ -642,6 +646,9 @@ fn connection_loop(
 }
 
 fn decode_server_message(body: &[u8]) -> Result<ServerMessage, ClientError> {
+    if has_top_level_cx(body) {
+        return Err(ClientError::Protocol(ProtocolError::CompactAfterAuth));
+    }
     serde_json::from_slice(body).map_err(|error| ClientError::Protocol(error.into()))
 }
 
@@ -896,6 +903,9 @@ fn compact_handshake(
     timeout: Duration,
 ) -> Result<(rustls::Connection, TcpStream, FrameDecoder, Vec<u8>), ClientError> {
     endpoint.validate().map_err(ClientError::EndpointMismatch)?;
+    // The design fixes one absolute five-second exchange deadline; a caller
+    // may ask for less, never more.
+    let timeout = timeout.min(Duration::from_secs(5));
     let address = endpoint.canonical().socket_addr();
     let config = compact_client_config()?;
     let server_name = ServerName::IpAddress(RemoteEndpoint::canonical_ip(endpoint.address).into());
@@ -1176,5 +1186,25 @@ mod compact_config_tests {
             "every compact connection must be a full handshake: {:?}",
             config.resumption
         );
+    }
+}
+
+#[cfg(test)]
+mod post_auth_discriminator_tests {
+    use super::*;
+
+    #[test]
+    fn post_auth_compact_hybrids_are_rejected_on_both_decoders() {
+        let hybrid = br#"{"type":"event","event":"device_output","device_id":1,"data_b64":"","cx":"e","v":2,"code":"refused"}"#;
+        assert!(matches!(
+            decode_server_message(hybrid),
+            Err(ClientError::Protocol(ProtocolError::CompactAfterAuth))
+        ));
+        assert!(!has_top_level_cx(
+            br#"{"credential":"x","protocol":1,"ignored":null}"#
+        ));
+        assert!(has_top_level_cx(
+            br#"{"credential":"x","protocol":1,"cx":"e"}"#
+        ));
     }
 }

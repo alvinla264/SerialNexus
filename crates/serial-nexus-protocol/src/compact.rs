@@ -936,7 +936,12 @@ pub fn compact_client_tag(
     transcript: &[u8; 86],
 ) -> [u8; 32] {
     let (client_key, _) = compact_direction_keys(key, role, purpose);
-    hmac(&client_key, transcript)
+    compact_client_tag_with_key(&client_key, transcript)
+}
+
+/// Compute the client tag from an already-derived direction key.
+pub fn compact_client_tag_with_key(client_key: &[u8; 32], transcript: &[u8; 86]) -> [u8; 32] {
+    hmac(client_key, transcript)
 }
 
 /// Compute the host tag: `HMAC(k_h2c, transcript || client_tag || SHA256(payload))`.
@@ -949,12 +954,22 @@ pub fn compact_host_tag(
     payload: &[u8],
 ) -> [u8; 32] {
     let (_, host_key) = compact_direction_keys(key, role, purpose);
+    compact_host_tag_with_key(&host_key, transcript, client_tag, payload)
+}
+
+/// Compute the host tag from an already-derived direction key.
+pub fn compact_host_tag_with_key(
+    host_key: &[u8; 32],
+    transcript: &[u8; 86],
+    client_tag: &[u8; 32],
+    payload: &[u8],
+) -> [u8; 32] {
     let payload_hash = ring::digest::digest(&ring::digest::SHA256, payload);
     let mut message = Vec::with_capacity(86 + 32 + 32);
     message.extend_from_slice(transcript);
     message.extend_from_slice(client_tag);
     message.extend_from_slice(payload_hash.as_ref());
-    hmac(&host_key, &message)
+    hmac(host_key, &message)
 }
 
 /// Constant-time equality for 32-byte tags.

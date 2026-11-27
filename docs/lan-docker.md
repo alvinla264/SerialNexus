@@ -334,8 +334,10 @@ containers:
   compact key opens both capabilities;
 - owner shutdown disconnects every remote client and closes the listener.
 
-The announcement carries the one compact key and both long keys privately (mode
-0600); no key format ever appears in a container log. The gate covers a second
-enrollment with the same key. It does not cover a TLS-terminating relay,
-endpoint handover, real 60-second expiry or the framing parser cases; those are
-covered by the core/protocol test suites, not yet by two separate containers. The board gate covers hardware; there is no physical LAN.
+The announcement carries both long keys privately (mode 0600); the compact key
+is transferred over a one-shot private Unix socket and is never written to a
+state file. No key format ever appears in a container log. The gate covers a
+second enrollment, real 60-second lazy expiry and both forbidden capability
+hellos. It does not yet cover a TLS-terminating relay, endpoint handover or the
+full framing parser corpus in two separate containers; those remain core/
+protocol evidence. The board gate covers hardware; there is no physical LAN.

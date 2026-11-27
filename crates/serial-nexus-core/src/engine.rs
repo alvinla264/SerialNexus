@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use serial_nexus_protocol::{
-    compact_client_tag, compact_host_tag, compact_transcript, decode_bytes, tags_equal, ClientKind,
-    CompactEnrolled, CompactHello, CompactKey, CompactPurpose, CompactRole, ControlReleaseReason,
-    ControlState, DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HelloParams,
-    HelloResult, HistoryLine, Holder, OpenParams, OpenResult, PairingRole, ReadParams, ReadResult,
-    RemoteAuthResult, Request, ResponseData, Role, ServerMessage, ShareCommitParams,
-    ShareDevicesParams, SharePrepared, ShareRebindParams, ShareStartParams, Source, WriteParams,
-    WriteResult, MAX_REMOTE_FRAME_BYTES, MAX_SHARED_DEVICES, PROTOCOL_VERSION,
-    SHARE_PROTOCOL_VERSION,
+    compact_client_tag_with_key, compact_direction_keys, compact_host_tag_with_key,
+    compact_transcript, decode_bytes, tags_equal, ClientKind, CompactEnrolled, CompactHello,
+    CompactKey, CompactPurpose, CompactRole, ControlReleaseReason, ControlState, DeviceStatus,
+    DeviceSummary, ErrorBody, ErrorCode, Event, HelloParams, HelloResult, HistoryLine, Holder,
+    OpenParams, OpenResult, PairingRole, ReadParams, ReadResult, RemoteAuthResult, Request,
+    ResponseData, Role, ServerMessage, ShareCommitParams, ShareDevicesParams, SharePrepared,
+    ShareRebindParams, ShareStartParams, Source, WriteParams, WriteResult, MAX_REMOTE_FRAME_BYTES,
+    MAX_SHARED_DEVICES, PROTOCOL_VERSION, SHARE_PROTOCOL_VERSION,
 };
 
 use crate::config::CoreConfig;
@@ -308,6 +308,11 @@ pub mod lifecycle_test_hooks {
         HOOK.get_or_init(|| Mutex::new(None))
     }
 
+    fn compact_auth() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
     pub fn install_detach_pause(reached: Sender<()>, resume: Receiver<()>) {
         *detach().lock().expect("detach hook") = Some(Pause { reached, resume });
     }
@@ -330,6 +335,18 @@ pub mod lifecycle_test_hooks {
 
     pub fn install_registration_pause(reached: Sender<()>, resume: Receiver<()>) {
         *registration().lock().expect("registration hook") = Some(Pause { reached, resume });
+    }
+
+    pub fn install_compact_auth_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *compact_auth().lock().expect("compact auth hook") = Some(Pause { reached, resume });
+    }
+
+    pub(crate) fn pause_before_compact_auth() {
+        let pause = compact_auth().lock().expect("compact auth hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
     }
 
     pub(crate) fn pause_before_dispatch() {
@@ -1090,6 +1107,16 @@ impl Engine {
         request_control: bool,
     ) -> CommitOpen {
         let gate = self.share_gate.read().expect("share gate");
+        // A local Open resolved sharing before the blocking preparation. At
+        // commit, resolve the active session again under the gate so a
+        // concurrent handover cannot publish against the stopped predecessor.
+        let active_session;
+        let session = if remote {
+            session
+        } else {
+            active_session = self.sharing_session();
+            active_session.as_ref()
+        };
         if remote {
             let Some(session) = session else {
                 drop(gate);
@@ -2710,6 +2737,9 @@ impl Engine {
         if session.is_stopped() || !self.is_active_session(session) {
             return None;
         }
+        if !session.reservation_live(connection_id) {
+            return None;
+        }
         let keys = session.read_keys();
         let role = keys.credential_role(credential)?;
         let kind = match role {
@@ -2756,6 +2786,9 @@ impl Engine {
         if session.is_stopped() || !self.is_active_session(session) {
             return CompactAuthOutcome::Refused;
         }
+        if !session.reservation_live(connection_id) {
+            return CompactAuthOutcome::Refused;
+        }
         let Some(nc) = hello.nonce() else {
             return CompactAuthOutcome::Refused;
         };
@@ -2774,7 +2807,8 @@ impl Engine {
         }
         let transcript = compact_transcript(role, purpose, &nc, ns, ekm);
         let key = keys.compact_key();
-        let candidate = compact_client_tag(key, role, purpose, &transcript);
+        let (client_direction, host_direction) = compact_direction_keys(key, role, purpose);
+        let candidate = compact_client_tag_with_key(&client_direction, &transcript);
         if !tags_equal(&candidate, client_tag) {
             let paused = auth.record_failure(now);
             if paused {
@@ -2809,7 +2843,7 @@ impl Engine {
                 };
                 let payload = serde_json::to_vec(&result).expect("auth result serializes");
                 let host_tag =
-                    compact_host_tag(key, role, purpose, &transcript, client_tag, &payload);
+                    compact_host_tag_with_key(&host_direction, &transcript, client_tag, &payload);
                 CompactAuthOutcome::Session {
                     client_id: id,
                     host_tag,
@@ -2823,7 +2857,7 @@ impl Engine {
                 };
                 let payload = serde_json::to_vec(&enrolled).expect("enrollment serializes");
                 let host_tag =
-                    compact_host_tag(key, role, purpose, &transcript, client_tag, &payload);
+                    compact_host_tag_with_key(&host_direction, &transcript, client_tag, &payload);
                 CompactAuthOutcome::Enroll { host_tag, payload }
             }
         }
@@ -3143,7 +3177,12 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
-        self.begin_write_with_share_gate(client_id, params)
+        let result = self.begin_write_with_share_gate(client_id, params);
+        // A refused write can have queued identity expiration cleanup while
+        // holding the gate; deliver/finish it after the gate is released.
+        self.flush_pending_events();
+        self.flush_pending_cleanup();
+        result
     }
 
     fn revoke_path_everywhere(

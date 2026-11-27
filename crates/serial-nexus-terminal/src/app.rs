@@ -1927,8 +1927,10 @@ impl App {
                     if stop.is_ok() {
                         self.state.sharing.clear_session();
                     } else {
-                        // If the core cannot be reached, do not keep showing
-                        // old one-time keys as if they still belonged to it.
+                        // If the core cannot be reached, close the owner
+                        // transport so owner-loss revocation stops the
+                        // listener, and do not keep showing old one-time keys.
+                        self.client.shutdown_transport();
                         self.state.sharing.pairing = None;
                     }
                     self.restore_settings_checklists(

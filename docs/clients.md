@@ -495,7 +495,7 @@ do.
 ### Connecting to a shared host
 
 The sidebar's `[ Connect ]` button (or `c`) opens the Connect page for the host
-address, port and a **compact or long Human sharing key**; opening it never
+address, port and either the default **compact sharing key** or a **Long Human sharing key**; opening it never
 connects. Paste the whole key in one action (including a terminal bracketed
 paste) or type it. A compact key claims `(human, session)` and authenticates the
 host with the exporter-bound mutual proof; a long key must be the Human role and

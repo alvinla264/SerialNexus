@@ -784,6 +784,16 @@ impl SharingSession {
         Some(id)
     }
 
+    /// Whether this connection still holds its live reservation. A Refresh or
+    /// stop drains reservations under the share gate; a handler that read a
+    /// proof before that drain must not verify or register against new keys.
+    pub fn reservation_live(&self, connection_id: u64) -> bool {
+        self.connections
+            .lock()
+            .expect("connections lock")
+            .contains_key(&connection_id)
+    }
+
     /// Mark one connection authenticated and remember its engine client id, so
     /// a forced revocation can release occupancy even before unregistering.
     pub fn mark_authenticated(&self, connection_id: u64, client_id: u64) {
@@ -1167,11 +1177,17 @@ fn run_compact_exchange(
         return Err(());
     };
     let client_tag = confirm.tag().ok_or(())?;
+    // A confirm read before the deadline must not wait indefinitely on a
+    // queued gate and then mutate after the exchange deadline.
+    if Instant::now() >= deadline {
+        return Err(());
+    }
     let name = hello
         .name
         .as_deref()
         .map(|name| name.chars().take(64).collect::<String>())
         .or_else(|| Some("remote".to_string()));
+    crate::engine::lifecycle_test_hooks::pause_before_compact_auth();
     let outcome = engine.authenticate_compact(
         session,
         connection_id,
