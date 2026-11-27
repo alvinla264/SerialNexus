@@ -3038,6 +3038,10 @@ impl Engine {
         // and commits later; every other request completes its gated mutation
         // here and performs no blocking I/O.
         if let Request::Open(params) = request {
+            // Path canonicalization and identity capture can block on a mount;
+            // do it before the revocation gate. The gated commit rechecks the
+            // session, epoch and current allowlist.
+            let prepared = session.authorize(&params.port);
             let gate = self.share_gate.read().expect("share gate");
             if !self.remote_session_ok(client_id, &session) {
                 drop(gate);
@@ -3045,9 +3049,12 @@ impl Engine {
                 self.flush_pending_cleanup();
                 return Err(Self::remote_denied());
             }
-            let identity = match session.authorize(&params.port) {
-                Ok(identity) => identity,
-                Err(_) => {
+            let identity = match prepared
+                .ok()
+                .filter(|identity| session.allows_path(&identity.canonical))
+            {
+                Some(identity) => identity,
+                None => {
                     let _ = self.revoke_path_everywhere_under_gate(&params.port, &session, true);
                     drop(gate);
                     self.flush_pending_events();

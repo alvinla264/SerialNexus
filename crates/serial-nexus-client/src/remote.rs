@@ -606,6 +606,7 @@ fn connection_loop(
         while let Ok(frame) = outgoing.try_recv() {
             let deadline = Instant::now() + Duration::from_secs(30);
             if tlsio::write_frame(&mut connection, &mut tcp, &frame, deadline).is_err() {
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
                 fail(&pending, &subscribers, &connected, "write failed");
                 return;
             }
@@ -615,12 +616,14 @@ fn connection_loop(
                 Ok(Some(body)) => match decode_server_message(&body) {
                     Ok(message) => dispatch(message, &pending, &subscribers),
                     Err(error) => {
+                        let _ = tcp.shutdown(std::net::Shutdown::Both);
                         fail(&pending, &subscribers, &connected, &error.to_string());
                         return;
                     }
                 },
                 Ok(None) => break,
                 Err(error) => {
+                    let _ = tcp.shutdown(std::net::Shutdown::Both);
                     fail(&pending, &subscribers, &connected, &error.to_string());
                     return;
                 }
@@ -628,6 +631,7 @@ fn connection_loop(
         }
         match tlsio::pump(&mut connection, &mut tcp, &mut decoder) {
             Ok(tlsio::TlsRead::Closed) => {
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
                 fail(
                     &pending,
                     &subscribers,
@@ -638,6 +642,7 @@ fn connection_loop(
             }
             Ok(_) => {}
             Err(error) => {
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
                 fail(&pending, &subscribers, &connected, &error.to_string());
                 return;
             }

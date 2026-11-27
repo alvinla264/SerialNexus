@@ -44,7 +44,8 @@ redact() {
     sed -E \
         -e 's/snx[0-9]+\.[a-z]+\.[A-Za-z0-9_-]+/<redacted>/g' \
         -e 's/"(human_key|ai_key|credential)"[[:space:]]*:[[:space:]]*"[^"]*"/"\1":"<redacted>"/g' \
-        -e 's/(credential|credential=)[A-Za-z0-9_+\/=-]{8,}/\1<redacted>/Ig'
+        -e 's/(credential|credential=)[A-Za-z0-9_+\/=-]{8,}/\1<redacted>/Ig' \
+        -e 's/(^|[^1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{22}([^1-9A-HJ-NP-Za-km-z]|$)/\1<redacted>\2/g'
 }
 
 die() {
