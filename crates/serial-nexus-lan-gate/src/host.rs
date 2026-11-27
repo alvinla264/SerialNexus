@@ -302,6 +302,7 @@ fn announce(
     };
     let bytes = serde_json::to_vec(&announcement).map_err(|error| error.to_string())?;
     write_private(&announcement_path(state, generation), &bytes).map_err(io_error)?;
+    crate::exchange::serve_compact_key(state, generation, announcement.compact.clone())?;
     tui.wait_for_text("Human terminal key", STEP)?;
     Ok((bind, (human, ai)))
 }

@@ -582,6 +582,22 @@ fn fake_host(
                 );
                 serde_json::to_vec(&CompactResult::new(tag, Some(payload.as_bytes()))).unwrap()
             }
+            "key-as-credential" => {
+                let payload = format!(
+                    r#"{{"host":{{"address":"127.0.0.1:1","host_name":"127.0.0.1","ca_cert_der_b64":"AA==","host_cert_fingerprint_sha256":"{}"}},"secret":{{"role":"ai","credential":"{}"}}}}"#,
+                    "ab".repeat(32),
+                    key.encode()
+                );
+                let tag = compact_host_tag(
+                    &key,
+                    role,
+                    hello.purpose,
+                    &transcript,
+                    &client_tag,
+                    payload.as_bytes(),
+                );
+                serde_json::to_vec(&CompactResult::new(tag, Some(payload.as_bytes()))).unwrap()
+            }
             "noncanonical-payload" => {
                 let canonical = serial_nexus_protocol::encode_bytes(&payload);
                 let padded = format!("{canonical}==");
@@ -614,6 +630,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         "noncanonical-payload",
         "malformed-inner",
         "secret-in-role",
+        "key-as-credential",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
         let addr = listener.local_addr().expect("addr");
@@ -631,7 +648,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
                 matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
                 "a non-canonical payload must fail before parsing: {error}"
             ),
-            "malformed-inner" | "secret-in-role" => {
+            "malformed-inner" | "secret-in-role" | "key-as-credential" => {
                 assert!(
                     matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
                     "a valid MAC over rejected inner JSON must fail post-authentication parsing: {error}"

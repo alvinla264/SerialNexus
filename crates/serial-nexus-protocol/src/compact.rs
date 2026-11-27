@@ -640,6 +640,14 @@ impl CompactEnrolled {
         if self.secret.role != crate::share::PairingRole::Ai {
             return Err(CompactFrameError);
         }
+        // A long AI credential is exactly 32 bytes encoded canonically with
+        // the padded standard alphabet. This rejects a hostile host trying to
+        // make the terminal save the 22-character compact key as a credential.
+        let credential =
+            crate::decode_bytes(&self.secret.credential).map_err(|_| CompactFrameError)?;
+        if credential.len() != 32 || crate::encode_bytes(&credential) != self.secret.credential {
+            return Err(CompactFrameError);
+        }
         if self.host.ca_cert_der_b64.is_empty()
             || self.host.host_name.parse::<std::net::IpAddr>().is_err()
         {

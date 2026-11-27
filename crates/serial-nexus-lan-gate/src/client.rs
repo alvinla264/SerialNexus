@@ -115,7 +115,8 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         ensure_private_dir(&work.join(directory)).map_err(io_error)?;
     }
 
-    let announcement = wait_announcement(state, 1, Duration::from_secs(180))?;
+    let mut announcement = wait_announcement(state, 1, Duration::from_secs(180))?;
+    announcement.compact = crate::exchange::read_compact_key(state, 1)?;
     let endpoint = endpoint_of(&announcement)?;
     let human_key = parse_key(&announcement.human_key, PairingRole::Human)?;
     let ai_key = parse_key(&announcement.ai_key, PairingRole::Ai)?;
@@ -453,7 +454,8 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         "key rotation rejects old keys",
         (|| -> Result<Rotated, String> {
             command(state, 2, "rotate", STEP)?;
-            let second = wait_announcement(state, 2, STEP)?;
+            let mut second = wait_announcement(state, 2, STEP)?;
+            second.compact = crate::exchange::read_compact_key(state, 2)?;
             let second_endpoint = endpoint_of(&second)?;
             let second_human = parse_key(&second.human_key, PairingRole::Human)?;
             let second_ai = parse_key(&second.ai_key, PairingRole::Ai)?;
