@@ -333,6 +333,19 @@ pub struct CompactConfirm {
 
 /// Host's proof and optional authenticated payload octets.
 ///
+fn required_payload<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "payload_b64 must be present and non-null",
+        )),
+    }
+}
+
 /// `Debug` redacts `payload_b64`: an enrollment payload carries the session AI
 /// credential and must never reach a log through a derived debug line.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +354,7 @@ pub struct CompactResult {
     cx: CxResult,
     pub v: u32,
     pub tag: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_payload")]
     pub payload_b64: Option<String>,
 }
 
