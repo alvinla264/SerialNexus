@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A sample page</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin:0; padding:16px; font:16px/1.55 system-ui,-apple-system,sans-serif; }
+  h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:16px; margin:22px 0 6px; }
+  p { margin:8px 0; }
+  table { border-collapse:collapse; width:100%; font-size:14px; }
+  th,td { text-align:left; padding:6px 8px 6px 0; border-top:1px solid #8884; }
+  code,pre { font:13px ui-monospace,monospace; }
+  pre { padding:10px; border-radius:8px; background:#8881; overflow-x:auto; }
+  blockquote { margin:12px 0; padding:6px 12px; border-left:3px solid #0a7; }
+  .box { padding:12px; border-radius:10px; background:#8881; }
+  svg { display:block; margin:10px 0; }
+</style>
+</head>
+<body>
+<h1>A sample page</h1>
+<p>No project content: this exists to see how the frame draws a page of its own.</p>
+
+<div class="box">
+  <p style="margin-top:0">A box, to check a background and a rounded corner.</p>
+  <p style="margin-bottom:0">Counter inside the frame: <strong id="n">0</strong></p>
+</div>
+
+<h2>Table</h2>
+<table>
+  <tr><th>Name</th><th>Kind</th><th>Notes</th></tr>
+  <tr><td>alpha</td><td>string</td><td>the first one</td></tr>
+  <tr><td>beta</td><td>number</td><td>42</td></tr>
+  <tr><td>gamma</td><td>boolean</td><td>false</td></tr>
+</table>
+
+<h2>Code</h2>
+<pre><code>export function greet(name) {
+  return `Hello, ${name}`
+}</code></pre>
+
+<h2>Quote and shape</h2>
+<blockquote>A quotation, to see whether it is marked out from the text around it.</blockquote>
+
+<svg width="120" height="120" viewBox="0 0 120 120">
+  <rect width="120" height="120" rx="12" fill="#0a7"/>
+  <circle cx="60" cy="60" r="30" fill="#fff" opacity="0.85"/>
+</svg>
+
+<script>
+  let n = 0;
+  const el = document.getElementById('n');
+  setInterval(() => { el.textContent = String(++n) }, 1000);
+</script>
+</body>
+</html>

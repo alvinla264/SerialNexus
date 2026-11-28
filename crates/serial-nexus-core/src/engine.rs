@@ -775,7 +775,14 @@ impl Engine {
     }
 
     fn list_devices(&self) -> serial_nexus_protocol::DevicesResult {
-        let ports = enumerate::list_ports();
+        // Every path/identity syscall happens before the engine state lock.
+        let ports: Vec<_> = enumerate::list_ports()
+            .into_iter()
+            .map(|port| {
+                let captured = DeviceIdentity::capture(&port.path).ok();
+                (port, captured)
+            })
+            .collect();
         let state = self.state.lock().expect("state lock");
         let mut devices: Vec<DeviceSummary> = Vec::new();
         let mut seen = HashSet::new();
@@ -785,7 +792,7 @@ impl Engine {
         let mut token_cache = self.detected_tokens.lock().expect("detected tokens lock");
         let previous = token_cache.clone();
         let mut tokens: HashMap<String, (String, DeviceIdentity)> = HashMap::new();
-        for port in ports {
+        for (port, captured) in ports {
             seen.insert(port.path.clone());
             match state
                 .devices
@@ -804,7 +811,6 @@ impl Engine {
                     devices.push(entry);
                 }
                 None => {
-                    let captured = DeviceIdentity::capture(&port.path).ok();
                     let token = captured.as_ref().map(|identity| {
                         self.detected_token(&port.path, identity.clone(), &previous, &mut tokens)
                     });
