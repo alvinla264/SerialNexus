@@ -775,6 +775,15 @@ impl Engine {
     }
 
     fn list_devices(&self) -> serial_nexus_protocol::DevicesResult {
+        self.list_devices_with_identities().0
+    }
+
+    fn list_devices_with_identities(
+        &self,
+    ) -> (
+        serial_nexus_protocol::DevicesResult,
+        HashMap<String, DeviceIdentity>,
+    ) {
         // Every path/identity syscall happens before the engine state lock.
         let ports: Vec<_> = enumerate::list_ports()
             .into_iter()
@@ -785,6 +794,7 @@ impl Engine {
             .collect();
         let state = self.state.lock().expect("state lock");
         let mut devices: Vec<DeviceSummary> = Vec::new();
+        let mut identities = HashMap::new();
         let mut seen = HashSet::new();
         // Keep the last published cache available until the replacement is
         // complete. Owner validation may run concurrently with discovery and
@@ -800,6 +810,7 @@ impl Engine {
                 .find(|device| device.path == port.path)
             {
                 Some(device) => {
+                    identities.insert(port.path.clone(), device.identity.clone());
                     let mut entry = summary(device);
                     entry.description = port.description;
                     entry.identity = Some(self.detected_token(
@@ -811,6 +822,9 @@ impl Engine {
                     devices.push(entry);
                 }
                 None => {
+                    if let Some(identity) = captured.clone() {
+                        identities.insert(port.path.clone(), identity);
+                    }
                     let token = captured.as_ref().map(|identity| {
                         self.detected_token(&port.path, identity.clone(), &previous, &mut tokens)
                     });
@@ -841,7 +855,7 @@ impl Engine {
         }
         *token_cache = tokens;
         devices.sort_by(|a, b| a.path.cmp(&b.path));
-        serial_nexus_protocol::DevicesResult { devices }
+        (serial_nexus_protocol::DevicesResult { devices }, identities)
     }
 
     /// Reuse a live node's token so a device the terminal checked keeps the
@@ -3121,7 +3135,7 @@ impl Engine {
         // Device discovery is preparation: do it before taking the gate, so a
         // filesystem walk cannot delay a queued Refresh/stop.
         let mut discovered = if matches!(&request, Request::ListDevices) {
-            Some(self.list_devices())
+            Some(self.list_devices_with_identities())
         } else {
             None
         };
@@ -3135,7 +3149,8 @@ impl Engine {
         let result = match request {
             Request::Ping => Ok(ResponseData::Pong),
             Request::ListDevices => {
-                let mut devices = discovered.take().expect("discovery prepared");
+                let (mut devices, _discovered_identities) =
+                    discovered.take().expect("discovery prepared");
                 let mut expired_paths = Vec::new();
                 devices.devices.retain(|device| match device.device_id {
                     // An open instance is visible only if it was authorized
