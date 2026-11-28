@@ -10,12 +10,40 @@
 /// an opaque ASCII token. Masking whole whitespace-separated tokens (plus the
 /// JSON `"credential":"..."` form) keeps the rest of the message readable.
 pub fn redact(text: &str) -> String {
+    let text = mask_compact_runs(text);
     let mut out = String::with_capacity(text.len());
     for (index, token) in text.split(' ').enumerate() {
         if index > 0 {
             out.push(' ');
         }
         out.push_str(&redact_token(token));
+    }
+    out
+}
+
+fn is_base58(byte: u8) -> bool {
+    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&byte)
+}
+
+fn mask_compact_runs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if is_base58(bytes[index]) {
+            let start = index;
+            while index < bytes.len() && is_base58(bytes[index]) {
+                index += 1;
+            }
+            if index - start == 22 {
+                out.push_str("<redacted>");
+            } else {
+                out.push_str(&text[start..index]);
+            }
+        } else {
+            out.push(bytes[index] as char);
+            index += 1;
+        }
     }
     out
 }
@@ -65,8 +93,10 @@ mod tests {
         assert!(masked.contains("172.18.0.2:7331"), "{masked}");
         assert!(masked.contains("authentication failed"), "{masked}");
         let compact = "YcVfxkQb6JRzqk5kF2tNLv";
-        let masked = redact(&format!("({compact}) failed"));
+        let second = "1111111111111111111111";
+        let masked = redact(&format!("compact={compact},{second} failed"));
         assert!(!masked.contains(compact), "{masked}");
+        assert!(!masked.contains(second), "{masked}");
     }
 
     #[test]

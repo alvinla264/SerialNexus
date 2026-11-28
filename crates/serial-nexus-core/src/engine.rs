@@ -3085,11 +3085,12 @@ impl Engine {
                 self.flush_pending_cleanup();
                 return Err(Self::remote_denied());
             }
-            let identity = match prepared
-                .ok()
-                .filter(|identity| session.allows_path(&identity.canonical))
-            {
-                Some(identity) => identity,
+            let identity = match prepared.ok().and_then(|prepared| {
+                session
+                    .allowed_identity(&prepared.canonical)
+                    .filter(|stored| *stored == prepared)
+            }) {
+                Some(stored) => stored,
                 None => {
                     let _ = self.revoke_path_everywhere_under_gate(&params.port, &session, true);
                     drop(gate);

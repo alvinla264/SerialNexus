@@ -632,6 +632,20 @@ impl SharingSession {
         }
     }
 
+    /// Whether a discovered identity token still matches the checked entry.
+    pub fn allows_identity_token(&self, path: &str, token: Option<&str>) -> bool {
+        let Some(token) = token else {
+            return false;
+        };
+        self.state
+            .lock()
+            .expect("share state lock")
+            .devices
+            .get(path)
+            .filter(|entry| !entry.expired)
+            .is_some_and(|entry| entry.identity.token() == token)
+    }
+
     /// The checked identity for a path, if it is still authorized.
     pub fn allowed_identity(&self, path: &str) -> Option<DeviceIdentity> {
         self.state
@@ -1003,7 +1017,9 @@ fn run_connection(
         Err(_) => {
             // A well-formed compact envelope with a different version gets the
             // bounded unsupported answer; other malformed frames close.
-            if compact_unsupported_version(&first_body) {
+            if Instant::now() < tls_complete + Duration::from_secs(5)
+                && compact_unsupported_version(&first_body)
+            {
                 let frame = encode_frame(&CompactError::unsupported()).map_err(|_| ())?;
                 let _ = tlsio::write_frame(&mut connection, &mut tcp, &frame, auth_deadline);
             }
