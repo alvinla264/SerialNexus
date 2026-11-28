@@ -1482,13 +1482,8 @@ impl App {
     /// whole line is refused with a short message: no part of a key is ever
     /// clipped, and nothing is written to disk.
     pub fn show_pairing_key(&mut self, role: PairingRole) {
-        let compact = !self.state.pairing_long && cfg!(feature = "compact-keys");
-        if compact && !crate::render::compact_disclosure_fits(&self.state) {
-            self.state.set_notice(Notice::error(
-                "enlarge this pane to show the whole sharing key and its combined-access warning",
-            ));
-            return;
-        }
+        // Show is a full-screen surface with its own sizing; the split panel's
+        // fit must not disable it when the full warning and key fit the screen.
         let Some(key) = self.pairing_key(role) else {
             return;
         };
@@ -1682,6 +1677,7 @@ impl App {
                     serial_nexus_client::ClientError::Timeout(_)
                         | serial_nexus_client::ClientError::Disconnected(_)
                         | serial_nexus_client::ClientError::Io(_)
+                        | serial_nexus_client::ClientError::UnexpectedResponse(_)
                 );
                 if uncertain {
                     // Do not claim the listener stopped unless Stop succeeded.
