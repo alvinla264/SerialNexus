@@ -1395,6 +1395,7 @@ impl App {
         // Explicit consent for both a new and a replacing entry, for either
         // key format.
         if !form.confirm_replace {
+            form.pending_replace = existing;
             let mut prompt = format!(
                 "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
                 form.address.trim(),
@@ -1406,8 +1407,9 @@ impl App {
             form.pending_prompt = Some(prompt);
             return Err(McpSave::NeedsConfirmation);
         }
-        let outcome = serial_nexus_client::save_peer(&path, endpoint, paired, secret, true)
-            .map_err(|error| McpSave::Failed(error.to_string()))?;
+        let outcome =
+            serial_nexus_client::save_peer(&path, endpoint, paired, secret, form.pending_replace)
+                .map_err(|error| McpSave::Failed(error.to_string()))?;
         Ok((endpoint, path, outcome))
     }
 

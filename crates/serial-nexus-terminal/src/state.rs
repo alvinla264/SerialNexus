@@ -684,6 +684,9 @@ pub struct McpPairForm {
     /// True once a person has been told the endpoint is already paired and
     /// asked to press Enter again; any edit cancels that confirmation.
     pub confirm_replace: bool,
+    /// Whether the prompt the person approved was for replacing an existing
+    /// entry. A raced add must not inherit replacement authority.
+    pub pending_replace: bool,
     /// Set when a typed character or paste into the AI key was invalid; saving
     /// is refused until the key is started again.
     pub key_invalid: bool,
@@ -705,6 +708,7 @@ impl McpPairForm {
             key: String::new(),
             error: None,
             confirm_replace: false,
+            pending_replace: false,
             key_invalid: false,
             enrollment: None,
             enrollment_key: None,
@@ -730,6 +734,7 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.pending_replace = false;
         self.enrollment = None;
         self.enrollment_key = None;
     }
@@ -749,6 +754,7 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.pending_replace = false;
         self.enrollment = None;
         self.enrollment_key = None;
     }
@@ -763,6 +769,7 @@ impl McpPairForm {
         }
         self.error = None;
         self.confirm_replace = false;
+        self.pending_replace = false;
         self.enrollment = None;
         self.enrollment_key = None;
     }
@@ -778,6 +785,7 @@ impl McpPairForm {
         // Moving the selection is an edit boundary: never let a later Enter
         // confirm a replaced/new enrollment obtained before the move.
         self.confirm_replace = false;
+        self.pending_replace = false;
         self.enrollment = None;
         self.enrollment_key = None;
     }

@@ -1188,8 +1188,22 @@ pub mod tlsio {
         deadline: Instant,
     ) -> io::Result<()> {
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the TLS flush deadline expired",
+                ));
+            }
             match connection.write_tls(tcp) {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the TLS flush deadline expired",
+                        ));
+                    }
+                    return Ok(());
+                }
                 Ok(_) => continue,
                 Err(error)
                     if matches!(

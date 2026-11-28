@@ -1068,7 +1068,7 @@ impl Engine {
         {
             let device = state.devices.get_mut(&device_id).expect("device exists");
             if let Some(expected) = expected {
-                if device.identity != *expected || !device.identity.still_valid() {
+                if device.identity != *expected {
                     return Err(ErrorBody::new(
                         ErrorCode::DeviceFailed,
                         "device changed since it was checked; check it again",
@@ -1161,7 +1161,7 @@ impl Engine {
             return CommitOpen::RetryJoin(Box::new((device, quiescent)));
         }
         if let Some(expected) = expected {
-            if device.identity != *expected || !device.identity.still_valid() {
+            if device.identity != *expected {
                 drop(state);
                 drop(gate);
                 abort_prepared_open(device, quiescent);
@@ -2287,15 +2287,13 @@ impl Engine {
                 }
             }
             if !devices.is_empty() {
-                let spawned = std::thread::Builder::new()
-                    .name("serial-refresh-cleanup".into())
-                    .spawn(move || join_devices(devices));
-                if let Err(error) = spawned {
-                    // Spawn failure is rare; closing the channels and stopping
-                    // the workers is still attempted off the caller only when
-                    // a worker exists. Do not silently forget the device.
-                    eprintln!("device cleanup worker failed to start: {error}");
-                }
+                // Queue ownership; flush_pending_cleanup retries on spawn
+                // failure instead of dropping the device/descriptor.
+                self.pending_cleanup
+                    .lock()
+                    .expect("pending cleanup")
+                    .extend(devices);
+                self.flush_pending_cleanup();
             }
             self.emit(part.events);
         }
@@ -3072,9 +3070,14 @@ impl Engine {
         // here and performs no blocking I/O.
         if let Request::Open(params) = request {
             // Path canonicalization and identity capture can block on a mount;
-            // do it before the revocation gate. The gated commit rechecks the
-            // session, epoch and current allowlist.
-            let prepared = session.authorize(&params.port);
+            // do it before the revocation gate without mutating the allowlist.
+            // The gated commit rechecks the session, epoch and current allowlist.
+            let prepared = DeviceIdentity::capture(
+                &std::fs::canonicalize(&params.port)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| params.port.clone()),
+            )
+            .map_err(|_| ErrorBody::new(ErrorCode::NotFound, "requested device is not available"));
             let gate = self.share_gate.read().expect("share gate");
             if !self.remote_session_ok(client_id, &session) {
                 drop(gate);
@@ -3134,7 +3137,7 @@ impl Engine {
                         self.revalidate_shared_instance_under_gate(device_id, &session)
                     }
                     None => {
-                        if session.authorize(&device.path).is_ok() {
+                        if session.allows_path(&device.path) {
                             true
                         } else {
                             expired_paths.push(device.path.clone());
@@ -3332,20 +3335,16 @@ impl Engine {
         session: &SharingSession,
         device_id: u64,
     ) -> Result<(), ErrorBody> {
-        let path = self
-            .state
-            .lock()
-            .expect("state lock")
-            .devices
-            .get(&device_id)
-            .map(|device| device.path.clone());
-        let Some(path) = path else {
+        let state = self.state.lock().expect("state lock");
+        let Some(device) = state.devices.get(&device_id) else {
             return Err(Self::remote_denied());
         };
-        session
-            .authorize(&path)
-            .map(|_| ())
-            .map_err(|_| Self::remote_denied())
+        let allowed = session.allowed_identity(&device.path);
+        if allowed.is_some_and(|identity| device_matches_identity(device, &identity)) {
+            Ok(())
+        } else {
+            Err(Self::remote_denied())
+        }
     }
 
     /// Detach remote clients from these devices and fail their pending waits,

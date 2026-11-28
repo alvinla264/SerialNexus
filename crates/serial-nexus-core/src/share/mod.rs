@@ -938,6 +938,15 @@ fn serve_connection(
 }
 
 fn compact_unsupported_version(body: &[u8]) -> bool {
+    // Only a bounded, unambiguous envelope may earn the version error; a
+    // duplicate/oversized/malformed body stays on the plain-close path.
+    if body.len() > serial_nexus_protocol::MAX_COMPACT_HELLO_BYTES {
+        return false;
+    }
+    let count = |needle: &[u8]| body.windows(needle.len()).filter(|w| *w == needle).count();
+    if count(b"\"cx\"") != 1 || count(b"\"v\"") != 1 {
+        return false;
+    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
