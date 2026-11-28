@@ -632,6 +632,17 @@ impl SharingSession {
         }
     }
 
+    /// The checked identity for a path, if it is still authorized.
+    pub fn allowed_identity(&self, path: &str) -> Option<DeviceIdentity> {
+        self.state
+            .lock()
+            .expect("share state lock")
+            .devices
+            .get(path)
+            .filter(|entry| !entry.expired)
+            .map(|entry| entry.identity.clone())
+    }
+
     /// True when the path is checked and grants access now.
     pub fn allows_path(&self, path: &str) -> bool {
         self.state
@@ -962,6 +973,7 @@ fn run_connection(
     let mut decoder = FrameDecoder::new();
     tlsio::handshake(&mut connection, &mut tcp, handshake_deadline, &mut decoder)
         .map_err(|_| ())?;
+    let tls_complete = Instant::now();
 
     // Events are droppable for a slow remote peer (it can re-read history);
     // responses and waited-write answers use their own unbounded-by-limit path
@@ -993,7 +1005,12 @@ fn run_connection(
         Some(CompactFrame::Hello(hello)) => {
             // The compact exchange has one absolute five-second deadline,
             // independent of the configurable Long authentication timeout.
-            let compact_deadline = auth_deadline.min(Instant::now() + Duration::from_secs(5));
+            // One absolute compact window starts at TLS completion, including
+            // the hello wait. The Long auth timeout remains separate.
+            let compact_deadline = tls_complete + Duration::from_secs(5);
+            if Instant::now() >= compact_deadline {
+                return Ok(());
+            }
             match run_compact_exchange(
                 engine,
                 session,

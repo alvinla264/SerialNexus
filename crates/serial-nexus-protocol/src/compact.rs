@@ -1382,6 +1382,16 @@ mod extra_boundary_tests {
     }
 
     #[test]
+    fn hello_names_are_bounded_and_control_free_without_affecting_authorization() {
+        assert!(valid_name(&None));
+        assert!(valid_name(&Some("remote".into())));
+        assert!(valid_name(&Some("a".repeat(64))));
+        assert!(!valid_name(&Some("a".repeat(65))));
+        assert!(!valid_name(&Some("bad\nname".into())));
+        assert!(!valid_name(&Some("bad\u{7f}".into())));
+    }
+
+    #[test]
     fn every_compact_struct_rejects_unknown_duplicate_and_wrong_shapes() {
         let bad = [
             br#"{"cx":"h","v":2,"role":"human","purpose":"session","nc":"AAAAAAAAAAAAAAAAAAAAAA","extra":1}"#.as_slice(),

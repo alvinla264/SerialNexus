@@ -19,10 +19,9 @@ host leaf certificate's SHA-256 and derive the role from the matched credential.
 On the default **Compact** path the client uses a private accept-any-certificate
 verifier only to reach the exporter-bound mutual proof; it never falls back to
 the long path, and the long `connect_to` path cannot reach that verifier. The
-The default Connect form accepts either the compact sharing key or a Long
-Human `snx1` key; the separate older host fields remain for the raw credential,
-CA and pin form. The
-core applies the checked-device
+default Connect form accepts either the compact sharing key or a Long Human
+`snx1` key; the separate older host fields remain for the raw credential, CA
+and pin form. The core applies the checked-device
 allowlist and device identity to every request and event, and enforces bounded
 frames, handshake/pairing deadlines, connection counts and pending-write
 limits. Stopping sharing or losing the owner connection closes the listener,

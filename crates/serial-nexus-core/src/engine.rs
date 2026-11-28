@@ -308,6 +308,11 @@ pub mod lifecycle_test_hooks {
         HOOK.get_or_init(|| Mutex::new(None))
     }
 
+    fn legacy_auth() -> &'static Mutex<Option<Pause>> {
+        static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
     fn compact_auth() -> &'static Mutex<Option<Pause>> {
         static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
         HOOK.get_or_init(|| Mutex::new(None))
@@ -335,6 +340,18 @@ pub mod lifecycle_test_hooks {
 
     pub fn install_registration_pause(reached: Sender<()>, resume: Receiver<()>) {
         *registration().lock().expect("registration hook") = Some(Pause { reached, resume });
+    }
+
+    pub fn install_legacy_auth_pause(reached: Sender<()>, resume: Receiver<()>) {
+        *legacy_auth().lock().expect("legacy auth hook") = Some(Pause { reached, resume });
+    }
+
+    pub(crate) fn pause_before_legacy_registration() {
+        let pause = legacy_auth().lock().expect("legacy auth hook").take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.recv();
+        }
     }
 
     pub fn install_compact_auth_pause(reached: Sender<()>, resume: Receiver<()>) {
@@ -1071,9 +1088,11 @@ impl Engine {
                 }
             }
             if let Some(session) = session {
+                // The gated commit performs only in-memory allowlist and
+                // identity comparisons; canonicalize/capture happened during
+                // preparation, so a stalled filesystem cannot delay revoke.
                 let authorized = session
-                    .authorize(&device.path)
-                    .ok()
+                    .allowed_identity(&device.path)
                     .filter(|identity| device_matches_identity(device, identity));
                 if remote && authorized.is_none() {
                     return Err(ErrorBody::new(
@@ -1154,8 +1173,7 @@ impl Engine {
         }
         let authorized = match session {
             Some(session) => session
-                .authorize(&device.path)
-                .ok()
+                .allowed_identity(&device.path)
                 .filter(|identity| device_matches_identity(&device, identity)),
             None => None,
         };
@@ -2452,9 +2470,10 @@ impl Engine {
         client_id: u64,
         params: ShareRebindParams,
     ) -> Result<ResponseData, ErrorBody> {
-        // Serialize preparation against stop and commit so a candidate cannot
-        // be installed after the owning session has been revoked.
-        let _gate = self.share_gate.read().expect("share gate");
+        // Resolve the owner and snapshot material under the gate, then release
+        // it while binding/generating TLS and credentials. The commit rechecks
+        // the session identity and epoch before installing anything.
+        let gate = self.share_gate.read().expect("share gate");
         let active = self.active_owner_session(client_id)?;
         if params.bind.socket_addr() == active.bind() {
             return Err(ErrorBody::new(
@@ -2487,6 +2506,7 @@ impl Engine {
                 keys.epoch(),
             )
         };
+        drop(gate);
         let prepared = share::prepare(
             client_id,
             &share_params,
@@ -2497,6 +2517,15 @@ impl Engine {
             source_epoch + 1,
         )
         .map_err(|message| ErrorBody::new(ErrorCode::DeviceFailed, message))?;
+        let gate = self.share_gate.read().expect("share gate");
+        let current = self.active_owner_session(client_id)?;
+        if !Arc::ptr_eq(&active, &current) || current.epoch() != source_epoch {
+            drop(gate);
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the sharing session changed while preparing the endpoint",
+            ));
+        }
         let token = format!(
             "rebind-{}",
             self.next_engine_token.fetch_add(1, Ordering::SeqCst)
@@ -2774,6 +2803,10 @@ impl Engine {
             PairingRole::Human => ClientKind::Human,
             PairingRole::Ai => ClientKind::Ai,
         };
+        lifecycle_test_hooks::pause_before_legacy_registration();
+        if !session.reservation_live(connection_id) {
+            return None;
+        }
         let id = self.register_remote_client(
             events,
             Arc::clone(session),
@@ -3462,7 +3495,6 @@ impl Engine {
         if events.is_empty() {
             return;
         }
-        let _ = share_gate_held;
         // Copy senders out so the event path never holds the client lock while
         // looking up a device or a sharing allowlist.
         let clients: Vec<(Sender<ServerMessage>, Option<Arc<SharingSession>>)> = self
