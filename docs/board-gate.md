@@ -124,13 +124,16 @@ hardware. On the coordinator's machine:
    the TLS material while the listener, address and checked board stay the same.
 4. In the host terminal's sidebar press `m`, enter the address, port and the
    **same compact sharing key**, and press Enter. Confirm the terminal performs
-   a user-initiated enrollment and first says `Save this MCP/AI pairing …?
-   Enter saves, Esc cancels` and that `~/.config/serial-nexus/mcp-peers.json`
-   does not yet exist. Press Enter and confirm the terminal says the MCP pairing
-   was saved, the file is mode `0600`, and it contains only the normal long AI
-   credential, CA and pin (never the compact key). Press `m` again with the same
-   endpoint and confirm that the first Enter asks before replacing, Esc cancels
-   without changing the file, and the second Enter replaces it. Confirm that
+   a user-initiated enrollment and then shows a separate, wrapped
+   `Save this MCP/AI pairing?` confirmation with the complete Add endpoint and
+   `Ctrl+S saves this pairing. Esc cancels. Enter does not save.` Confirm that
+   `~/.config/serial-nexus/mcp-peers.json` does not yet exist, even after repeated
+   Enter. Press Ctrl+S and confirm the terminal says the MCP pairing was saved,
+   the file is mode `0600`, and it contains only the normal long AI credential,
+   CA and pin (never the compact key). Press `m` again with the same endpoint
+   and confirm that the first Enter asks before replacing, Esc cancels without
+   changing the file, and a distinct Ctrl+S confirms Replace. Shrink the pane
+   until the full endpoint confirmation cannot fit: saving must be disabled. Confirm that
    after a Refresh the old long AI credential is revoked and a new compact
    enrollment is required; the same compact key still works for Human Connect
    and AI enrollment after an endpoint handover, while the long keys rotate.

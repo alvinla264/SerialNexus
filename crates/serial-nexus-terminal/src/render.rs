@@ -2025,8 +2025,40 @@ fn draw_connect(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u1
     cursor.or(Some((area.x + 1, area.y)))
 }
 
-/// The MCP/AI pairing form: address, port and one AI sharing key, saved to the
-/// owner-only pairing file. The key is masked and never dialled from here.
+fn mcp_confirmation_lines(state: &AppState, width: usize) -> Vec<String> {
+    let Some(form) = &state.mcp_pair else {
+        return Vec::new();
+    };
+    let mut lines: Vec<_> = form
+        .pending_prompt
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .flat_map(|line| wrap_line(line, width.max(1)))
+        .collect();
+    if let Some(error) = form
+        .error
+        .as_deref()
+        .filter(|error| Some(*error) != form.pending_prompt.as_deref())
+    {
+        lines.extend(wrap_line(error, width.max(1)));
+    }
+    lines
+}
+
+/// Sizing uses the exact wrapped text the dedicated confirmation view draws.
+/// A clipped endpoint or action can never authorize persistence.
+pub fn mcp_confirmation_fits(state: &AppState) -> bool {
+    state.cols() > 0
+        && state
+            .mcp_pair
+            .as_ref()
+            .is_some_and(|form| form.confirm_replace)
+        && mcp_confirmation_lines(state, state.cols()).len() <= state.rows()
+}
+
+/// The MCP/AI pairing form: compact enrollment first, then a separate,
+/// explicit Add/Replace confirmation before writing the owner-only file.
 fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16, u16)> {
     let Some(form) = &state.mcp_pair else {
         put(
@@ -2038,6 +2070,25 @@ fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
         );
         return Some((area.x + 1, area.y));
     };
+    if form.confirm_replace {
+        let lines = mcp_confirmation_lines(state, area.width as usize);
+        let fits = area.width > 0 && lines.len() <= area.height as usize;
+        let lines = if fits {
+            lines
+        } else {
+            wrap_line("Enlarge this pane to read the complete endpoint confirmation. Saving is disabled. Esc cancels.", area.width.max(1) as usize)
+        };
+        for (row, line) in lines.iter().take(area.height as usize).enumerate() {
+            put(
+                buffer,
+                Rect::new(area.x, area.y + row as u16, area.width, 1),
+                0,
+                line,
+                RStyle::default(),
+            );
+        }
+        return None;
+    }
     let fields: Vec<(McpField, &'static str, String)> = McpField::ALL
         .iter()
         .map(|field| (*field, field.name(), form.value(*field)))
@@ -2295,7 +2346,7 @@ fn draw_hints(state: &AppState, buffer: &mut Buffer, area: Rect) {
             " Tab/↑↓ field · Ctrl+A older-host fields · Enter connects · Esc cancels ".to_string()
         }
         (Focus::Right, View::McpPair) => {
-            " Tab/↑↓ field · Enter saves to the pairing file · Esc cancels ".to_string()
+            " Tab/↑↓ field · Enter pairs and reviews · Ctrl+S confirms save · Esc cancels ".to_string()
         }
     };
     put(buffer, area, 0, &hints, dim());
@@ -2685,6 +2736,42 @@ mod tests {
             !cell.modifier.contains(Modifier::REVERSED),
             "reverse is removed so the cursor is not invisible: {cell:?}"
         );
+    }
+
+    #[test]
+    fn mcp_confirmation_wraps_the_complete_endpoint_and_fails_closed_when_it_cannot_fit() {
+        let mut state = demo();
+        let mut form = crate::state::McpPairForm::new();
+        form.confirm_replace = true;
+        form.pending_prompt = Some("Save this MCP/AI pairing?\nReplace endpoint: [fe80::1234:abcd%12]:7331\nThis replaces the existing entry.\nCtrl+S saves this pairing. Esc cancels. Enter does not save.".into());
+        state.mcp_pair = Some(form);
+        state.view = View::McpPair;
+        state.focus = Focus::Right;
+        for width in [18, 40, 80] {
+            let lines = mcp_confirmation_lines(&state, width);
+            state.resize(lines.len(), width);
+            assert!(
+                mcp_confirmation_fits(&state),
+                "the exact confirmation boundary must fit"
+            );
+            let area = Rect::new(0, 0, width as u16, lines.len() as u16);
+            let mut buffer = Buffer::empty(area);
+            draw_mcp_pair(&state, &mut buffer, area);
+            for (row, line) in lines.iter().enumerate() {
+                let drawn: String = (0..width)
+                    .map(|col| buffer[(col as u16, row as u16)].symbol())
+                    .collect();
+                assert!(
+                    drawn.trim_end() == line.trim_end(),
+                    "the confirmation must draw every wrapped line intact"
+                );
+            }
+            state.resize(lines.len() - 1, width);
+            assert!(
+                !mcp_confirmation_fits(&state),
+                "one missing row disables consent"
+            );
+        }
     }
 
     #[test]

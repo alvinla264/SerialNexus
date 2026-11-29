@@ -105,6 +105,7 @@ pub enum Action {
     McpBackspace,
     McpNext(i32),
     McpSubmit,
+    McpConfirmSave,
     McpCancel,
     /// Show or hide the older host fields on the Share page.
     PairingToggleAdvanced,
@@ -194,6 +195,14 @@ pub fn map_key(state: &AppState, key: Key) -> Action {
         return match key {
             Key::Esc => Action::McpCancel,
             Key::Enter => Action::McpSubmit,
+            Key::Ctrl('s')
+                if state
+                    .mcp_pair
+                    .as_ref()
+                    .is_some_and(|form| form.confirm_replace) =>
+            {
+                Action::McpConfirmSave
+            }
             Key::Tab | Key::Down => Action::McpNext(1),
             Key::BackTab | Key::Up => Action::McpNext(-1),
             Key::Backspace => Action::McpBackspace,
@@ -295,6 +304,15 @@ pub fn map_key(state: &AppState, key: Key) -> Action {
 /// the enhanced keyboard protocol sends it as the raw `0x1d` byte, which
 /// crossterm decodes as Ctrl+5; the enhanced protocol sends `Ctrl+]` directly.
 /// Both spell the same key here, so the toggle works either way.
+pub fn translate_for_state(state: &AppState, event: KeyEvent) -> Option<Key> {
+    if event.kind == crossterm::event::KeyEventKind::Release
+        || (state.view == View::McpPair && event.kind == crossterm::event::KeyEventKind::Repeat)
+    {
+        return None;
+    }
+    translate(event)
+}
+
 pub fn translate(event: KeyEvent) -> Option<Key> {
     let control = event.modifiers.contains(KeyModifiers::CONTROL);
     match event.code {
@@ -767,6 +785,40 @@ mod sharing_input_tests {
         );
         state.connect = Some(ConnectForm::advanced());
         assert_eq!(map_key(&state, Key::Enter), Action::ConnectSubmit);
+    }
+
+    #[test]
+    fn pairing_ignores_repeat_events_and_requires_a_distinct_save_key() {
+        let mut state = state();
+        state.view = View::McpPair;
+        state.focus = Focus::Right;
+        state.mcp_pair = Some(McpPairForm::new());
+        assert_eq!(map_key(&state, Key::Ctrl('s')), Action::Ignore);
+        state.mcp_pair.as_mut().expect("form").confirm_replace = true;
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        assert!(
+            translate_for_state(&state, repeat).is_none(),
+            "a repeat is not save consent"
+        );
+        let press = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(
+            translate_for_state(&state, press).map(|key| map_key(&state, key)),
+            Some(Action::McpConfirmSave)
+        );
+        assert_eq!(
+            map_key(&state, Key::Enter),
+            Action::McpSubmit,
+            "Enter remains the candidate action, never save"
+        );
+        state.view = View::Stream;
+        assert!(
+            translate_for_state(&state, repeat).is_some(),
+            "ordinary terminal repeat behavior is unchanged"
+        );
     }
 
     #[test]

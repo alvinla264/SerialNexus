@@ -681,8 +681,8 @@ pub struct McpPairForm {
     pub port: String,
     pub key: String,
     pub error: Option<String>,
-    /// True once a person has been told the endpoint is already paired and
-    /// asked to press Enter again; any edit cancels that confirmation.
+    /// A verified candidate is awaiting distinct Ctrl+S Add/Replace consent.
+    /// Enter cannot save it; any edit cancels this confirmation.
     pub confirm_replace: bool,
     /// Whether the prompt the person approved was for replacing an existing
     /// entry. A raced add must not inherit replacement authority.
@@ -695,7 +695,7 @@ pub struct McpPairForm {
     pub enrollment: Option<serial_nexus_protocol::CompactEnrolled>,
     /// The compact key string the enrollment was obtained with.
     pub enrollment_key: Option<String>,
-    /// The save-consent prompt for the verified pairing awaiting Enter.
+    /// The wrapped endpoint/intent prompt awaiting distinct save consent.
     pub pending_prompt: Option<String>,
 }
 

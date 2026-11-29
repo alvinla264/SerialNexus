@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use serial_nexus_client::{Client, ClientConfig, ClientInfo, GatewayConfig, GatewayServer};
 use serial_nexus_terminal::app::App;
-use serial_nexus_terminal::input::translate;
+use serial_nexus_terminal::input::translate_for_state;
 use serial_nexus_terminal::render::{render, stream_body_area};
 use serial_nexus_terminal::settings::{SettingsStore, TerminalSettings};
 use serial_nexus_terminal::state::{ClipboardCopy, Notice};
@@ -187,7 +187,10 @@ fn event_loop(
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 event::Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if let Some(key) = translate(key) {
+                    // Enhanced-protocol repeats are not fresh pairing consent.
+                    // Legacy repeated Enter is harmless too: only Ctrl+S can
+                    // save a candidate that Enter has already enrolled.
+                    if let Some(key) = translate_for_state(&app.state, key) {
                         app.handle_key(key);
                     }
                 }

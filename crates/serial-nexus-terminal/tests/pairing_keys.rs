@@ -411,10 +411,17 @@ fn the_mcp_pairing_form_adds_replaces_and_preserves_entries_and_never_connects()
         terminal.app.state.mcp_pair.is_some(),
         "the first Enter asks before adding"
     );
-    terminal.app.submit_mcp_pair();
+    for _ in 0..20 {
+        terminal.app.handle_key(Key::Enter);
+    }
+    assert!(
+        !peers.exists(),
+        "held or queued Enter must not consent to saving"
+    );
+    terminal.app.handle_key(Key::Ctrl('s'));
     assert!(
         terminal.app.state.mcp_pair.is_none(),
-        "confirming closes the form"
+        "a distinct save action closes the form"
     );
     assert!(!terminal.app.state.sharing.active, "sharing stays off");
     assert!(
@@ -501,10 +508,10 @@ fn the_mcp_pairing_form_adds_replaces_and_preserves_entries_and_never_connects()
             .expect("form")
             .confirm_replace
     );
-    terminal.app.submit_mcp_pair();
+    terminal.app.handle_key(Key::Ctrl('s'));
     assert!(
         terminal.app.state.mcp_pair.is_none(),
-        "the second confirmation replaces"
+        "the distinct confirmation replaces"
     );
     let loaded = serial_nexus_client::Peers::load(&peers).expect("load");
     assert_eq!(loaded.len(), 2, "the other endpoint is preserved");
@@ -534,7 +541,7 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
         &ai_key(&host.info),
     );
     terminal.app.submit_mcp_pair();
-    terminal.app.submit_mcp_pair();
+    terminal.app.handle_key(Key::Ctrl('s'));
     let error = terminal.mcp_error();
     assert!(!error.is_empty());
     assert_no_secret_in(&error, &host.info);
@@ -551,7 +558,7 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
         &ai_key(&host.info),
     );
     terminal.app.submit_mcp_pair();
-    terminal.app.submit_mcp_pair();
+    terminal.app.handle_key(Key::Ctrl('s'));
     assert!(terminal.app.state.mcp_pair.is_none(), "saved");
     let kept = locked.path().join("kept.json");
     let before = std::fs::read(&kept).expect("read");
@@ -565,6 +572,77 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
     terminal.app.handle_key(Key::Esc);
     assert_eq!(std::fs::read(&kept).expect("read"), before);
     assert!(!peers.exists(), "the unrelated path was never touched");
+    terminal.app.shutdown();
+}
+
+#[test]
+fn an_add_raced_by_an_existing_endpoint_needs_new_replace_consent() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    terminal.fill_mcp(
+        &address_of(&host.info),
+        host.info.bind.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(
+        !terminal.peers.exists(),
+        "Add review must not persist enrollment"
+    );
+    let endpoint = serial_nexus_client::RemoteEndpoint::from_socket_addr(host.info.bind);
+    let raced_secret = serial_nexus_protocol::PairingSecret {
+        role: PairingRole::Ai,
+        credential: serial_nexus_protocol::encode_bytes(&[0x5a; 32]),
+    };
+    serial_nexus_client::save_peer(
+        &terminal.peers,
+        endpoint,
+        host.info.host.clone(),
+        raced_secret,
+        false,
+    )
+    .expect("concurrent writer adds endpoint");
+    let before = std::fs::read(&terminal.peers).expect("existing bytes");
+    host.owner
+        .stop_sharing()
+        .expect("cached enrollment needs no redial");
+    terminal.app.handle_key(Key::Ctrl('s'));
+    let form = terminal
+        .app
+        .state
+        .mcp_pair
+        .as_ref()
+        .expect("Replace needs a fresh review");
+    assert!(
+        form.pending_replace && form.confirm_replace,
+        "Add consent cannot authorize Replace"
+    );
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "raced Add cannot overwrite existing bytes"
+    );
+    for _ in 0..10 {
+        terminal.app.handle_key(Key::Enter);
+    }
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "queued Enter cannot confirm Replace either"
+    );
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        terminal.app.state.mcp_pair.is_none(),
+        "fresh Replace consent saves cached enrollment"
+    );
+    let peers = serial_nexus_client::Peers::load(&terminal.peers).expect("peer file");
+    assert!(
+        peers
+            .find(&endpoint)
+            .is_ok_and(|peer| peer.secret.credential == host.info.ai.credential),
+        "approved replacement must store the verified AI credential"
+    );
     terminal.app.shutdown();
 }
 
@@ -612,8 +690,26 @@ fn compact_mcp_enrollment_asks_before_saving_and_a_bad_key_writes_nothing() {
         form.confirm_replace && form.error.is_some(),
         "the first Enter only asks for consent"
     );
-    terminal.app.submit_mcp_pair();
-    assert!(terminal.app.state.mcp_pair.is_none(), "confirming saves");
+    for _ in 0..20 {
+        terminal.app.handle_key(Key::Enter);
+    }
+    assert!(
+        !peers.exists(),
+        "queued Enter after enrollment must not write a peer file"
+    );
+    terminal.app.resize_stream(1, 10);
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        !peers.exists(),
+        "an undisplayable confirmation cannot be approved"
+    );
+    terminal.app.resize_stream(40, 110);
+    host.owner.stop_sharing().expect("stop before save");
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        terminal.app.state.mcp_pair.is_none(),
+        "confirming saves the cached enrollment without redialling"
+    );
     let loaded = serial_nexus_client::Peers::load(&peers).expect("load");
     assert_eq!(
         loaded

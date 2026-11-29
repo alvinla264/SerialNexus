@@ -41,6 +41,20 @@ enum McpSave {
     Failed(String),
 }
 
+fn mcp_save_prompt(endpoint: RemoteEndpoint, replace: bool) -> String {
+    let intent = if replace {
+        "Replace endpoint"
+    } else {
+        "Add endpoint"
+    };
+    let warning = if replace {
+        "\nThis replaces the existing entry."
+    } else {
+        ""
+    };
+    format!("Save this MCP/AI pairing?\n{intent}: {endpoint}{warning}\nCtrl+S saves this pairing. Esc cancels. Enter does not save.")
+}
+
 /// Parse a port field into 1..=65535.
 fn parse_port(text: &str) -> Result<u16, String> {
     let port: u16 = text
@@ -542,6 +556,7 @@ impl App {
             Action::McpBackspace => self.mcp_backspace(),
             Action::McpNext(delta) => self.mcp_next_field(delta),
             Action::McpSubmit => self.submit_mcp_pair(),
+            Action::McpConfirmSave => self.confirm_mcp_pair(),
             Action::McpCancel => self.leave_mcp_pair(),
             Action::PairingToggleAdvanced => self.toggle_pairing_advanced(),
             Action::CopyHumanKey => self.copy_pairing_key(PairingRole::Human),
@@ -1280,6 +1295,38 @@ impl App {
     /// endpoint needs one confirmation; cancel or any failure leaves the file
     /// exactly as it was, including every other endpoint.
     pub fn submit_mcp_pair(&mut self) {
+        // Enter only obtains a candidate. Queued/held Enter can never become
+        // consent for the next stage, even if enrollment completed meanwhile.
+        if self
+            .state
+            .mcp_pair
+            .as_ref()
+            .is_some_and(|form| form.confirm_replace)
+        {
+            return;
+        }
+        self.process_mcp_pair();
+    }
+
+    pub fn confirm_mcp_pair(&mut self) {
+        if !self
+            .state
+            .mcp_pair
+            .as_ref()
+            .is_some_and(|form| form.confirm_replace)
+        {
+            return;
+        }
+        if !crate::render::mcp_confirmation_fits(&self.state) {
+            self.state.set_notice(Notice::error(
+                "enlarge this pane to read the complete endpoint confirmation before saving",
+            ));
+            return;
+        }
+        self.process_mcp_pair();
+    }
+
+    fn process_mcp_pair(&mut self) {
         let Some(mut form) = self.state.mcp_pair.take() else {
             return;
         };
@@ -1306,9 +1353,9 @@ impl App {
                 )));
             }
             Err(McpSave::NeedsConfirmation) => {
-                form.error = Some(form.pending_prompt.clone().unwrap_or_else(|| {
-                    "press Enter again to save this pairing, or Esc to cancel".to_string()
-                }));
+                // Kept for non-rendering clients; the TUI presents this as a
+                // dedicated wrapped confirmation, never a clipped error row.
+                form.error = form.pending_prompt.clone();
                 form.confirm_replace = true;
                 self.state.mcp_pair = Some(form);
             }
@@ -1394,22 +1441,27 @@ impl App {
         };
         // Explicit consent for both a new and a replacing entry, for either
         // key format.
-        if !form.confirm_replace {
+        if !form.confirm_replace || existing != form.pending_replace {
             form.pending_replace = existing;
-            let mut prompt = format!(
-                "Save this MCP/AI pairing for {}:{}? Enter saves, Esc cancels",
-                form.address.trim(),
-                form.port.trim()
-            );
-            if existing {
-                prompt.push_str(" (replaces the existing entry)");
-            }
-            form.pending_prompt = Some(prompt);
+            form.pending_prompt = Some(mcp_save_prompt(endpoint, existing));
             return Err(McpSave::NeedsConfirmation);
         }
-        let outcome =
-            serial_nexus_client::save_peer(&path, endpoint, paired, secret, form.pending_replace)
-                .map_err(|error| McpSave::Failed(error.to_string()))?;
+        let outcome = match serial_nexus_client::save_peer(
+            &path,
+            endpoint,
+            paired,
+            secret,
+            form.pending_replace,
+        ) {
+            Ok(outcome) => outcome,
+            Err(serial_nexus_client::PeerError::Exists { .. }) => {
+                // An Add that raced another writer is not Replace consent.
+                form.pending_replace = true;
+                form.pending_prompt = Some(mcp_save_prompt(endpoint, true));
+                return Err(McpSave::NeedsConfirmation);
+            }
+            Err(error) => return Err(McpSave::Failed(error.to_string())),
+        };
         Ok((endpoint, path, outcome))
     }
 

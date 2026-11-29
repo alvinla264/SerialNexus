@@ -999,7 +999,7 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     fill(&mut terminal);
     terminal.send(KEY_ENTER);
     terminal.wait_for_text("Save this MCP/AI pairing");
-    terminal.send(KEY_ENTER);
+    terminal.send(b"\x13");
     terminal.wait_for_text("MCP pairing saved");
     let peers_path = xdg.path().join("serial-nexus/mcp-peers.json");
     use std::os::unix::fs::PermissionsExt;
@@ -1052,11 +1052,11 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     terminal.wait_for_text("focus: sidebar");
     assert_eq!(std::fs::read(&peers_path).expect("read"), before);
 
-    // Pressing Enter again confirms the replacement.
+    // A distinct Ctrl+S action confirms the replacement.
     fill(&mut terminal);
     terminal.send(KEY_ENTER);
     terminal.wait_for_text("Save this MCP/AI pairing");
-    terminal.send(KEY_ENTER);
+    terminal.send(b"\x13");
     terminal.wait_for_text("MCP pairing replaced");
     let peers = serial_nexus_client::Peers::load(&peers_path).expect("load after replace");
     assert_eq!(peers.len(), 1);
@@ -1126,7 +1126,16 @@ fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential(
         "nothing is written before explicit save consent"
     );
 
-    terminal.send(KEY_ENTER);
+    terminal.send(b"\r\r\r\r\r\r\r\r\r\r");
+    terminal.resize(5, 25);
+    terminal.wait_for_text("Enlarge this pane");
+    assert!(
+        !peers_path.exists(),
+        "queued Enter must never turn enrollment into save consent"
+    );
+    terminal.resize(32, 110);
+    terminal.wait_for_text("Ctrl+S saves this pairing");
+    terminal.send(b"\x13");
     terminal.wait_for_text("MCP pairing saved");
     let text = std::fs::read_to_string(&peers_path).expect("the pairing file exists");
     assert!(
