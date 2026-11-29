@@ -1084,6 +1084,73 @@ mod tests {
     }
 
     #[test]
+    fn base58_is_bijective_over_a_deterministic_boundary_and_bit_corpus() {
+        use std::collections::BTreeSet;
+        let mut corpus = BTreeSet::new();
+        corpus.insert([0; 16]);
+        corpus.insert([255; 16]);
+        for bit in 0..128 {
+            let value = 1u128 << bit;
+            for n in [value - 1, value, value.saturating_add(1), !value] {
+                corpus.insert(n.to_be_bytes());
+            }
+        }
+        // Exercise every repeated byte and every byte value at every position.
+        for byte in 0..=255 {
+            corpus.insert([byte; 16]);
+            for position in 0..16 {
+                let mut raw = [0; 16];
+                raw[position] = byte;
+                corpus.insert(raw);
+            }
+        }
+        let mut state = 0x93a5_4c17_f021_b68d_81e7_062b_dc49_a35fu128;
+        for _ in 0..8192 {
+            state ^= state << 23;
+            state ^= state >> 17;
+            state ^= state << 26;
+            corpus.insert(state.to_be_bytes());
+        }
+        let mut encoded = BTreeSet::new();
+        for raw in &corpus {
+            let text = CompactKey::from_bytes(*raw).encode();
+            assert!(text.len() == 22, "codec lost fixed width");
+            assert!(
+                text.bytes().all(|b| BASE58_ALPHABET.contains(&b)),
+                "codec used a non-alphabet digit"
+            );
+            let decoded = CompactKey::decode(&text).expect("encoded corpus value refused");
+            assert!(decoded.as_bytes() == raw, "codec round trip changed bytes");
+            assert!(decoded.encode() == text, "codec is not canonical");
+            assert!(encoded.insert(text), "distinct inputs collided");
+        }
+        assert!(
+            encoded.len() == corpus.len() && corpus.len() > 12000,
+            "corpus coverage or injectivity lost"
+        );
+        // Generate strings independently of the encoder too. Accepted members
+        // must retain all 22 digits, rejected members must be out of range.
+        let mut state = 0x19ab_27cdu64;
+        for _ in 0..8192 {
+            let mut text = String::new();
+            for _ in 0..22 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                text.push(BASE58_ALPHABET[(state >> 32) as usize % 58] as char);
+            }
+            match CompactKey::decode(&text) {
+                Ok(key) => assert!(
+                    key.encode() == text,
+                    "decoder accepted a noncanonical alias"
+                ),
+                Err(error) => assert!(
+                    error == CompactKeyError::OutOfRange,
+                    "alphabet member failed for another reason"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn base58_boundary_and_repairs_are_refused() {
         // 58^22 > 2^128: this value is exactly 2^128 and must be refused.
         assert_eq!(

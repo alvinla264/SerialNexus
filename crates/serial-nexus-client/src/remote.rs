@@ -825,21 +825,25 @@ fn read_compact_frame(
     decoder: &mut FrameDecoder,
     deadline: Instant,
 ) -> Result<CompactFrame, ClientError> {
+    // Malformed/oversized compact envelopes grant no diagnostic beyond EOF.
+    // In particular an unauthenticated error must not become a distinct
+    // user-visible outcome unless it passes the complete compact schema.
+    let plain_close = || {
+        ClientError::Authentication(
+            "the host closed the connection during the compact exchange".into(),
+        )
+    };
     let body = loop {
         if Instant::now() >= deadline {
             return Err(ClientError::Authentication(
                 "the host did not answer the compact exchange in time".into(),
             ));
         }
-        if let Some(body) = decoder.next_frame()? {
+        if let Some(body) = decoder.next_frame().map_err(|_| plain_close())? {
             break body;
         }
         match tlsio::pump(connection, tcp, decoder) {
-            Ok(tlsio::TlsRead::Closed) => {
-                return Err(ClientError::Authentication(
-                    "the host closed the connection during the compact exchange".into(),
-                ))
-            }
+            Ok(tlsio::TlsRead::Closed) => return Err(plain_close()),
             Ok(_) => {}
             Err(error) => {
                 return Err(ClientError::Authentication(format!(
@@ -848,9 +852,7 @@ fn read_compact_frame(
             }
         }
     };
-    let Some(frame) = classify_remote_frame(&body)
-        .map_err(|_| ClientError::Authentication("invalid compact frame".into()))?
-    else {
+    let Some(frame) = classify_remote_frame(&body).map_err(|_| plain_close())? else {
         return Err(ClientError::Authentication(
             "the host did not answer with a compact frame".into(),
         ));

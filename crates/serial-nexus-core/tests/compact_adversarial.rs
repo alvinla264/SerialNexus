@@ -1173,8 +1173,8 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
             .expect_err("a hostile host must be refused");
         match mode {
             "missing-payload" | "null-payload" => assert!(
-                matches!(&error, ClientError::Authentication(message) if message == "invalid compact frame"),
-                "a missing or null payload must fail at the frame boundary"
+                matches!(&error, ClientError::Authentication(message) if message == "the host closed the connection during the compact exchange"),
+                "a missing or null payload must fail at the frame boundary as a plain close"
             ),
             "signed-enroll-schema" => assert!(
                 matches!(error, ClientError::Protocol(_)),
@@ -1374,6 +1374,309 @@ fn signed_inner_payloads_keep_nested_leniency_but_validate_outer_shape_protocol_
     owner.stop_sharing().expect("stop");
 }
 
+// Every mutation below starts with an independently valid envelope. This is
+// deliberately shared by both wire directions, not a compound malformed blob.
+fn envelope_mutations(
+    value: serde_json::Value,
+    binary: &[(&str, usize)],
+    limit: usize,
+) -> Vec<Vec<u8>> {
+    use serde_json::json;
+    let mut cases = Vec::new();
+    let encode = |value: &serde_json::Value| serde_json::to_vec(value).expect("corpus encode");
+    for (field, replacement) in [
+        ("v", json!(1)),
+        ("v", json!(3)),
+        ("v", json!("2")),
+        ("cx", json!(null)),
+        ("cx", json!("unknown")),
+        ("unknown", json!(true)),
+    ] {
+        let mut changed = value.clone();
+        changed[field] = replacement;
+        cases.push(encode(&changed));
+    }
+    for (field, original) in value.as_object().expect("corpus object") {
+        let text = String::from_utf8(encode(&value)).expect("JSON utf8");
+        cases.push(
+            format!(
+                "{{{}:{},{}",
+                serde_json::to_string(field).unwrap(),
+                original,
+                &text[1..]
+            )
+            .into_bytes(),
+        );
+        let mut changed = value.clone();
+        changed[field] = json!([]);
+        cases.push(encode(&changed));
+        let mut changed = value.clone();
+        changed.as_object_mut().unwrap().remove(field);
+        cases.push(encode(&changed));
+    }
+    for (field, length) in binary {
+        for bytes in [vec![0; length.saturating_sub(1)], vec![0; length + 1]] {
+            let mut changed = value.clone();
+            changed[*field] = json!(serial_nexus_protocol::encode_bytes(&bytes));
+            cases.push(encode(&changed));
+        }
+        let canonical = serial_nexus_protocol::encode_bytes(&vec![0; *length]);
+        let mut noncanonical = canonical.clone();
+        noncanonical.pop();
+        noncanonical.push('B'); // same decoded length, nonzero unused bits
+        for text in [format!("{canonical}="), noncanonical] {
+            let mut changed = value.clone();
+            changed[*field] = json!(text);
+            cases.push(encode(&changed));
+        }
+        for text in ["A+", "AA=", "AB", "AA/"] {
+            let mut changed = value.clone();
+            changed[*field] = json!(text);
+            cases.push(encode(&changed));
+        }
+    }
+    // Whitespace is legal JSON; this exceeds only the compact per-frame bound.
+    let mut oversized = encode(&value);
+    oversized.resize(limit + 1, b' ');
+    cases.push(oversized);
+    let mut truncated = encode(&value);
+    truncated.pop();
+    cases.push(truncated);
+    cases
+}
+
+#[test]
+fn every_host_received_compact_envelope_mutation_closes_the_real_listener_peer() {
+    use serde_json::json;
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    for after_hello in [false, true] {
+        let value = if after_hello {
+            serde_json::to_value(CompactConfirm::new([7; 32])).unwrap()
+        } else {
+            serde_json::to_value(CompactHello::new(
+                [8; 16],
+                CompactRole::Human,
+                CompactPurpose::Session,
+                None,
+            ))
+            .unwrap()
+        };
+        let mut cases = envelope_mutations(
+            value.clone(),
+            if after_hello {
+                &[("tag", 32)]
+            } else {
+                &[("nc", 16)]
+            },
+            if after_hello { 256 } else { 512 },
+        );
+        if !after_hello {
+            for (field, replacement) in [
+                ("role", json!("unknown")),
+                ("purpose", json!("unknown")),
+                ("name", json!("x".repeat(65))),
+                ("name", json!(null)),
+                ("name", json!(7)),
+            ] {
+                let mut changed = value.clone();
+                changed[field] = replacement;
+                cases.push(serde_json::to_vec(&changed).unwrap());
+            }
+        }
+        if !after_hello {
+            let mut named = value.clone();
+            named["name"] = json!("display");
+            let text = String::from_utf8(serde_json::to_vec(&named).unwrap()).unwrap();
+            cases.push(format!(r#"{{"name":"display",{}"#, &text[1..]).into_bytes());
+        }
+        cases.push(br#"{"credential":"not-a-secret","protocol":1}"#.to_vec());
+        cases.push(serde_json::to_vec(&CompactChallenge::new([1; 16])).unwrap());
+        cases.push(serde_json::to_vec(&CompactResult::new([2; 32], Some(b"{}"))).unwrap());
+        cases.push(br#"{"cx":"e","v":2,"code":"refused"}"#.to_vec());
+        // cx + otherwise-valid legacy auth can never be interpreted as legacy.
+        cases.push(br#"{"cx":"h","v":2,"credential":"not-a-secret","protocol":1}"#.to_vec());
+        for (index, body) in cases.into_iter().enumerate() {
+            let mut peer =
+                RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("host mutation TLS"));
+            peer.stream
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            if after_hello {
+                peer.send(&CompactHello::new(
+                    [9; 16],
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    None,
+                ))
+                .expect("host mutation Hello");
+                assert!(
+                    matches!(peer.recv(), Ok(CompactFrame::Challenge(_))),
+                    "host mutation did not reach Confirm step"
+                );
+            }
+            assert!(
+                write_frame(&mut peer.stream, &body).is_ok(),
+                "host mutation write failed"
+            );
+            if !after_hello && index < 2 {
+                assert!(
+                    matches!(peer.recv(), Ok(CompactFrame::Error(e)) if e.code == CompactErrorCode::Unsupported),
+                    "valid version mismatch lacked diagnostic"
+                );
+            }
+            assert!(
+                is_terminal_close(peer.stream.read(&mut [0])),
+                "host mutation did not produce a terminal close"
+            );
+            wait_until(Duration::from_secs(2), || {
+                owner
+                    .sharing_status()
+                    .is_ok_and(|s| s.pending_connections == 0 && s.remote_clients == 0)
+            });
+        }
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps() {
+    use serde_json::json;
+    let _guard = test_lock();
+    let challenge = serde_json::to_value(CompactChallenge::new([5; 16])).unwrap();
+    let result = serde_json::to_value(CompactResult::new([6; 32], Some(b"{}"))).unwrap();
+    let error = json!({"cx":"e","v":2,"code":"paused","retry_after_seconds":60});
+    let mut errors = envelope_mutations(error.clone(), &[], 256);
+    for (field, replacement) in [
+        ("code", json!("unknown")),
+        ("retry_after_seconds", json!(3601)),
+        ("retry_after_seconds", json!(-1)),
+        ("retry_after_seconds", json!(null)),
+        ("code", json!("refused")),
+        ("code", json!("unsupported")),
+    ] {
+        let mut changed = error.clone();
+        changed[field] = replacement;
+        errors.push(serde_json::to_vec(&changed).unwrap());
+    }
+    for enroll in [false, true] {
+        for after_confirm in [false, true] {
+            let mut cases = if after_confirm {
+                envelope_mutations(result.clone(), &[("tag", 32)], 8192)
+            } else {
+                envelope_mutations(challenge.clone(), &[("ns", 16)], 256)
+            };
+            if after_confirm {
+                for payload in [json!(null), json!("AB"), json!("AA=")] {
+                    let mut changed = result.clone();
+                    changed["payload_b64"] = payload;
+                    cases.push(serde_json::to_vec(&changed).unwrap());
+                }
+            }
+            cases.extend(errors.clone());
+            // Valid unauthenticated errors may select ONLY their bounded UX.
+            cases.push(br#"{"cx":"e","v":2,"code":"paused","retry_after_seconds":12}"#.to_vec());
+            cases.push(br#"{"cx":"e","v":2,"code":"refused"}"#.to_vec());
+            cases.push(br#"{"cx":"e","v":2,"code":"unsupported"}"#.to_vec());
+            // Bare legacy auth in EACH client-received compact step.
+            cases.push(br#"{"credential":"not-a-secret","protocol":1}"#.to_vec());
+            // Valid envelopes in the wrong direction/order are also fatal.
+            cases.push(
+                serde_json::to_vec(&CompactHello::new(
+                    [1; 16],
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    None,
+                ))
+                .unwrap(),
+            );
+            cases.push(serde_json::to_vec(&CompactConfirm::new([2; 32])).unwrap());
+            cases.push(
+                serde_json::to_vec(if after_confirm { &challenge } else { &result }).unwrap(),
+            );
+            for body in cases {
+                let expected_message = match classify_remote_frame(&body) {
+                    Ok(Some(CompactFrame::Error(error))) => Some(match error.code {
+                        CompactErrorCode::Paused => "compact pairing is paused; try again in 12 s",
+                        CompactErrorCode::Refused => {
+                            "the host refused the compact key; check the key and address"
+                        }
+                        CompactErrorCode::Unsupported => {
+                            "the host does not support compact pairing"
+                        }
+                    }),
+                    _ => None,
+                };
+                let listener = TcpListener::bind("127.0.0.1:0").expect("mutation bind");
+                let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().unwrap());
+                let host = std::thread::spawn(move || {
+                    let (mut tcp, _) = listener.accept().expect("mutation accept");
+                    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut tls = rustls::ServerConnection::new(server_config()).unwrap();
+                    assert!(
+                        server_complete_tls(&mut tls, &mut tcp).is_ok(),
+                        "mutation TLS failed"
+                    );
+                    let mut stream = rustls::StreamOwned::new(tls, tcp);
+                    let hello = read_frame(&mut stream).expect("mutation Hello");
+                    assert!(
+                        matches!(
+                            classify_remote_frame(&hello),
+                            Ok(Some(CompactFrame::Hello(_)))
+                        ),
+                        "mutation Hello missing"
+                    );
+                    if after_confirm {
+                        let challenge =
+                            serde_json::to_vec(&CompactChallenge::new([5; 16])).unwrap();
+                        assert!(
+                            write_frame(&mut stream, &challenge).is_ok(),
+                            "mutation Challenge failed"
+                        );
+                        let confirm = read_frame(&mut stream).expect("mutation Confirm");
+                        assert!(
+                            matches!(
+                                classify_remote_frame(&confirm),
+                                Ok(Some(CompactFrame::Confirm(_)))
+                            ),
+                            "mutation did not reach second inbound step"
+                        );
+                    }
+                    assert!(
+                        write_frame(&mut stream, &body).is_ok(),
+                        "mutation write failed"
+                    );
+                    assert!(
+                        is_terminal_close(stream.read(&mut [0])),
+                        "client replied or timed out instead of closing malformed exchange"
+                    );
+                    listener.set_nonblocking(true).unwrap();
+                    assert!(
+                        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                        "client redialed after malformed exchange"
+                    );
+                });
+                let key = CompactKey::from_bytes([17; 16]);
+                let error = if enroll {
+                    serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(2))
+                        .err()
+                } else {
+                    RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(2)).err()
+                }
+                .expect("client trusted malformed or wrong-order envelope");
+                if let Some(message) = expected_message {
+                    assert!(
+                        matches!(error, ClientError::Authentication(ref actual) if actual == message),
+                        "valid error selected unexpected UX"
+                    );
+                }
+                assert!(host.join().is_ok(), "client mutation observation failed");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_tls12_only_client_is_refused_without_a_session() {
     let _guard = test_lock();
@@ -1407,27 +1710,64 @@ fn a_tls12_only_client_is_refused_without_a_session() {
 #[test]
 fn a_malformed_error_frame_is_treated_as_a_plain_close() {
     let _guard = test_lock();
-    let (owner, _device, info) = started();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
-    let addr = listener.local_addr().expect("addr");
-    let host = std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
-        server_complete_tls(&mut conn, &mut tcp).expect("handshake");
-        let mut conn = rustls::StreamOwned::new(conn, tcp);
-        let _ = read_frame(&mut conn);
-        let bad = br#"{"cx":"e","v":1,"code":"refused","retry_after_seconds":null}"#;
-        write_frame(&mut conn, bad).expect("write");
-    });
-    let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
-    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
-        .expect_err("a null retry field is not a valid error frame");
-    assert!(
-        error.to_string().contains("compact") || error.to_string().contains("authentication"),
-        "unexpected: {error}"
-    );
-    host.join().expect("host");
-    owner.stop_sharing().expect("stop");
+    let key = CompactKey::from_bytes([17; 16]);
+    let bodies = [
+        None,
+        Some(br#"{"cx":"e","v":1,"code":"refused"}"#.to_vec()),
+        Some(br#"{"cx":"e","v":2,"code":"refused","code":"refused"}"#.to_vec()),
+        Some(
+            format!(
+                r#"{{"cx":"e","v":2,"code":"refused","extra":"{}"}}"#,
+                "x".repeat(300)
+            )
+            .into_bytes(),
+        ),
+        Some(br#"{"cx":"e","v":2,"code":"unknown"}"#.to_vec()),
+        Some(br#"{"cx":"e","v":2,"code":"refused","retry_after_seconds":null}"#.to_vec()),
+    ];
+    for enroll in [false, true] {
+        let mut plain_close = None;
+        for body in &bodies {
+            let body = body.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
+            let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().expect("addr"));
+            let host = std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().expect("accept");
+                let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
+                server_complete_tls(&mut conn, &mut tcp).expect("handshake");
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                assert!(read_frame(&mut stream).is_ok(), "hello missing");
+                if let Some(body) = body {
+                    assert!(
+                        write_frame(&mut stream, &body).is_ok(),
+                        "error write failed"
+                    );
+                }
+                stream.conn.send_close_notify();
+                assert!(stream.flush().is_ok(), "close notify failed");
+            });
+            let error = if enroll {
+                serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(3)).err()
+            } else {
+                RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(3)).err()
+            }
+            .expect("malformed error granted access");
+            assert!(
+                matches!(error, serial_nexus_client::ClientError::Authentication(_)),
+                "wrong error category"
+            );
+            let message = error.to_string();
+            if let Some(expected) = &plain_close {
+                assert!(
+                    message == *expected,
+                    "malformed error differs from EOF for the user"
+                );
+            } else {
+                plain_close = Some(message);
+            }
+            assert!(host.join().is_ok(), "error stub failed");
+        }
+    }
 }
 
 #[test]
@@ -1497,27 +1837,59 @@ fn a_v9_shaped_host_observes_v2_hello_and_no_retry_or_legacy_fallback() {
 #[test]
 fn a_legacy_only_host_gets_no_compact_fallback() {
     let _guard = test_lock();
-    let (owner, _device, info) = started();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
-    let addr = listener.local_addr().expect("addr");
-    let host = std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
-        server_complete_tls(&mut conn, &mut tcp).expect("handshake");
-        let mut conn = rustls::StreamOwned::new(conn, tcp);
-        // A legacy-only host would try RemoteAuth, fail, and close. It never
-        // sends a compact challenge and the client never retries as snx1.
-        let _ = read_frame(&mut conn);
-    });
-    let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
-    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(2))
-        .expect_err("no compact challenge");
-    assert!(
-        error.to_string().contains("authentication") || error.to_string().contains("compact"),
-        "unexpected: {error}"
-    );
-    host.join().expect("host");
-    owner.stop_sharing().expect("stop");
+    for enroll in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("legacy bind");
+        let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().expect("address"));
+        let host = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("legacy accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("legacy bound");
+            let mut tls = rustls::ServerConnection::new(server_config()).expect("legacy TLS");
+            assert!(
+                server_complete_tls(&mut tls, &mut tcp).is_ok(),
+                "legacy handshake failed"
+            );
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let body = read_frame(&mut stream).expect("legacy first frame");
+            assert!(
+                serde_json::from_slice::<serial_nexus_protocol::RemoteAuth>(&body).is_err(),
+                "client sent legacy credentials"
+            );
+            assert!(
+                matches!(
+                    classify_remote_frame(&body),
+                    Ok(Some(CompactFrame::Hello(_)))
+                ),
+                "client did not send Hello"
+            );
+            stream.conn.send_close_notify();
+            assert!(stream.flush().is_ok(), "legacy close failed");
+            assert!(
+                is_terminal_close(stream.read(&mut [0])),
+                "client retried on the same transport"
+            );
+            drop(stream);
+            // Keep the listener alive for the entire remainder of the original
+            // call budget: an automatic fallback/redial cannot hide in close.
+            listener.set_nonblocking(true).expect("legacy nonblocking");
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                assert!(
+                    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                    "client redialed legacy-only host"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let key = CompactKey::from_bytes([17; 16]);
+        let refused = if enroll {
+            serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(2)).is_err()
+        } else {
+            RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(2)).is_err()
+        };
+        assert!(refused, "legacy-only host was accepted");
+        assert!(host.join().is_ok(), "legacy-only observation failed");
+    }
 }
 
 #[test]
@@ -1531,27 +1903,41 @@ fn one_absolute_deadline_covers_the_whole_exchange() {
         let mut conn = rustls::ServerConnection::new(server_config()).expect("server");
         server_complete_tls(&mut conn, &mut tcp).expect("handshake");
         let mut conn = rustls::StreamOwned::new(conn, tcp);
-        let _ = read_frame(&mut conn);
-        // Consume most of the budget before the challenge, then stall so a
-        // per-frame timer would pass while an absolute deadline fails.
-        std::thread::sleep(Duration::from_millis(250));
+        assert!(read_frame(&mut conn).is_ok(), "deadline hello missing");
+        // Leave ample time for Confirm, but not a second complete frame budget.
+        std::thread::sleep(Duration::from_millis(600));
         let body = serde_json::to_vec(&CompactChallenge::new([4u8; 16])).unwrap();
         write_frame(&mut conn, &body).expect("challenge");
-        std::thread::sleep(Duration::from_millis(500));
+        conn.sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("Confirm bound");
+        let confirm = read_frame(&mut conn).expect("Confirm must arrive before Result stalls");
+        assert!(
+            matches!(
+                classify_remote_frame(&confirm),
+                Ok(Some(CompactFrame::Confirm(_)))
+            ),
+            "client failed before Confirm"
+        );
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            is_terminal_close(conn.read(&mut [0])),
+            "client did not close at absolute deadline"
+        );
     });
     let endpoint = RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
     let started = std::time::Instant::now();
-    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_millis(300))
+    let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_millis(1000))
         .expect_err("stalled host must time out");
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() >= Duration::from_millis(900)
+            && started.elapsed() < Duration::from_millis(1400),
         "a per-frame timer restarted after the challenge: {:?}",
         started.elapsed()
     );
     assert!(
-        format!("{error}").to_lowercase().contains("time")
-            || format!("{error}").contains("compact"),
-        "unexpected: {error}"
+        error.to_string().contains("in time"),
+        "client did not report the absolute deadline"
     );
     host.join().expect("host");
     owner.stop_sharing().expect("stop");
@@ -1734,13 +2120,14 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
     // Confirm before hello is out of order.
     let mut peer = RawPeer::connect(addr).expect("tls");
     peer.send(&CompactConfirm::new([7u8; 32])).expect("confirm");
-    match peer.recv() {
-        Ok(CompactFrame::Challenge(_) | CompactFrame::Result(_)) => {
-            panic!("a confirm before hello was accepted")
-        }
-        Ok(CompactFrame::Error(_)) | Ok(CompactFrame::Hello(_) | CompactFrame::Confirm(_)) => {}
-        Err(_) => {}
-    }
+    peer.stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("out-of-order bound");
+    assert!(
+        is_terminal_close(peer.stream.read(&mut [0])),
+        "a confirm before Hello did not close"
+    );
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
 
@@ -1787,6 +2174,16 @@ fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
     )
     .expect("the first new pairing works before old peers are dropped");
     drop(fresh);
+    for peer in &mut peers {
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("old peer bound");
+        assert!(
+            is_terminal_close(peer.stream.read(&mut [0])),
+            "Refresh left a pending socket open"
+        );
+    }
     drop(peers);
     wait_until(Duration::from_secs(5), || {
         owner.sharing_status().expect("status").pending_connections == 0
@@ -1824,13 +2221,30 @@ fn every_compact_exit_preserves_live_occupancy_and_releases_its_reservation() {
     );
     drop(second);
     idle();
-    // Enrollment success closes without acquiring a device/session slot.
+    // Keep the raw transport open: only a host-originated close satisfies this.
+    let (mut enrolled, result) = raw_exchange_keep_peer(
+        info.bind,
+        &info.compact,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        [46; 16],
+    )
+    .unwrap_or_else(|_| panic!("raw enrollment failed"));
     assert!(
-        serial_nexus_client::enroll_compact_ai(endpoint, &info.compact, Duration::from_secs(3))
-            .is_ok(),
-        "enrollment success failed"
+        matches!(result, CompactFrame::Result(_)),
+        "enrollment result missing"
+    );
+    enrolled
+        .stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("enrollment close bound");
+    assert!(
+        is_terminal_close(enrolled.stream.read(&mut [0])),
+        "host did not close enrollment transport"
     );
     idle();
+    drop(enrolled);
     for (role, purpose) in [
         (CompactRole::Human, CompactPurpose::Enroll),
         (CompactRole::Ai, CompactPurpose::Session),
@@ -1973,6 +2387,101 @@ fn every_compact_exit_preserves_live_occupancy_and_releases_its_reservation() {
 }
 
 #[test]
+fn both_authenticated_paths_close_compact_hybrids_but_keep_legacy_request_leniency() {
+    use serde_json::json;
+    use serial_nexus_protocol::{
+        RemoteAuth, RemoteAuthResult, ResponseData, ServerMessage, SHARE_PROTOCOL_VERSION,
+    };
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let auth = RemoteAuth {
+        credential: info.human.credential.clone(),
+        client: None,
+        protocol: SHARE_PROTOCOL_VERSION,
+    };
+    let bare_auth = serde_json::to_vec(&auth).expect("auth encoding");
+    let mut cases = vec![bare_auth.clone()];
+    for cx in [
+        json!("h"),
+        json!("c"),
+        json!("p"),
+        json!("r"),
+        json!("e"),
+        json!(null),
+        json!(7),
+    ] {
+        cases.push(
+            serde_json::to_vec(&json!({"id":8,"method":"ping","cx":cx,"v":2,"code":"refused"}))
+                .unwrap(),
+        );
+    }
+    for legacy in [false, true] {
+        for body in &cases {
+            let mut peer = if legacy {
+                let mut peer = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("legacy TLS"));
+                assert!(
+                    write_frame(&mut peer.stream, &bare_auth).is_ok(),
+                    "legacy auth write failed"
+                );
+                let result = read_frame(&mut peer.stream).expect("legacy result");
+                assert!(
+                    serde_json::from_slice::<RemoteAuthResult>(&result).is_ok(),
+                    "legacy auth did not succeed"
+                );
+                peer
+            } else {
+                let (peer, result) = raw_exchange_keep_peer(
+                    info.bind,
+                    &info.compact,
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    [32; 16],
+                )
+                .unwrap_or_else(|_| panic!("compact auth failed"));
+                assert!(
+                    matches!(result, CompactFrame::Result(_)),
+                    "compact result missing"
+                );
+                peer
+            };
+            peer.stream
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // Same extra auth fields without cx remain a Ping, on BOTH paths.
+            let mut hybrid = serde_json::to_value(&auth).unwrap();
+            hybrid["id"] = json!(7);
+            hybrid["method"] = json!("ping");
+            peer.send(&hybrid).expect("legacy request hybrid write");
+            assert!(
+                matches!(
+                    response_for(&mut peer, 7),
+                    ServerMessage::Response {
+                        result: ResponseData::Pong,
+                        ..
+                    }
+                ),
+                "legacy request leniency changed"
+            );
+            assert!(
+                write_frame(&mut peer.stream, body).is_ok(),
+                "postauth stimulus failed"
+            );
+            assert!(
+                is_terminal_close(peer.stream.read(&mut [0])),
+                "postauth peer remained open or timed out"
+            );
+            wait_until(Duration::from_secs(2), || {
+                owner
+                    .sharing_status()
+                    .is_ok_and(|s| s.remote_clients == 0 && s.pending_connections == 0)
+            });
+        }
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
     let _guard = test_lock();
     let (owner, _device, info) = started();
@@ -2000,7 +2509,7 @@ fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("read timeout");
     let mut byte = [0u8; 1];
-    let closed = matches!(peer.stream.read(&mut byte), Ok(0) | Err(_));
+    let closed = is_terminal_close(peer.stream.read(&mut byte));
     assert!(
         closed,
         "the host did not close after a post-auth compact frame"
