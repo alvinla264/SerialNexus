@@ -164,7 +164,60 @@ fn activate_share_button(tui: &mut TuiSession, needle: &str) {
 
 /// Open the Share page from the sidebar and press its explicit Start button.
 /// A dirty draft asks for one more confirmation, which this helper accepts.
-/// Switch the Share page from the compact default to the Long `snx1` keys.
+/// Assert one *current emulator frame*, not fragments from different redraws.
+/// Crop away the sidebar before unwrapping the pane's warning text.
+fn assert_compact_warning_frame(tui: &TuiSession, key: &str, control: Option<&str>) {
+    let frame = tui.text();
+    let warning_row = frame
+        .lines()
+        .find(|line| line.contains("One sharing key:"))
+        .expect("same frame must contain the combined-access warning");
+    let column = warning_row[..warning_row.find("One sharing key:").expect("warning")]
+        .chars()
+        .count();
+    let pane = frame
+        .lines()
+        .map(|line| {
+            line.chars()
+                .skip(column)
+                .filter(|ch| *ch != '│')
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The production wrapper may split *inside* a word; compare all text and
+    // punctuation while ignoring only layout whitespace at those wraps.
+    let pane: String = pane.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut previous = 0;
+    for warning in [
+        "One sharing key: a Human client can connect, and an AI peer can enroll.",
+        "Anyone who has it can do both and can pretend to be this host.",
+        "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
+    ] {
+        let warning: String = warning.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let position = pane.find(&warning).expect("complete mandatory warning must be in the same frame");
+        assert!(position >= previous, "warning facts must appear in grant order");
+        previous = position + warning.len();
+    }
+    let key_position = pane
+        .find(key)
+        .expect("complete key must be in the same frame");
+    assert!(
+        key_position >= previous,
+        "all warning facts must precede the key in the same frame"
+    );
+    if let Some(control) = control {
+        let control: String = control.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let control_position = pane
+            .find(&control)
+            .expect("key control must be in the same frame");
+        assert!(
+            control_position > key_position,
+            "warning and key precede enabled control"
+        );
+    }
+}
+
 fn choose_long_keys(tui: &mut TuiSession) {
     activate_share_button(tui, "[ Format: Compact");
     tui.wait_for_text("[ Format: Long");
@@ -812,13 +865,16 @@ fn an_ordinary_notice_clears_itself_in_the_real_terminal() {
 /// offers the Long format, and Refresh asks first, then rotates.
 #[test]
 fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation() {
+    let port_reservation = TcpListener::bind("127.0.0.1:0").expect("reserve test endpoint");
+    let bind = port_reservation.local_addr().expect("test endpoint");
     let fixture = Fixture::new();
     let path = fixture.device.path.clone();
     let mut tui = fixture.tui();
     tui.wait_for_text(&path);
     open_settings(&mut tui);
     check_device(&mut tui, &path);
-    set_port_zero(&mut tui);
+    set_port(&mut tui, bind.port());
+    drop(port_reservation);
     tui.send(KEY_CTRL_S);
     tui.wait_for_text("settings saved");
     tui.send(KEY_CTRL_BRACKET);
@@ -860,10 +916,58 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
             .all(|b| b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(&b)),
         "the sharing key uses the base58 alphabet"
     );
+    tui.wait_for_text("copy requested for the sharing key");
+    assert_compact_warning_frame(&tui, &compact, Some("[ Copy sharing key ]"));
+    assert!(
+        !tui.text().contains("copy requested for the human")
+            && !tui.text().contains("copy requested for the AI"),
+        "compact Copy notice must not claim capability separation"
+    );
+    // Verify the copied bytes against the live authoritative session, not
+    // merely their alphabet/length or another UI copy.
+    let accepted = serial_nexus_client::RemoteClient::connect_compact(
+        serial_nexus_client::RemoteEndpoint::from_socket_addr(bind),
+        &serial_nexus_protocol::CompactKey::decode(&compact).expect("copied key"),
+        Duration::from_secs(5),
+    )
+    .expect("copied bytes authenticate the live session");
+    assert!(
+        accepted.role() == serial_nexus_protocol::PairingRole::Human,
+        "authoritative session accepts exact Copy bytes"
+    );
+    // The Show fallback must contain the *same exact* complete key, with all
+    // warning facts before it in one current frame.
+    activate_share_button(&mut tui, "[ Show sharing key ]");
+    tui.wait_for_text("select the whole line");
+    assert_compact_warning_frame(&tui, &compact, None);
+    tui.resize(24, 80);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_compact_warning_frame(&tui, &compact, None);
+    tui.resize(ROWS, COLS);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_compact_warning_frame(&tui, &compact, None);
+    tui.send_text("x");
+    tui.wait_for_text("focus: share");
     // The Advanced fields do not replace the combined-access warning.
     activate_share_button(&mut tui, "[ Older host fields ]");
     tui.wait_for_text("Older host fields");
     tui.wait_for_text("One sharing key: a Human client can connect");
+    assert_compact_warning_frame(&tui, &compact, Some("[ Copy sharing key ]"));
+    // Esc and the normal dismissal key cannot remove the panel warning.
+    tui.send_text("x");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_compact_warning_frame(&tui, &compact, Some("[ Copy sharing key ]"));
+    tui.send(KEY_ESC);
+    tui.wait_until("Esc to leave Share without dismissing its grant", |text| {
+        !text.contains("focus: share")
+    });
+    if !tui.text().contains("focus: sidebar") {
+        tui.send(KEY_CTRL_BRACKET);
+    }
+    tui.wait_for_text("focus: sidebar");
+    tui.send_text("s");
+    tui.wait_for_text("focus: share");
+    assert_compact_warning_frame(&tui, &compact, Some("[ Copy sharing key ]"));
     activate_share_button(&mut tui, "[ Hide older host fields ]");
     tui.wait_for_text("One sharing key: a Human client can connect");
 
@@ -875,6 +979,7 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     tui.wait_for_text("MCP/AI key");
     activate_share_button(&mut tui, "[ Format: Long");
     tui.wait_for_text("[ Format: Compact");
+    assert_compact_warning_frame(&tui, &compact, Some("[ Copy sharing key ]"));
 
     // Refresh is a separate button with a clear confirmation; Esc cancels
     // without rotating the key.

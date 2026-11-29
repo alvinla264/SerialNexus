@@ -21,10 +21,13 @@ and files in a private temporary directory. Inside the host container:
   the sidebar's Share button), and the pairing keys are taken from the OSC 52
   **copy requests the terminal itself emits**, never from a private back door.
 
-The client container runs the production `RemoteClient` adapter for the Human
-session and the real `serial-nexus-mcp` binary for the AI role after the
-production AI enrollment with the same compact key, through the real client terminal's gateway
-and a private pairing file. One compact sharing key deliberately serves both.
+The client container drives the production receiving terminal's **Connect**
+and **MCP pairing** forms with the same compact key copied by the host's OSC 52
+surface. Queued Enter cannot save enrollment; the complete Add/Replace endpoint
+confirmation needs a distinct Ctrl+S, and an undersized pane refuses it. The
+real `serial-nexus-mcp` binary then uses the terminal-written owner-only peer
+file through that terminal's gateway. Additional raw production-adapter and
+TLS peers exercise the wire boundaries; they do not replace the form checks.
 
 The compact checks run first; the numbered list below is a descriptive
 long-path checklist, not the gate's `PASS N` numbering. The gate exits non-zero
@@ -323,9 +326,21 @@ containers:
 - the combined-access warning text is present in the host transcript and
   names both capabilities, host impersonation and the long-AI-credential
   lifetime (the PTY tests assert the same-frame layout);
-- the same compact key opens a real Human session;
-- the same compact key performs AI enrollment and returns exactly the session's
-  normal long AI credential and host pin (which the real MCP server then uses);
+- the same compact key opens a real Human session through the receiving
+  terminal's Connect form;
+- that key performs AI enrollment through the receiving MCP pairing form,
+  with no peer file before distinct save consent, exact owner-only persistence
+  of the normal long AI credential and host trust, and the real MCP reconnect;
+- the full framing corpus runs against the live listener, including escaped
+  duplicate keys, null/missing/wrong-type fields, bounds, malformed/order/hybrid
+  frames, and both authenticated paths; a timeout never counts as EOF;
+- a TLS-terminating relay forwards the actual challenge but cannot forward a
+  valid compact proof across the different TLS exporters;
+- identical confirms with both nonces pinned fail on a second TLS connection;
+  the same replay succeeds only in the separately built no-exporter control;
+- endpoint handover preserves the compact key and live cooldown, rotates Long
+  credentials and TLS, and disconnects old Human and AI clients; old Long
+  credentials fail even with current endpoint trust;
 - a wrong compact key is refused without echoing the key;
 - five wrong compact proofs return `paused`; long pairing and an existing long
   session still work during the pause; a real 61-second wait then shows the
@@ -338,8 +353,13 @@ containers:
 
 The announcement carries both long keys privately (mode 0600); the compact key
 is transferred over a one-shot private Unix socket and is never written to a
-state file. No key format ever appears in a container log. The gate covers a
-second enrollment, real 60-second lazy expiry and both forbidden capability
-hellos. It does not yet cover a TLS-terminating relay, endpoint handover or the
-full framing parser corpus in two separate containers; those remain core/
-protocol evidence. The board gate covers hardware; there is no physical LAN.
+state file. No key format ever appears in a container log. The nonce-pinning
+and no-exporter arms use the separately named
+`serial-nexus-core-replay-fixture`, built with the nondefault `test-hooks`
+feature. Ordinary gate arms use the featureless production core; distributed
+builds must never enable these fault-injection hooks. The fixture is acceptance
+test material, not a runtime setting or a supported connection mode.
+
+The gate covers a second enrollment, real 60-second lazy expiry and both
+forbidden capability hellos. It proves container networking, not a physical
+LAN or real USB hardware; those remain the coordinator's board gate.

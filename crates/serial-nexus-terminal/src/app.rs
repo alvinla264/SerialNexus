@@ -2190,43 +2190,7 @@ impl App {
                 let remote_client =
                     RemoteClient::connect_compact(endpoint, &compact, Duration::from_secs(5))
                         .map_err(|error| format!("not connected: {error}"))?;
-                let label = format!("Remote {endpoint}");
-                if let Some(existing_id) = self
-                    .remotes
-                    .iter()
-                    .find(|link| link.endpoint == endpoint)
-                    .map(|link| link.id)
-                {
-                    // Re-pairing a compact endpoint replaces its live link
-                    // instead of consuming another host slot.
-                    self.state.remove_endpoint(existing_id);
-                    let (events, critical_event_overflow) =
-                        remote_client.subscribe_bounded_with_overflow(1024);
-                    let link = self
-                        .remotes
-                        .iter_mut()
-                        .find(|link| link.id == existing_id)
-                        .expect("existing endpoint link");
-                    let old_client = std::mem::replace(&mut link.client, remote_client);
-                    link.events = events;
-                    link.critical_event_overflow = critical_event_overflow;
-                    link.expected_closes.clear();
-                    drop(old_client);
-                    return Ok((existing_id, label));
-                }
-                let id = EndpointId(self.next_endpoint);
-                self.next_endpoint += 1;
-                let (events, critical_event_overflow) =
-                    remote_client.subscribe_bounded_with_overflow(1024);
-                self.remotes.push(RemoteLink {
-                    id,
-                    endpoint,
-                    client: remote_client,
-                    events,
-                    critical_event_overflow,
-                    expected_closes: HashSet::new(),
-                });
-                return Ok((id, label));
+                return Ok(self.install_remote(endpoint, remote_client));
             }
         }
         let (paired, secret) = match form.mode {
@@ -2294,28 +2258,33 @@ impl App {
             Duration::from_secs(5),
         )
         .map_err(|error| format!("not connected: {error}"))?;
-        if let Some(existing_id) = existing_id {
-            if self.remotes.iter().any(|link| link.id == existing_id) {
-                self.state.remove_endpoint(existing_id);
-                let (events, critical_event_overflow) =
-                    remote_client.subscribe_bounded_with_overflow(1024);
-                let link = self
-                    .remotes
-                    .iter_mut()
-                    .find(|link| link.id == existing_id)
-                    .expect("existing endpoint link");
-                let old_client = std::mem::replace(&mut link.client, remote_client);
-                link.events = events;
-                link.critical_event_overflow = critical_event_overflow;
-                link.expected_closes.clear();
-                drop(old_client);
-                return Ok((existing_id, format!("Remote {endpoint}")));
-            }
+        Ok(self.install_remote(endpoint, remote_client))
+    }
+
+    /// Publish an already-authenticated link. Credential verification remains
+    /// format-specific; endpoint replacement and event ownership do not.
+    fn install_remote(
+        &mut self,
+        endpoint: RemoteEndpoint,
+        remote_client: RemoteClient,
+    ) -> (EndpointId, String) {
+        let label = format!("Remote {endpoint}");
+        let (events, critical_event_overflow) = remote_client.subscribe_bounded_with_overflow(1024);
+        if let Some(link) = self
+            .remotes
+            .iter_mut()
+            .find(|link| link.endpoint == endpoint)
+        {
+            self.state.remove_endpoint(link.id);
+            let old_client = std::mem::replace(&mut link.client, remote_client);
+            link.events = events;
+            link.critical_event_overflow = critical_event_overflow;
+            link.expected_closes.clear();
+            drop(old_client);
+            return (link.id, label);
         }
         let id = EndpointId(self.next_endpoint);
         self.next_endpoint += 1;
-        let label = format!("Remote {}", paired.address);
-        let (events, critical_event_overflow) = remote_client.subscribe_bounded_with_overflow(1024);
         self.remotes.push(RemoteLink {
             id,
             endpoint,
@@ -2324,7 +2293,7 @@ impl App {
             critical_event_overflow,
             expected_closes: HashSet::new(),
         });
-        Ok((id, label))
+        (id, label)
     }
 
     fn remote_client(&self, endpoint: EndpointId) -> Option<&RemoteClient> {

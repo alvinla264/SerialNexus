@@ -1,5 +1,5 @@
-//! The normal pairing experience against real cores: one copy-and-paste key
-//! for a human terminal, one for MCP/AI, strict role and host checks, rotation,
+//! The normal pairing experience against real cores: one compact key for
+//! Human Connect and AI enrollment, distinct Long roles, host checks, rotation,
 //! and the safe save of the owner-only MCP pairing file.
 //!
 //! Nothing here writes a secret to the settings file, a log or a device, and a
@@ -644,6 +644,527 @@ fn an_add_raced_by_an_existing_endpoint_needs_new_replace_consent() {
         "approved replacement must store the verified AI credential"
     );
     terminal.app.shutdown();
+}
+
+/// A real TCP forward, not a rewritten PairedHost fixture. Both the form's
+/// enrollment and the saved legacy reconnect must traverse it.
+fn forward_to(
+    host: std::net::SocketAddr,
+    ip: Ipv4Addr,
+    connections: usize,
+) -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind((ip, 0)).expect("forward bind");
+    let entered = listener.local_addr().expect("forward address");
+    std::thread::spawn(move || {
+        for _ in 0..connections {
+            let Ok((mut downstream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut upstream) = std::net::TcpStream::connect(host) else {
+                return;
+            };
+            let mut read = downstream.try_clone().expect("forward read");
+            let mut write = upstream.try_clone().expect("forward write");
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut read, &mut write);
+                let _ = write.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut upstream, &mut downstream);
+                let _ = downstream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    entered
+}
+
+#[test]
+fn compact_form_forward_saves_entered_port_and_reconnects_but_refuses_a_different_ip() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    let entered = forward_to(host.info.bind, Ipv4Addr::LOCALHOST, 2);
+    assert!(
+        entered.port() != host.info.bind.port(),
+        "a different port is exercised"
+    );
+    terminal.fill_mcp(
+        &entered.ip().to_string(),
+        entered.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    let form = terminal.app.state.mcp_pair.as_ref().expect("review");
+    assert!(
+        form.enrollment.is_some() && form.confirm_replace,
+        "verified enrollment needs consent"
+    );
+    assert!(!terminal.peers.exists(), "enrollment must not save");
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(terminal.app.state.mcp_pair.is_none(), "approved form saves");
+    let peers = serial_nexus_client::Peers::load(&terminal.peers).expect("load");
+    let endpoint = serial_nexus_client::RemoteEndpoint::from_socket_addr(entered);
+    let saved = peers.find(&endpoint).expect("entered endpoint saved");
+    assert!(
+        saved.paired.address == entered,
+        "saved dial address is the entered endpoint"
+    );
+    assert!(
+        saved.paired.host_name == host.info.host.host_name,
+        "TLS name stays authenticated"
+    );
+    assert!(
+        saved.paired.ca_cert_der_b64 == host.info.host.ca_cert_der_b64,
+        "CA stays authenticated"
+    );
+    assert!(
+        saved.paired.host_cert_fingerprint_sha256 == host.info.host.host_cert_fingerprint_sha256,
+        "pin stays authenticated"
+    );
+    assert!(
+        saved.secret.credential == host.info.ai.credential,
+        "verified AI credential saved"
+    );
+    let metadata = std::fs::metadata(&terminal.peers).expect("metadata");
+    use std::os::unix::fs::MetadataExt;
+    assert!(
+        metadata.permissions().mode() & 0o777 == 0o600,
+        "private file mode"
+    );
+    assert!(
+        metadata.uid() == nix::unistd::getuid().as_raw(),
+        "private file owner"
+    );
+    let client = serial_nexus_client::RemoteClient::connect_to(
+        endpoint,
+        &saved.paired,
+        &saved.secret,
+        Some("form-forward".into()),
+        Duration::from_secs(5),
+    )
+    .expect("real legacy reconnect through entered port");
+    assert!(
+        client.role() == PairingRole::Ai,
+        "saved credential grants AI role"
+    );
+    assert!(
+        client
+            .list_devices()
+            .expect("list")
+            .devices
+            .iter()
+            .any(|entry| entry.path == device.path),
+        "reconnected peer sees checked device"
+    );
+    let before = std::fs::read(&terminal.peers).expect("existing file");
+    let different = forward_to(host.info.bind, Ipv4Addr::new(127, 0, 0, 2), 1);
+    terminal.fill_mcp(
+        &different.ip().to_string(),
+        different.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    let form = terminal.app.state.mcp_pair.as_ref().expect("refused form");
+    assert!(
+        !form.confirm_replace && form.enrollment.is_none(),
+        "different IP is refused before review"
+    );
+    assert!(
+        terminal.mcp_error().contains("different address"),
+        "different IP refusal is explicit"
+    );
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "different IP leaves file byte-exact"
+    );
+    assert_no_secret_in(&terminal.mcp_error(), &host.info);
+    terminal.app.shutdown();
+}
+
+/// The scan's inputs and captures are never formatted in assertion diagnostics.
+fn channel_is_clean(bytes: &[u8], secrets: &[String]) -> bool {
+    secrets.iter().all(|secret| {
+        !secret.is_empty()
+            && !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+    })
+}
+
+#[test]
+fn output_scan_detects_each_forbidden_value_without_printing_it() {
+    let values: Vec<String> = (0..5)
+        .map(|_| {
+            serial_nexus_protocol::CompactKey::generate()
+                .expect("key")
+                .encode()
+        })
+        .collect();
+    for value in &values {
+        assert!(
+            !channel_is_clean(value.as_bytes(), &values),
+            "scan must reject every forbidden value, including payload encodings"
+        );
+    }
+    assert!(
+        channel_is_clean(b"ordinary diagnostic", &values),
+        "clean diagnostic accepted"
+    );
+}
+
+/// Run the whole session in a subprocess so real core/test stderr, stdout and
+/// a Rust crash report are observable without redirecting the parallel test
+/// runner's file descriptors. Secrets cross only a private Unix stream, never
+/// arguments, environment values, a proof file, stdout or stderr.
+#[test]
+fn both_terminal_forms_full_session_forbidden_output_channels() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    let directory = TempDir::new().expect("capture directory");
+    let socket = directory.path().join("capture.sock");
+    let listener = UnixListener::bind(&socket).expect("private capture socket");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("private socket mode");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let child = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "full_session_output_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("SER26_CAPTURE_SOCKET", &socket)
+        .env("RUST_BACKTRACE", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("session subprocess");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        if let Ok((stream, _)) = listener.accept() {
+            break stream;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session must supply in-memory scan values"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("capture timeout");
+    let mut bytes = Vec::new();
+    stream
+        .read_to_end(&mut bytes)
+        .expect("private in-memory values");
+    let secrets: Vec<String> = serde_json::from_slice(&bytes).expect("scan values");
+    assert!(
+        secrets.len() == 5,
+        "compact, both credentials, raw and encoded enrollment payload required"
+    );
+    let output = child.wait_with_output().expect("session output");
+    assert!(
+        !output.status.success(),
+        "intentional crash-report control must fail the worker"
+    );
+    assert!(
+        !output
+            .stderr
+            .windows(b"forbidden value in actual notices".len())
+            .any(|window| window == b"forbidden value in actual notices"),
+        "worker scan detected a forbidden value in actual production notices"
+    );
+    for stage in [
+        "SER26 stage serial",
+        "SER26 stage PTY connect",
+        "SER26 stage PTY enroll",
+        "SER26 stage PTY error",
+        "SER26 stage PTY quit",
+        "SER26 stage scans",
+    ] {
+        assert!(
+            output
+                .stderr
+                .windows(stage.len())
+                .any(|window| window == stage.as_bytes()),
+            "worker did not reach fixed stage: {stage}"
+        );
+    }
+    assert!(
+        output
+            .stderr
+            .windows(b"SER26 intentional crash-report control".len())
+            .any(|window| window == b"SER26 intentional crash-report control"),
+        "worker must reach the deliberate crash after all session assertions"
+    );
+    assert!(
+        channel_is_clean(&output.stdout, &secrets),
+        "forbidden value in test/subprocess stdout"
+    );
+    let crash_start = output
+        .stderr
+        .windows(b"SER26 intentional crash-report control".len())
+        .position(|window| window == b"SER26 intentional crash-report control")
+        .expect("crash-report boundary");
+    assert!(
+        channel_is_clean(&output.stderr[..crash_start], &secrets),
+        "forbidden value in actual process/core log stderr"
+    );
+    assert!(
+        channel_is_clean(&output.stderr[crash_start..], &secrets),
+        "forbidden value in actual crash-report stderr"
+    );
+    // Prove sensitivity for each actual session value on each captured stream;
+    // poison only a disposable in-memory copy, never the real output.
+    for channel in [&output.stdout, &output.stderr] {
+        for secret in &secrets {
+            let mut poisoned = channel.clone();
+            poisoned.extend_from_slice(secret.as_bytes());
+            assert!(
+                !channel_is_clean(&poisoned, &secrets),
+                "per-channel negative control must detect every forbidden value"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "invoked by the channel-capture parent, never run directly"]
+fn full_session_output_worker() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use support::tui::{TuiSession, KEY_ENTER, KEY_ESC, KEY_TAB};
+    let Some(capture) = std::env::var_os("SER26_CAPTURE_SOCKET") else {
+        return;
+    };
+    let mut stream = UnixStream::connect(capture).expect("private capture stream");
+    let mut device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    let compact = host.info.compact.encode();
+    let address = address_of(&host.info);
+    let port = host.info.bind.port();
+    let mut notices = Vec::new();
+    let mut errors = Vec::new();
+
+    // Both real production app forms use one live owner's session and one key.
+    terminal.open_connect();
+    terminal.fill_connect(&address, port, &compact);
+    terminal.app.submit_connect();
+    assert!(
+        terminal.app.state.connect.is_none(),
+        "compact Human Connect succeeds"
+    );
+    assert!(
+        terminal.app.state.remote_labels.len() == 1,
+        "Human endpoint installed"
+    );
+    notices.push(format!("{:?}", terminal.app.state.notice));
+    terminal.fill_mcp(&address, port, &compact);
+    terminal.app.submit_mcp_pair();
+    let form = terminal
+        .app
+        .state
+        .mcp_pair
+        .as_ref()
+        .expect("enrollment review");
+    let enrolled = form
+        .enrollment
+        .as_ref()
+        .expect("verified form candidate")
+        .clone();
+    let payload = serde_json::to_vec(&enrolled).expect("verified payload encoding");
+    let secrets = vec![
+        compact.clone(),
+        host.info.human.credential.clone(),
+        host.info.ai.credential.clone(),
+        String::from_utf8(payload.clone()).expect("JSON payload"),
+        serial_nexus_protocol::encode_bytes(&payload),
+    ];
+    stream
+        .write_all(&serde_json::to_vec(&secrets).expect("scan values"))
+        .expect("private scan values");
+    drop(stream);
+    errors.push(form.error.clone().expect("review text"));
+    let mut debug = format!(
+        "{:?} {:?} {:?}",
+        host.info, enrolled, terminal.app.state.notice
+    );
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        terminal.app.state.mcp_pair.is_none(),
+        "approved enrollment saves"
+    );
+    notices.push(format!("{:?}", terminal.app.state.notice));
+    let metadata = std::fs::metadata(&terminal.peers).expect("peer metadata");
+    use std::os::unix::fs::MetadataExt;
+    assert!(
+        metadata.mode() & 0o777 == 0o600 && metadata.uid() == nix::unistd::getuid().as_raw(),
+        "approved save is owner-only"
+    );
+    let file = std::fs::read_to_string(&terminal.peers).expect("peer file");
+    assert!(
+        !file.contains(&compact)
+            && !file.contains(&host.info.human.credential)
+            && !file.contains(&secrets[3])
+            && !file.contains(&secrets[4])
+            && file.contains(&host.info.ai.credential),
+        "only approved long AI credential is persisted"
+    );
+
+    // Actual serial traffic makes this a non-vacuous device-output capture.
+    terminal.app.refresh_devices();
+    let endpoint = *terminal
+        .app
+        .state
+        .remote_labels
+        .keys()
+        .next()
+        .expect("remote endpoint");
+    let id = terminal
+        .app
+        .open_endpoint(endpoint, &device.path, Some(115200))
+        .expect("open checked device");
+    terminal.app.state.show_device(id);
+    terminal
+        .app
+        .write_shown(b"serial-output-control\n", Key::Enter);
+    let mut device_output = device.read_n(b"serial-output-control\n".len(), Duration::from_secs(5));
+    device_output.extend(device.try_read());
+    assert!(
+        device_output.starts_with(b"serial-output-control\n"),
+        "serial capture observes real writes"
+    );
+
+    // Exercise both keyboard-driven production terminal forms too, against
+    // exactly the same session. Input is masked, so their entire transcript
+    // (not just selected Debug strings) is a forbidden output channel.
+    eprintln!("SER26 stage serial");
+    let xdg = TempDir::new().expect("PTY home");
+    let (_pty_core, pty_socket) =
+        start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut tui = TuiSession::spawn_capturing_stderr(&pty_socket, xdg.path(), 40, 120);
+    tui.wait_for_text("focus: sidebar");
+    tui.send_text("c");
+    tui.wait_until("Connect capability and action in one frame", |text| {
+        text.contains("Connect · Human session with sharing key")
+            && text.contains("Enter connects")
+            && !text.contains("compact human key")
+            && !text.contains("compact AI key")
+    });
+    tui.send_text(&address);
+    tui.send(KEY_TAB);
+    tui.send_text(&port.to_string());
+    tui.send(KEY_TAB);
+    tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    tui.send(KEY_ENTER);
+    tui.wait_for_text("connected to");
+    eprintln!("SER26 stage PTY connect");
+    tui.send_text("m");
+    tui.wait_until(
+        "MCP enrollment and later save wording in one frame",
+        |text| {
+            text.contains("Configure MCP pairing · pair with the host, then save")
+                && text.contains("Enter pairs and reviews")
+                && text.contains("Ctrl+S confirms save")
+                && !text.contains("compact AI key")
+                && !text.contains("compact human key")
+        },
+    );
+    tui.send_text(&address);
+    tui.send(KEY_TAB);
+    tui.send_text(&port.to_string());
+    tui.send(KEY_TAB);
+    tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    tui.send(KEY_ENTER);
+    tui.wait_for_text("Save this MCP/AI pairing");
+    tui.send(b"\x13");
+    tui.wait_for_text("MCP pairing saved");
+    eprintln!("SER26 stage PTY enroll");
+    // An actual failed enrollment produces a real form error in both captures.
+    tui.send_text("m");
+    tui.wait_for_text("Configure MCP pairing");
+    tui.send_text(&address);
+    tui.send(KEY_TAB);
+    tui.send_text(&port.to_string());
+    tui.send(KEY_TAB);
+    let wrong = serial_nexus_protocol::CompactKey::generate()
+        .expect("wrong key")
+        .encode();
+    tui.send(format!("\x1b[200~{wrong}\x1b[201~").as_bytes());
+    tui.send(KEY_ENTER);
+    tui.wait_for_text("not paired");
+    tui.send(KEY_ESC);
+    tui.wait_for_text("focus: sidebar");
+    eprintln!("SER26 stage PTY error");
+    let (pty, process_stderr) = tui.quit_capturing_channels();
+    eprintln!("SER26 stage PTY quit");
+    terminal.open_connect();
+    terminal.fill_connect(&address, port, &wrong);
+    terminal.app.submit_connect();
+    errors.push(terminal.form_error());
+    terminal.fill_mcp(&address, port, &wrong);
+    terminal.app.submit_mcp_pair();
+    errors.push(terminal.mcp_error());
+    debug.push_str(&format!(" {:?}", terminal.app.state.notice));
+    terminal.app.shutdown();
+    host.owner.stop_sharing().expect("stop session");
+    assert!(
+        channel_is_clean(notices.join("\n").as_bytes(), &secrets),
+        "forbidden value in actual notices"
+    );
+    assert!(
+        channel_is_clean(debug.as_bytes(), &secrets),
+        "forbidden value in actual Debug rendering"
+    );
+    assert!(
+        channel_is_clean(errors.join("\n").as_bytes(), &secrets),
+        "forbidden value in actual errors/review messages"
+    );
+    assert!(
+        channel_is_clean(&device_output, &secrets),
+        "forbidden value in actual serial-device output"
+    );
+    assert!(
+        channel_is_clean(&pty, &secrets),
+        "forbidden value in full production terminal/test PTY capture"
+    );
+    assert!(
+        channel_is_clean(&process_stderr, &secrets),
+        "forbidden value in production terminal process stderr"
+    );
+    // Each forbidden channel gets a real-value poison control in memory.
+    // These copies never enter a log or subprocess argument, even on failure.
+    let notice_output = notices.join("\n");
+    let error_output = errors.join("\n");
+    for channel in [
+        notice_output.as_bytes(),
+        debug.as_bytes(),
+        error_output.as_bytes(),
+        device_output.as_slice(),
+        pty.as_slice(),
+        process_stderr.as_slice(),
+    ] {
+        for secret in &secrets {
+            let mut poisoned = channel.to_vec();
+            poisoned.extend_from_slice(secret.as_bytes());
+            assert!(
+                !channel_is_clean(&poisoned, &secrets),
+                "actual-channel poison control must detect every forbidden value"
+            );
+        }
+    }
+    eprintln!("SER26 stage scans");
+    // Real panic hook and test-harness failure reporting, captured by parent.
+    // Deliberately render the secret-bearing types through their Debug impls.
+    panic!(
+        "SER26 intentional crash-report control: {:?} {:?}",
+        host.info, enrolled
+    );
 }
 
 #[test]
