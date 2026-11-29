@@ -951,7 +951,7 @@ fn an_unknown_handover_token_is_refused_and_keeps_sharing() {
 }
 
 #[test]
-fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
+fn a_legitimate_enrollment_from_before_stop_is_refused_by_the_new_live_session() {
     let (_core, owner, device, info) = started();
     let enrolled = serial_nexus_client::enroll_compact_ai(
         endpoint(&info),
@@ -964,18 +964,20 @@ fn a_rogue_enrollment_from_before_a_stop_and_restart_still_fails() {
         .start_sharing(localhost_bind(), vec![device.path.clone()])
         .expect("restart");
     assert!(
-        RemoteClient::connect(
-            &enrolled.host,
+        matches!(RemoteClient::connect_to(
+            endpoint(&restarted),
+            &restarted.host,
             &enrolled.secret,
-            Some("rogue".into()),
+            Some("old-enrollment".into()),
             Duration::from_secs(3)
-        )
-        .is_err(),
+        ), Err(serial_nexus_client::ClientError::Authentication(message))
+            if message == "the host closed the connection during authentication"),
         "a credential from before the restart must not connect"
     );
     assert!(
-        connect_compact(&info, &info.compact).is_err(),
-        "the old compact key is dead"
+        connect_compact(&restarted, &info.compact)
+            .is_err_and(|message| message.contains("refused") && !message.contains("paused")),
+        "the live new listener must refuse the old compact key"
     );
     let fresh = connect_compact(&restarted, &restarted.compact).expect("new session key");
     drop(fresh);

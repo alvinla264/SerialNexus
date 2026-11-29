@@ -1,10 +1,10 @@
 //! Session TLS material for LAN sharing.
 //!
 //! Each sharing session gets a fresh certificate authority and a leaf
-//! certificate for the one bind address. The owner pairs a remote client with
-//! the CA certificate and the leaf's SHA-256 fingerprint; the remote client
-//! trusts only that CA and additionally pins that fingerprint, so a different
-//! certificate is never accepted silently.
+//! certificate for the one bind address. Long pairing supplies the CA and
+//! leaf's SHA-256 fingerprint; the Long remote client trusts only that CA and
+//! additionally pins that fingerprint. Compact pairing instead authenticates
+//! the host through its exporter-bound proof.
 //!
 //! Crypto comes from `rustls` with its `ring` provider and `rcgen` for
 //! certificate construction; neither is reimplemented here.
@@ -28,6 +28,8 @@ pub struct SessionTls {
 
 /// Build the session's CA, host certificate and server configuration.
 pub fn build(session_id: &str, address: IpAddr) -> Result<SessionTls, String> {
+    #[cfg(feature = "test-hooks")]
+    super::refresh_test_hooks::check_fault(super::refresh_test_hooks::Material::Ca)?;
     let ca_key = KeyPair::generate().map_err(|error| error.to_string())?;
     let mut ca_params = CertificateParams::new(Vec::new()).map_err(|error| error.to_string())?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -44,6 +46,8 @@ pub fn build(session_id: &str, address: IpAddr) -> Result<SessionTls, String> {
         .self_signed(&ca_key)
         .map_err(|error| error.to_string())?;
 
+    #[cfg(feature = "test-hooks")]
+    super::refresh_test_hooks::check_fault(super::refresh_test_hooks::Material::Tls)?;
     let host_key = KeyPair::generate().map_err(|error| error.to_string())?;
     let mut host_params = CertificateParams::new(Vec::new()).map_err(|error| error.to_string())?;
     host_params.is_ca = IsCa::NoCa;

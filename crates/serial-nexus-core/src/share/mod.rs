@@ -326,6 +326,8 @@ pub fn prepare(
     auth: Arc<Mutex<CompactAuth>>,
     epoch: u64,
 ) -> Result<Prepared, String> {
+    #[cfg(feature = "test-hooks")]
+    let compact = refresh_test_hooks::take_host_compact_key().unwrap_or(compact);
     params.bind.validate()?;
     if devices.len() > MAX_SHARED_DEVICES {
         return Err(format!(
@@ -415,12 +417,78 @@ pub mod refresh_test_hooks {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Material {
         Compact,
+        Ca,
         Tls,
         Human,
         Ai,
     }
 
     static FAULT: Mutex<Option<Material>> = Mutex::new(None);
+    static NEXT_COMPACT: Mutex<Option<serial_nexus_protocol::CompactKey>> = Mutex::new(None);
+    static ENROLLMENT: Mutex<Option<EnrollmentFault>> = Mutex::new(None);
+    static UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn refuse_next_compact_as_unsupported() {
+        UNSUPPORTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_unsupported() -> bool {
+        UNSUPPORTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    static ATTEMPTS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+    pub fn observe_compact_attempts(session_id: &str) {
+        ATTEMPTS
+            .lock()
+            .expect("compact attempts")
+            .push((session_id.into(), 0));
+    }
+
+    pub fn compact_attempts(session_id: &str) -> usize {
+        ATTEMPTS
+            .lock()
+            .expect("compact attempts")
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    pub(crate) fn compact_attempt(session_id: &str) {
+        if let Some((_, count)) = ATTEMPTS
+            .lock()
+            .expect("compact attempts")
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+        {
+            *count += 1;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum EnrollmentFault {
+        WrongRole,
+        EmptyCa,
+        InvalidCa,
+        BadPin,
+    }
+
+    /// Sign invalid enrollment metadata through the real listener, test builds only.
+    pub fn corrupt_next_enrollment(fault: EnrollmentFault) {
+        *ENROLLMENT.lock().expect("enrollment fault") = Some(fault);
+    }
+
+    pub(crate) fn take_enrollment_fault() -> Option<EnrollmentFault> {
+        ENROLLMENT.lock().expect("enrollment fault").take()
+    }
+
+    /// Give two real test hosts the same known key, without changing production RNG.
+    pub fn set_next_host_compact_key(key: serial_nexus_protocol::CompactKey) {
+        *NEXT_COMPACT.lock().expect("next host key") = Some(key);
+    }
+
+    pub(crate) fn take_host_compact_key() -> Option<serial_nexus_protocol::CompactKey> {
+        NEXT_COMPACT.lock().expect("next host key").take()
+    }
 
     pub fn fail_next(material: Material) {
         *FAULT.lock().expect("material fault") = Some(material);
@@ -447,8 +515,6 @@ pub fn build_session_keys(
 ) -> Result<SessionKeys, String> {
     #[cfg(feature = "test-hooks")]
     use refresh_test_hooks::{check_fault, Material};
-    #[cfg(feature = "test-hooks")]
-    check_fault(Material::Tls)?;
     let tls = tls::build(session_id, bind.ip())?;
     #[cfg(feature = "test-hooks")]
     check_fault(Material::Human)?;
@@ -1027,10 +1093,14 @@ fn serve_connection(
     // Release the connection slot before unregistering: unregistering the last
     // attachment may drain a stalled serial writer.
     session.connection_closed(connection_id, authenticated);
+    #[cfg(feature = "test-hooks")]
+    crate::engine::lifecycle_test_hooks::pause_after_connection_decrement();
     if let Some(client_id) = client_id {
         engine.unregister_client(client_id);
     }
     let _ = tcp.shutdown(Shutdown::Both);
+    #[cfg(feature = "test-hooks")]
+    crate::engine::lifecycle_test_hooks::pause_connection_done();
 }
 
 fn run_connection(
@@ -1233,6 +1303,15 @@ fn run_compact_exchange(
     connection_id: u64,
     client_id: &mut Option<u64>,
 ) -> Result<CompactExchange, ()> {
+    #[cfg(feature = "test-hooks")]
+    {
+        refresh_test_hooks::compact_attempt(session.id());
+        if refresh_test_hooks::take_unsupported() {
+            let frame = encode_frame(&CompactError::unsupported()).map_err(|_| ())?;
+            tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
+            return Ok(CompactExchange::Closed);
+        }
+    }
     // The host refuses anything but TLS 1.3 on the compact path.
     if connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
         let error = CompactError::unsupported();
@@ -1314,6 +1393,44 @@ fn run_compact_exchange(
             Ok(CompactExchange::Session)
         }
         CompactAuthOutcome::Enroll { host_tag, payload } => {
+            #[cfg(feature = "test-hooks")]
+            let (host_tag, payload) = if let Some(fault) =
+                refresh_test_hooks::take_enrollment_fault()
+            {
+                use refresh_test_hooks::EnrollmentFault;
+                use serial_nexus_protocol::{
+                    compact_direction_keys, compact_host_tag_with_key, compact_transcript,
+                    CompactEnrolled,
+                };
+                let mut enrolled: CompactEnrolled =
+                    serde_json::from_slice(&payload).map_err(|_| ())?;
+                match fault {
+                    EnrollmentFault::WrongRole => enrolled.secret.role = PairingRole::Human,
+                    EnrollmentFault::EmptyCa => enrolled.host.ca_cert_der_b64.clear(),
+                    EnrollmentFault::InvalidCa => {
+                        enrolled.host.ca_cert_der_b64 = encode_bytes(b"not a CA")
+                    }
+                    EnrollmentFault::BadPin => {
+                        enrolled.host.host_cert_fingerprint_sha256 = "invalid".into()
+                    }
+                }
+                let payload = serde_json::to_vec(&enrolled).map_err(|_| ())?;
+                let keys = session.keys.read().expect("session keys");
+                let (_, host_direction) =
+                    compact_direction_keys(&keys.compact, hello.role, hello.purpose);
+                let transcript = compact_transcript(
+                    hello.role,
+                    hello.purpose,
+                    &hello.nonce().ok_or(())?,
+                    &ns,
+                    &ekm,
+                );
+                let tag =
+                    compact_host_tag_with_key(&host_direction, &transcript, &client_tag, &payload);
+                (tag, payload)
+            } else {
+                (host_tag, payload)
+            };
             let result = CompactResult::new(host_tag, Some(&payload));
             let frame = encode_frame(&result).map_err(|_| ())?;
             tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
