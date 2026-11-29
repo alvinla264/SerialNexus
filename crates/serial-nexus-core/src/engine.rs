@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -27,8 +27,6 @@ use crate::share::{self, ShareLimits, SharingSession};
 /// Outcome of the fresh-open gated commit.
 enum CommitOpen {
     Done(Box<(ResponseData, Vec<Event>)>),
-    /// An instance appeared during preparation; join it instead.
-    RetryJoin(Box<(Device, device::QuiescentIo)>),
     Failed(ErrorBody),
 }
 
@@ -238,31 +236,83 @@ struct ShareGate {
 
 thread_local! {
     static GATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static GATE_RELEASED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-struct GateRead<'a>(RwLockReadGuard<'a, ()>);
-struct GateWrite<'a>(RwLockWriteGuard<'a, ()>);
+struct GateRead<'a>(Option<RwLockReadGuard<'a, ()>>);
+struct GateWrite<'a>(Option<RwLockWriteGuard<'a, ()>>);
+
+/// Work is visible to flushers only after the originating guard is released.
+/// An unrelated connection cleanup must not drain another thread's commit.
+struct Deferred<T> {
+    released: Option<Arc<AtomicBool>>,
+    value: T,
+}
+
+impl<T> Deferred<T> {
+    fn new(value: T) -> Self {
+        Self {
+            released: GATE_RELEASED.with(|token| token.borrow().clone()),
+            value,
+        }
+    }
+    fn ready(&self) -> bool {
+        self.released
+            .as_ref()
+            .is_none_or(|released| released.load(Ordering::Acquire))
+    }
+}
+
+fn enter_gate() {
+    GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    GATE_RELEASED.with(|token| *token.borrow_mut() = Some(Arc::new(AtomicBool::new(false))));
+}
+
+fn leave_gate() {
+    GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    GATE_RELEASED.with(|token| {
+        if let Some(released) = token.borrow_mut().take() {
+            released.store(true, Ordering::Release);
+        }
+    });
+}
+
+fn take_ready<T>(queue: &mut Vec<Deferred<T>>) -> Vec<T> {
+    let mut ready = Vec::new();
+    let mut held = Vec::new();
+    for deferred in std::mem::take(queue) {
+        if deferred.ready() {
+            ready.push(deferred.value);
+        } else {
+            held.push(deferred);
+        }
+    }
+    *queue = held;
+    ready
+}
 
 impl Deref for GateRead<'_> {
     type Target = ();
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.as_deref().expect("live guard")
     }
 }
 impl Deref for GateWrite<'_> {
     type Target = ();
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.as_deref().expect("live guard")
     }
 }
 impl Drop for GateRead<'_> {
     fn drop(&mut self) {
-        GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.0.take());
+        leave_gate();
     }
 }
 impl Drop for GateWrite<'_> {
     fn drop(&mut self) {
-        GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        drop(self.0.take());
+        leave_gate();
     }
 }
 
@@ -283,10 +333,17 @@ impl ShareGate {
         );
         let guard = match self.inner.read() {
             Ok(guard) => guard,
-            Err(error) => return Err(std::sync::PoisonError::new(GateRead(error.into_inner()))),
+            Err(error) => {
+                enter_gate();
+                return Err(std::sync::PoisonError::new(GateRead(Some(
+                    error.into_inner(),
+                ))));
+            }
         };
-        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Ok(GateRead(guard))
+        enter_gate();
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::acquisition();
+        Ok(GateRead(Some(guard)))
     }
 
     fn read_until(&self, deadline: Instant) -> Option<GateRead<'_>> {
@@ -296,8 +353,10 @@ impl ShareGate {
             "recursive share_gate acquisition: use the _under_gate path"
         );
         let guard = lock_until(deadline, || self.inner.try_read())?;
-        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Some(GateRead(guard))
+        enter_gate();
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::acquisition();
+        Some(GateRead(Some(guard)))
     }
 
     fn write(&self) -> LockResult<GateWrite<'_>> {
@@ -308,10 +367,17 @@ impl ShareGate {
         );
         let guard = match self.inner.write() {
             Ok(guard) => guard,
-            Err(error) => return Err(std::sync::PoisonError::new(GateWrite(error.into_inner()))),
+            Err(error) => {
+                enter_gate();
+                return Err(std::sync::PoisonError::new(GateWrite(Some(
+                    error.into_inner(),
+                ))));
+            }
         };
-        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Ok(GateWrite(guard))
+        enter_gate();
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::acquisition();
+        Ok(GateWrite(Some(guard)))
     }
 }
 
@@ -388,7 +454,7 @@ pub mod lifecycle_test_hooks {
                     super::Mutex::new(None);
             }
 
-            pub(crate) fn $reach() {
+            pub fn $reach() {
                 let pause = $reach::HOOK.lock().expect("lifecycle hook").take();
                 if let Some(pause) = pause {
                     let _ = pause.reached.send(());
@@ -404,7 +470,94 @@ pub mod lifecycle_test_hooks {
     pause_point!(install_open_preparation_pause, pause_open_preparation);
     pause_point!(install_open_abort_done_pause, pause_open_abort_done);
     pause_point!(install_open_prepared_pause, pause_open_prepared);
+    pause_point!(install_open_path_wait_pause, pause_open_path_wait);
     pause_point!(install_activation_cleanup_pause, pause_activation_cleanup);
+    pause_point!(
+        install_before_detach_finish_pause,
+        pause_before_detach_finish
+    );
+    pause_point!(install_expiry_queued_pause, pause_expiry_queued);
+    pause_point!(install_unregister_done_pause, pause_unregister_done);
+    pause_point!(install_connection_done_pause, pause_connection_done);
+    pause_point!(
+        install_after_connection_decrement_pause,
+        pause_after_connection_decrement
+    );
+
+    thread_local! {
+        static ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static REQUEST_START: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    static REQUEST_OBSERVATION: Mutex<Option<Sender<(usize, bool)>>> = Mutex::new(None);
+    type ClientCountsObserver = (u64, Sender<(usize, usize)>);
+    static CLIENT_COUNTS: Mutex<Option<ClientCountsObserver>> = Mutex::new(None);
+
+    pub fn observe_client_counts(client_id: u64, sender: Sender<(usize, usize)>) {
+        *CLIENT_COUNTS.lock().expect("client count hook") = Some((client_id, sender));
+    }
+
+    pub(crate) fn client_counts(client_id: u64, atomic: usize, records: usize) {
+        let mut hook = CLIENT_COUNTS.lock().expect("client count hook");
+        if hook
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == client_id)
+        {
+            if let Some((_, sender)) = hook.take() {
+                let _ = sender.send((atomic, records));
+            }
+        }
+    }
+
+    static WAITER_INSTALLED: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static WAITER_RESULT: Mutex<Option<Sender<bool>>> = Mutex::new(None);
+
+    pub fn observe_next_waiter(installed: Sender<()>, result: Sender<bool>) {
+        *WAITER_INSTALLED.lock().expect("waiter hook") = Some(installed);
+        *WAITER_RESULT.lock().expect("waiter hook") = Some(result);
+    }
+
+    pub(crate) fn waiter_installed() {
+        if let Some(tx) = WAITER_INSTALLED.lock().expect("waiter hook").take() {
+            let _ = tx.send(());
+        }
+    }
+    pub(crate) fn waiter_finished(revoked: bool) {
+        if let Some(tx) = WAITER_RESULT.lock().expect("waiter hook").take() {
+            let _ = tx.send(revoked);
+        }
+    }
+
+    /// Observe the actual engine result and acquisitions, never response data.
+    pub fn observe_next_request(tx: Sender<(usize, bool)>) {
+        *REQUEST_OBSERVATION.lock().expect("request observation") = Some(tx);
+    }
+
+    pub(crate) fn acquisition() {
+        ACQUISITIONS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(crate) fn acquisition_count() -> usize {
+        ACQUISITIONS.with(|count| count.get())
+    }
+
+    pub(crate) fn request_started() {
+        REQUEST_START.with(|start| start.set(Some(acquisition_count())));
+    }
+
+    // Called at post-gate finish entry, before event visibility takes its own
+    // independent gate. Counts every real acquisition in the request commit.
+    pub(crate) fn request_finished(denied: bool) {
+        let before = REQUEST_START.with(|start| start.take());
+        if let Some(before) = before {
+            if let Some(tx) = REQUEST_OBSERVATION
+                .lock()
+                .expect("request observation")
+                .take()
+            {
+                let _ = tx.send((acquisition_count() - before, denied));
+            }
+        }
+    }
 
     static COMPACT_VERIFICATIONS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
@@ -586,10 +739,10 @@ pub struct Engine {
     open_prepare: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Device cleanup that could not be scheduled without blocking; joined
     /// outside the gate by [`Engine::flush_pending_cleanup`].
-    pending_cleanup: Mutex<Vec<Device>>,
+    pending_cleanup: Mutex<Vec<Deferred<Device>>>,
     /// Remote-only events produced inside a gated commit; delivered to the
     /// members of that session after the gate drops (never local clients).
-    pending_remote_events: Mutex<Vec<(String, bool, Event)>>,
+    pending_remote_events: Mutex<Vec<Deferred<(String, bool, Event)>>>,
 }
 
 struct PreparedShare {
@@ -730,11 +883,15 @@ impl Engine {
             .expect("dead connections lock")
             .remove(&client_id);
         if let Some(parts) = self.detach_client_parts(client_id) {
+            #[cfg(feature = "test-hooks")]
+            lifecycle_test_hooks::pause_before_detach_finish();
             self.finish_devices(parts.removed_devices);
             self.emit(parts.events);
         }
         self.flush_pending_events();
         self.flush_pending_cleanup();
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_unregister_done();
     }
 
     /// The one atomic claim-and-detach operation. Takes the client record and
@@ -901,7 +1058,15 @@ impl Engine {
             Request::ShareRebindCommit(params) => self.commit_share_rebind(client_id, params),
             Request::ShareRebindCancel(params) => self.cancel_share_rebind(client_id, params),
             Request::ShareUncheck(params) => self.uncheck_shared_devices(client_id, params),
-            Request::ShareStatus => self.sharing_status(client_id),
+            Request::ShareStatus => {
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::client_counts(
+                    client_id,
+                    self.client_count.load(Ordering::SeqCst),
+                    self.clients.lock().expect("clients lock").len(),
+                );
+                self.sharing_status(client_id)
+            }
         }
     }
 
@@ -1116,18 +1281,38 @@ impl Engine {
         // same open device instead of colliding at the OS level.
         let port = identity_path(&params.port);
         let path_lock = self.path_prepare_lock(&port);
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_open_path_wait();
         let _path_guard = path_lock.lock();
 
-        if let Some((result, events)) = self.commit_join(
-            client_id,
-            &port,
-            &params,
-            expected,
-            session.as_ref(),
-            remote,
-            kind,
-            name.clone(),
-        )? {
+        // The per-path preparation lock excludes competing opens. Inspect
+        // existence without taking the sharing gate; only the chosen commit
+        // acquires it. A concurrent last-close may still remove the instance,
+        // in which case this call refuses rather than starting a second commit.
+        let existing = self
+            .state
+            .lock()
+            .expect("state lock")
+            .devices
+            .values()
+            .any(|device| device.path == port);
+        if existing {
+            let joined = self.commit_join(
+                client_id,
+                &port,
+                &params,
+                expected,
+                session.as_ref(),
+                remote,
+                kind,
+                name,
+            )?;
+            let Some((result, events)) = joined else {
+                return Err(ErrorBody::new(
+                    ErrorCode::DeviceFailed,
+                    "device closed while joining; try again",
+                ));
+            };
             self.emit(events);
             return Ok(result);
         }
@@ -1206,6 +1391,13 @@ impl Engine {
         };
         #[cfg(feature = "test-hooks")]
         lifecycle_test_hooks::pause_open_prepared();
+        // Re-observe the pinned node after blocking preparation, outside the
+        // gate. A replacement/unlink while workers were quiescent must never
+        // activate them against an obsolete checked identity.
+        if remote && !device.identity.still_valid() {
+            abort_prepared_open(device, quiescent);
+            return Err(Self::remote_denied());
+        }
         match self.commit_fresh(
             client_id,
             device,
@@ -1219,29 +1411,6 @@ impl Engine {
         ) {
             CommitOpen::Done(done) => {
                 let (result, events) = *done;
-                self.emit(events);
-                Ok(result)
-            }
-            CommitOpen::RetryJoin(prepared) => {
-                let (device, quiescent) = *prepared;
-                abort_prepared_open(device, quiescent);
-                // An instance appeared while we prepared; join it instead.
-                let Some((result, events)) = self.commit_join(
-                    client_id,
-                    &port,
-                    &params,
-                    expected,
-                    session.as_ref(),
-                    remote,
-                    kind,
-                    None,
-                )?
-                else {
-                    return Err(ErrorBody::new(
-                        ErrorCode::DeviceFailed,
-                        format!("{port} changed while opening; try again"),
-                    ));
-                };
                 self.emit(events);
                 Ok(result)
             }
@@ -1382,7 +1551,15 @@ impl Engine {
         }
         let mut state = self.state.lock().expect("state lock");
         if state.devices.values().any(|open| open.path == device.path) {
-            return CommitOpen::RetryJoin(Box::new((device, quiescent)));
+            // Every opener holds the canonical per-path preparation lock.
+            // Refuse an unexpected publication without a second gated commit.
+            drop(state);
+            drop(gate);
+            abort_prepared_open(device, quiescent);
+            return CommitOpen::Failed(ErrorBody::new(
+                ErrorCode::DeviceFailed,
+                "device changed while opening; try again",
+            ));
         }
         if let Some(expected) = expected {
             if device.identity != *expected {
@@ -1653,7 +1830,7 @@ impl Engine {
             .remote_scope(client_id)
             .map(|session| self.capture_freshness(params.device_id, &session))
             .unwrap_or(Freshness::MemoryOnly);
-        self.begin_write_with_share_gate(client_id, params, &freshness)
+        self.begin_write_with_share_gate(client_id, params, &freshness, None)
     }
 
     fn begin_write_with_share_gate(
@@ -1661,10 +1838,13 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
         freshness: &Freshness,
+        required_remote: Option<&Arc<SharingSession>>,
     ) -> Result<WriteStart, ErrorBody> {
         let gate = self.share_gate.read().expect("share gate");
         let (kind, _name) = self.identity(client_id);
-        let session = self.remote_scope(client_id);
+        let session = required_remote
+            .cloned()
+            .or_else(|| self.remote_scope(client_id));
         let remote = session.is_some();
         if let Some(session) = &session {
             if !self.remote_session_ok(client_id, session) {
@@ -1794,6 +1974,8 @@ impl Engine {
                 lines: Vec::new(),
                 tx,
             });
+            #[cfg(feature = "test-hooks")]
+            lifecycle_test_hooks::waiter_installed();
             Some((waiter_id, rx, timeout, after_seq))
         });
         let device_id = params.device_id;
@@ -1832,7 +2014,15 @@ impl Engine {
             timeout,
             bytes_written,
         } = pending;
-        match rx.recv_timeout(timeout + Duration::from_millis(50)) {
+        let outcome = rx.recv_timeout(timeout + Duration::from_millis(50));
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::waiter_finished(
+            outcome
+                .as_ref()
+                .ok()
+                .is_some_and(|outcome| outcome.failed.as_deref() == Some("revoked")),
+        );
+        match outcome {
             Ok(outcome) if outcome.failed.is_none() => {
                 if !self.remote_write_still_authorized(client_id, device_id) {
                     return Err(ErrorBody::new(
@@ -2522,7 +2712,7 @@ impl Engine {
                 self.pending_cleanup
                     .lock()
                     .expect("pending cleanup")
-                    .extend(devices);
+                    .extend(devices.into_iter().map(Deferred::new));
                 self.flush_pending_cleanup();
             }
             self.emit(part.events);
@@ -3347,6 +3537,8 @@ impl Engine {
             // Keep the vacated mark until the device is reopened: the
             // deferred DeviceClosed event is filtered by it after the gate.
         }
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_expiry_queued();
         false
     }
 
@@ -3361,6 +3553,24 @@ impl Engine {
     /// Every remote operation goes through here: ACL, role and lifecycle are
     /// enforced on the request, not on a UI.
     pub fn handle_remote(
+        self: &Arc<Self>,
+        client_id: u64,
+        request: Request,
+    ) -> Result<ResponseData, ErrorBody> {
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::request_started();
+        let result = self.handle_remote_inner(client_id, request);
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::request_finished(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.code == ErrorCode::PermissionDenied),
+        );
+        result
+    }
+
+    fn handle_remote_inner(
         self: &Arc<Self>,
         client_id: u64,
         request: Request,
@@ -3401,28 +3611,13 @@ impl Engine {
                 checked: checked_before.get(&requested).cloned(),
                 current: prepared,
             };
-            let gate = self.share_gate.read().expect("share gate");
-            if !self.remote_session_ok(client_id, &session) {
-                drop(gate);
-                self.flush_pending_events();
-                self.flush_pending_cleanup();
-                return Err(Self::remote_denied());
-            }
+            // Non-authoritative preparation only. Authorization and epoch/
+            // active-session checks happen together in the one chosen commit.
             let allowed = session.allowed_identity(&requested);
             let identity = match freshness.matches_checked(allowed.as_ref()) {
                 Some(true) => allowed.expect("verified checked identity"),
-                result => {
-                    if result == Some(false) && allowed.is_some() {
-                        session.revoke_path(&requested);
-                        let _ = self.revoke_path_everywhere_under_gate(&requested, &session, true);
-                    }
-                    drop(gate);
-                    self.flush_pending_events();
-                    self.flush_pending_cleanup();
-                    return Err(Self::remote_denied());
-                }
+                _ => return Err(Self::remote_denied()),
             };
-            drop(gate);
             return self.open_with_identity(
                 client_id,
                 OpenParams {
@@ -3618,13 +3813,27 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::request_started();
         // Capture the live node identity outside every lock; the gated commit
         // compares it against the allowlist in memory.
         let freshness = self
             .remote_scope(client_id)
             .map(|session| self.capture_freshness(params.device_id, &session))
             .unwrap_or(Freshness::MemoryOnly);
-        let result = self.begin_write_with_share_gate(client_id, params, &freshness);
+        let result = match self.remote_scope(client_id) {
+            None => Err(Self::remote_denied()),
+            Some(session) => {
+                self.begin_write_with_share_gate(client_id, params, &freshness, Some(&session))
+            }
+        };
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::request_finished(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.code == ErrorCode::PermissionDenied),
+        );
         // A refused write can have queued identity expiration cleanup while
         // holding the gate; deliver/finish it after the gate is released.
         self.flush_pending_events();
@@ -3862,6 +4071,8 @@ impl Engine {
     }
 
     fn emit(&self, events: Vec<Event>) {
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::request_finished(false);
         #[cfg(feature = "test-hooks")]
         lifecycle_test_hooks::observe_cleanup_emit(&events);
         if events.is_empty() {
@@ -4124,13 +4335,13 @@ impl Engine {
         self.pending_cleanup
             .lock()
             .expect("pending cleanup")
-            .extend(devices);
+            .extend(devices.into_iter().map(Deferred::new));
     }
 
     /// Schedule queued device cleanup off the gate. A spawn failure leaves
     /// ownership queued for a later attempt; it never joins inline.
     fn flush_pending_cleanup(&self) {
-        let devices = std::mem::take(&mut *self.pending_cleanup.lock().expect("pending cleanup"));
+        let devices = take_ready(&mut self.pending_cleanup.lock().expect("pending cleanup"));
         if devices.is_empty() {
             return;
         }
@@ -4154,7 +4365,7 @@ impl Engine {
                     self.pending_cleanup
                         .lock()
                         .expect("pending cleanup")
-                        .extend(devices);
+                        .extend(devices.into_iter().map(Deferred::new));
                 }
             }
             Err(error) => {
@@ -4166,7 +4377,7 @@ impl Engine {
                 self.pending_cleanup
                     .lock()
                     .expect("pending cleanup")
-                    .extend(devices);
+                    .extend(devices.into_iter().map(Deferred::new));
             }
         }
     }
@@ -4180,7 +4391,11 @@ impl Engine {
         self.pending_remote_events
             .lock()
             .expect("pending remote events")
-            .extend(events.into_iter().map(|event| (id.clone(), false, event)));
+            .extend(
+                events
+                    .into_iter()
+                    .map(|event| Deferred::new((id.clone(), false, event))),
+            );
     }
 
     /// Queue detach lifecycle events: remote members of this session, and the
@@ -4193,13 +4408,17 @@ impl Engine {
         self.pending_remote_events
             .lock()
             .expect("pending remote events")
-            .extend(events.into_iter().map(|event| (id.clone(), true, event)));
+            .extend(
+                events
+                    .into_iter()
+                    .map(|event| Deferred::new((id.clone(), true, event))),
+            );
     }
 
     /// Deliver remote-only queued events, outside the gate. Local clients never
     /// see a remote-only device closure.
     fn flush_pending_events(&self) {
-        let queued = std::mem::take(
+        let queued = take_ready(
             &mut *self
                 .pending_remote_events
                 .lock()
