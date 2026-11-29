@@ -78,7 +78,11 @@ fn forbidden_compact_hello(
     stream.flush().map_err(|e| e.to_string())?;
     let mut length = [0u8; 4];
     stream.read_exact(&mut length).map_err(|e| e.to_string())?;
-    let mut reply = vec![0u8; u32::from_be_bytes(length) as usize];
+    let length = u32::from_be_bytes(length) as usize;
+    if length > serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES {
+        return Err("forbidden-hello reply exceeds the frame bound".into());
+    }
+    let mut reply = vec![0u8; length];
     stream.read_exact(&mut reply).map_err(|e| e.to_string())?;
     match classify_remote_frame(&reply) {
         Ok(Some(CompactFrame::Error(error))) if error.code == CompactErrorCode::Refused => Ok(()),
@@ -543,7 +547,29 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     let mut rotated = steps.step(
         "key rotation rejects old keys",
         (|| -> Result<Rotated, String> {
+            let old_ai = RemoteClient::connect_to(
+                endpoint, &enrolled_ai.host, &enrolled_ai.secret,
+                Some("lan-gate-refresh-ai-probe".into()), STEP,
+            ).map_err(|_| "old enrolled AI probe did not authenticate")?;
+            old_ai.list_devices().map_err(|_| "old enrolled AI probe was not live")?;
             command(state, 4, "rotate", STEP)?;
+            let disconnected_by = Instant::now() + STEP;
+            while [&human, &compact_human, &old_ai].iter().any(|client| client.is_connected()) {
+                if Instant::now() >= disconnected_by {
+                    return Err("Refresh left an existing Human or AI connection live".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for client in [&human, &compact_human, &old_ai] {
+                if !matches!(client.list_devices(), Err(ClientError::Disconnected(_))) {
+                    return Err("Refresh did not produce typed Human/AI disconnections".into());
+                }
+            }
+            mcp.timeout = Duration::from_secs(10);
+            mcp.ping().map_err(|_| "old MCP process became unresponsive on Refresh")?;
+            let mut old_read = remote_args(&endpoint);
+            insert(&mut old_read, "device", serde_json::json!(ai_device_id));
+            classify_shutdown_read(mcp.call("read", old_read))?;
             let mut second = wait_announcement(state, 2, STEP)?;
             second.compact = crate::exchange::read_compact_key(state, 2)?;
             let second_endpoint = endpoint_of(&second)?;
@@ -605,12 +631,6 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if RemoteClient::connect_compact(second_endpoint, &compact_key, STEP).is_ok() {
                 return Err("the old compact key still paired after Refresh".to_string());
             }
-            if compact_human.list_devices().is_ok() {
-                return Err("an old compact Human session survived Refresh".to_string());
-            }
-            if human.list_devices().is_ok() {
-                return Err("an old Long Human session survived Refresh".to_string());
-            }
             let new_compact_human =
                 RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
                     .map_err(|error| format!("new compact Human connect: {error}"))?;
@@ -640,7 +660,9 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             // pairing; the rotated long and compact sessions above keep working.
             let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
             let mut last = String::new();
-            for _ in 0..5 {
+            let mut pause_origin = Instant::now();
+            for attempt in 0..5 {
+                if attempt == 4 { pause_origin = Instant::now(); }
                 last = match RemoteClient::connect_compact(second_endpoint, &wrong, STEP) {
                     Ok(_) => return Err("a wrong compact key was accepted".to_string()),
                     Err(error) => error.to_string(),
@@ -665,7 +687,6 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 .list_devices()
                 .map_err(|error| format!("existing long session during pause: {error}"))?;
             drop(long_during_pause);
-            let pause_observed = Instant::now();
             let (third_endpoint, third_human, third_ai) = steps_handover(
                 state,
                 second_endpoint,
@@ -676,11 +697,26 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 &new_compact_human,
                 &compact_enrolled.secret,
             )?;
-            // Observe the original real pause's lazy expiry on the replacement.
-            std::thread::sleep(Duration::from_secs(61).saturating_sub(pause_observed.elapsed()));
+            // Correct proofs in BOTH capabilities late in the inherited pause
+            // must not extend the original fifth-failure window.
+            std::thread::sleep(Duration::from_secs(30).saturating_sub(pause_origin.elapsed()));
+            if !matches!(RemoteClient::connect_compact(third_endpoint, &second_compact, STEP), Err(error) if error.to_string().contains("paused")) {
+                return Err("late Human pairing was not paused".into());
+            }
+            if !matches!(serial_nexus_client::enroll_compact_ai(third_endpoint, &second_compact, STEP), Err(error) if error.to_string().contains("paused")) {
+                return Err("late AI enrollment was not paused".into());
+            }
+            // Anchor BEFORE the fifth proof, not after paused attempts: an
+            // implementation extending the pause on either late try must fail.
+            std::thread::sleep(Duration::from_secs(61).saturating_sub(pause_origin.elapsed()));
             let after_expiry = RemoteClient::connect_compact(third_endpoint, &second_compact, STEP)
                 .map_err(|_| "the unchanged compact key failed after inherited pause expiry")?;
             drop(after_expiry);
+            serial_nexus_client::enroll_compact_ai(third_endpoint, &second_compact, STEP)
+                .map_err(|_| "AI enrollment failed after nonextended expiry")?;
+            if !matches!(RemoteClient::connect_compact(third_endpoint, &wrong, STEP), Err(error) if error.to_string().contains("refused") && !error.to_string().contains("paused")) {
+                return Err("a post-expiry wrong proof did not start a fresh failure budget".into());
+            }
             let second_endpoint = third_endpoint;
             let second_ai = third_ai;
             let new_human = connect(&third_endpoint, &third_human, "lan-gate-after-handover")?;
