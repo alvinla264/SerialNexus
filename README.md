@@ -110,7 +110,13 @@ for control, history, and lifecycle details.
 - **LAN sharing is opt-in.** Nothing listens on the network until the owning
   terminal starts a sharing session for one concrete address. The session lasts
   only while that terminal is running, exposes only the devices you checked, and
-  uses a session-only sharing key. The default display is one 22-character compact sharing key that deliberately grants both a Human Connect session and AI enrollment and authenticates the host with the exporter-bound shared proof; the Long format keeps two distinct `snx1` keys whose CA and pinned leaf independently authenticate the host.
+  uses a session-only sharing key. The default display is one 22-character
+  compact sharing key that deliberately grants both a Human Connect session
+  and AI enrollment. Compact authenticates the host with an exporter-bound
+  mutual proof, not a key-borne CA or pin. The MCP form performs user-initiated
+  enrollment before a separate Add/Replace save confirmation: Ctrl+S gives save
+  consent; repeated Enter never saves. The Long format keeps two distinct
+  `snx1` keys whose CA and pinned leaf independently authenticate the host.
 - **Private reporting.** Report suspected vulnerabilities as described in
   [SECURITY.md](SECURITY.md), not in a public issue.
 

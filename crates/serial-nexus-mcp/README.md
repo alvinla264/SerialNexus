@@ -129,19 +129,23 @@ the file, then performs the paired TLS connection itself:
 1. On the host, open the terminal's Share page (`s`/`p` or the sidebar
    button), choose the detected devices to share, and press its explicit Start
    sharing button. The page shows the bound address and the **compact sharing
-   key**, plus visible Copy buttons. The same key also opens a Human session;
-   it is not an AI-only key. Treat it as a password; it is created for this
+   key**, plus visible Copy buttons. The same key grants both AI enrollment
+   and a Human session; it is not an AI-only key. Compact authenticates the host
+   with an exporter-bound mutual proof, not a key-borne CA or pin. Treat it as
+   a password; it is created for this
    session only. See
    [`docs/sharing.md`](../../docs/sharing.md) for the core contract.
 2. On this machine, start `serial-nexus-terminal`, focus the sidebar and press
    `m`. Enter the host's address and port, paste the compact sharing key, and
    press `Enter`. The terminal performs a user-initiated AI enrollment and asks
-   for explicit save consent before writing the long AI credential to the
+   for distinct Ctrl+S save consent in a wrapped Add/Replace endpoint
+   confirmation before writing the long AI credential to the
    default pairing file
    (`$XDG_CONFIG_HOME/serial-nexus/mcp-peers.json`, else
    `~/.config/serial-nexus/mcp-peers.json`) with mode `600`, preserving every
-   other endpoint. If the endpoint is already paired, press `Enter` again to
-   replace it or `Esc` to cancel. Saving requests no control and changes no
+   other endpoint. Review the complete endpoint and press `Ctrl+S` to add or
+   replace it, or `Esc` to cancel. Repeated Enter never saves, and saving is
+   disabled if the full confirmation cannot fit in the pane. Saving requests no control and changes no
    sharing; a long `snx1` AI key still only saves without dialing.
    A hand-written file still works; `SERIAL_NEXUS_MCP_PEERS` names another
    file (if that override is relative, it is resolved against the MCP
@@ -183,8 +187,9 @@ $EDITOR ~/.config/serial-nexus/mcp-peers.json
   argument (for example `"fe80::20%3"`). Keep the host's pairing address and
   `host_name` as shown; their host-local scope is not used to choose the
   connecting interface.
-- Use the **AI** key and credential (`"role": "ai"`) for this server. A human
-  key or credential is refused by the terminal's form and by the host: the role
+- On the Long path use the **AI** key and credential (`"role": "ai"`) for this
+  server. A Long Human key or credential is refused by the terminal's form and
+  by the host: the role
   is enforced, not chosen here.
 - The file must be a regular file owned by you with no group or world
   permission bits; a symbolic link, another owner, or mode `644` is refused

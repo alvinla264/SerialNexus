@@ -30,6 +30,8 @@ The compact checks run first; the numbered list below is a descriptive
 long-path checklist, not the gate's `PASS N` numbering. The gate exits non-zero
 at the first failure.
 
+### Long-path checklist
+
 1. **TLS host authentication and role from credential (Long path).** The host certificate
    chain is verified against the session CA, the leaf SHA-256 is pinned, and
    both credentials authenticate; the Long Human key pairs as human and the Long AI key

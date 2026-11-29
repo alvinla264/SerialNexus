@@ -21,13 +21,14 @@ v0.1.0 contents; it is not a stability promise.
   terminal starts a session for one concrete IPv4 or IPv6 address. On the Long
   path remote clients verify the host certificate and pin its fingerprint; on
   the default Compact path the exporter-bound mutual proof authenticates the
-  host. Both authenticate before use and see only the devices the owner
+  host, not a key-borne CA or pin. Both authenticate before use and see only the devices the owner
   checked. The normal
   pairing experience is one 22-character compact sharing key that deliberately
   grants both a Human Connect session and AI enrollment; the Long format keeps
   the two distinct role-specific `snx1` keys. Older separate fields remain under
-  Advanced, and the MCP form performs a user-initiated enrollment before saving
-  the long AI credential to the owner-only pairing file. Stopping
+  Advanced, and the MCP form performs a user-initiated enrollment before
+  distinct Ctrl+S Add/Replace save consent writes the long AI credential to
+  the owner-only pairing file. Repeated Enter never saves. Stopping
   sharing or closing the owning terminal revokes the session.
 - **Client library and protocol.** `serial-nexus-client` and
   `serial-nexus-protocol` provide the local client API and wire types used by

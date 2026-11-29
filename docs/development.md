@@ -19,9 +19,12 @@ host leaf certificate's SHA-256 and derive the role from the matched credential.
 On the default **Compact** path the client uses a private accept-any-certificate
 verifier only to reach the exporter-bound mutual proof; it never falls back to
 the long path, and the long `connect_to` path cannot reach that verifier. The
-default Connect form accepts either the compact sharing key or a Long Human
-`snx1` key; the separate older host fields remain for the raw credential, CA
-and pin form. The core applies the checked-device
+default is one compact sharing key granting both Human Connect and AI
+ enrollment. Compact host authentication uses the exporter-bound proof, not a
+key-borne CA or pin. The MCP form performs user-initiated AI enrollment before
+asking for distinct Ctrl+S Add/Replace save consent. The Connect form accepts
+that same compact key or a Long Human `snx1` key; the separate older host fields
+remain for the raw credential, CA and pin form. The core applies the checked-device
 allowlist and device identity to every request and event, and enforces bounded
 frames, handshake/pairing deadlines, connection counts and pending-write
 limits. Stopping sharing or losing the owner connection closes the listener,

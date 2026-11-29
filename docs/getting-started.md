@@ -205,14 +205,16 @@ with a mandatory warning in the same panel: this one key lets a Human client
 connect **and** enrolls an AI peer; anyone who has it can do both and can
 pretend to be this host. An AI enrollment also receives this session's long AI
 credential, which keeps working until Refresh keys, endpoint handover or Stop
-sharing.
+sharing. Compact authenticates the host with an exporter-bound mutual proof,
+not a key-borne CA or pin.
 
 - The same key goes into another terminal's Connect form (with the host address
   and port) to open a **Human** session, or into the local terminal's MCP
   pairing action (`m` in the sidebar) to **enroll an AI peer**. The MCP form
-  performs a real, user-initiated enrollment and then asks before writing the
-  owner-only `mcp-peers.json`; only the long AI credential is saved, never the
-  compact key.
+  performs a real, user-initiated enrollment and then asks for distinct save
+  consent on a wrapped Add/Replace endpoint confirmation. Ctrl+S approves the
+  owner-only `mcp-peers.json` save; repeated Enter never saves. Only the long AI
+  credential is saved, never the compact key.
 - The **Long format** shows the two distinct `snx1` keys, one per role, whose CA
   and pinned leaf independently authenticate the host. The compact and long
   formats never cross-parse.

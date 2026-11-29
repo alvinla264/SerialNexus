@@ -55,7 +55,7 @@ one-key compact exchange, inside TLS:
 - `compact`: the one 128-bit compact sharing key, which grants both the
   `(human, session)` and `(ai, enroll)` capabilities.
 
-### Sharing keys
+### Long sharing keys
 
 For the **Long format** the terminal bundles the existing values into one
 copy-and-paste **long sharing key** per role:
@@ -427,8 +427,10 @@ resumption.
 The compact Human form connects directly with the entered address and port.
 The same key in the **MCP pairing form** performs an explicit, user-initiated
 enrollment exchange, validates the authenticated host address, CA and pin, and
-asks for save consent for both a new and a replacing entry before writing the
-owner-only `mcp-peers.json`. Only the normal long AI credential is stored; the
+asks for distinct save consent in a wrapped Add/Replace endpoint confirmation
+before writing the owner-only `mcp-peers.json`. Ctrl+S confirms the save;
+held or queued Enter never saves, and an undisplayable confirmation disables
+saving. Only the normal long AI credential is stored; the
 compact key never is. Enrollment alone grants no device access; the saved long
 credential still follows the normal AI authentication and per-device control
 rules. The MCP server and the long `snx1` path are unchanged, and a long AI key

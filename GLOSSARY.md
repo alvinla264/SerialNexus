@@ -140,8 +140,9 @@ these words in their tool names and user-facing text.
   the core: the session certificate authority, the host certificate's SHA-256
   fingerprint and the exact address to dial. A different certificate is never
   accepted silently.
-- **Remote client**: a client connected over TLS to a sharing session, using a
-  pairing credential. It sees only checked devices and cannot control sharing.
+- **Remote client**: a client connected over TLS to a sharing session,
+  authenticated by a Long pairing credential or a compact Human Connect proof.
+  It sees only checked devices and cannot control sharing.
 - **Remote frame**: one length-prefixed JSON message on a remote connection
   (4-byte big-endian length, then that many bytes), bounded to keep one peer
   from exhausting memory.
@@ -154,9 +155,11 @@ LAN sharing and remote-client terms (the core contract is in
   applies neither.
 - **Pairing information**: what a remote client needs for one session: the
   bound endpoint, host name, CA certificate, pinned host certificate
-  fingerprint and one credential. Shown only to the owner.
-- **Human credential** and **MCP credential**: the two distinct secrets a
-  session generates. The core derives the remote client's role from which one
+  fingerprint and one Long credential. The owner can display it; verified
+  compact AI enrollment returns only the AI pairing information to the enrolling
+  client, not the owner's Human credential.
+- **Human credential** and **MCP credential**: the two distinct Long
+  authentication secrets a session generates. The core derives the remote client's role from which one
   matched; neither is persisted by the host or sent to a device.
 - **Long sharing key**: one bounded, versioned string (`snx1.<role>.<base64url>`)
   that bundles the host name, CA certificate, pinned certificate fingerprint
@@ -221,8 +224,10 @@ LAN sharing and remote-client terms (the core contract is in
   explicit consent. The compact sharing key is used to perform the
   user-initiated **AI enrollment** exchange, then save only the verified Long
   AI credential and host trust material into the owner-only **pairing file**
-  after consent; the compact key itself is never written there. It never
-  requests control or changes sharing, and a new or replacing entry asks first.
+  after distinct save consent; the compact key itself is never written there.
+  It never requests control or changes sharing. Add and Replace name the full
+  endpoint in a separate confirmation; Enter enrolls, while Ctrl+S approves the
+  save only when that confirmation can be displayed in full.
 - **Endpoint**: one connected host. `Local` is this machine's core; each
   connected remote host is a separate endpoint with its own transport and
   grouping heading. A **session key** is an endpoint plus that host's device

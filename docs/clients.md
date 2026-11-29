@@ -395,8 +395,9 @@ In the terminal, start sharing and open the Share page (`p`/`s`, or the sidebar
 button) to read the **compact sharing key**. With the sidebar focused, `m` opens
 the MCP pairing form: enter the endpoint address, port and paste that key, then
 `Enter`. The terminal performs a user-initiated AI enrollment and asks for
-explicit save consent before saving the long AI credential; the compact key is
-never saved. The terminal then writes the entry to
+explicit save consent in a wrapped Add/Replace endpoint confirmation before
+saving the long AI credential. Ctrl+S approves the save; repeated Enter never
+saves, and an undersized pane disables approval. The compact key is never saved. The terminal then writes the entry to
 `~/.config/serial-nexus/mcp-peers.json` (or the configured
 `SERIAL_NEXUS_MCP_PEERS` path) with mode `0600`, atomically and without touching
 any other endpoint. If that endpoint is already paired the form asks first;
@@ -498,7 +499,7 @@ The sidebar's `[ Connect ]` button (or `c`) opens the Connect page for the host
 address, port and either the default **compact sharing key** or a **Long Human sharing key**; opening it never
 connects. Paste the whole key in one action (including a terminal bracketed
 paste) or type it. A compact key claims `(human, session)` and authenticates the
-host with the exporter-bound mutual proof; a long key must be the Human role and
+host with the exporter-bound mutual proof, not a key-borne CA or pin; a long key must be the Human role and
 is verified against its CA and pinned leaf. A malformed, wrong-role, wrong-host
 or stale key keeps the form open with a clear reason and never falls back
 between formats or to an unverified connection. The key and the rest of the
