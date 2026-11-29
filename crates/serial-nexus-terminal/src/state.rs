@@ -2222,6 +2222,8 @@ impl AppState {
         self.sharing.snapshot = snapshot.active.then_some(snapshot);
         if !self.sharing.active {
             self.sharing.pairing = None;
+            self.clipboard_copy = None;
+            self.show_key = None;
             self.close_share_view();
         }
         lost

@@ -218,6 +218,30 @@ fn assert_compact_warning_frame(tui: &TuiSession, key: &str, control: Option<&st
     }
 }
 
+fn assert_refresh_disclosure(tui: &mut TuiSession) {
+    tui.wait_for_text("[ Confirm refresh ]");
+    let frame = tui.text();
+    let start = frame
+        .lines()
+        .find(|line| line.contains("Rotate the sharing key"))
+        .expect("Refresh begins in current frame");
+    let column = start[..start.find("Rotate the sharing key").expect("start")]
+        .chars()
+        .count()
+        .saturating_sub(1);
+    let pane: String = frame
+        .lines()
+        .flat_map(|line| line.chars().skip(column))
+        .filter(|ch| !ch.is_whitespace() && *ch != '│')
+        .collect();
+    let expected: String = "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
+        .chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        pane.contains(&expected),
+        "entire Refresh disclosure must fit one current frame"
+    );
+}
+
 fn choose_long_keys(tui: &mut TuiSession) {
     activate_share_button(tui, "[ Format: Compact");
     tui.wait_for_text("[ Format: Long");
@@ -534,6 +558,57 @@ fn the_host_checks_a_device_starts_sharing_sees_the_secrets_and_leaves_it_off() 
     tui.send_text("x");
     tui.wait_for_text("focus: share");
     tui.wait_for_text("Human terminal key");
+    let ai = copied
+        .iter()
+        .find(|key| key.starts_with("snx1.ai."))
+        .expect("AI copy");
+    let before_ai_show = tui.raw_transcript().len();
+    activate_share_button(&mut tui, "[ Show MCP/AI key ]");
+    tui.wait_for_text("select the whole line");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !tui.raw_transcript()[before_ai_show..]
+        .windows(ai.len())
+        .any(|window| window == ai.as_bytes())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "AI Show must equal exact AI Copy bytes"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tui.send_text("x");
+    tui.wait_for_text("focus: share");
+    let frame = tui.text();
+    let bind: std::net::SocketAddr = frame
+        .lines()
+        .find_map(|line| {
+            line.split("Share · on ")
+                .nth(1)
+                .and_then(|tail| tail.split_whitespace().next())
+                .and_then(|value| value.parse().ok())
+        })
+        .expect("authoritative live endpoint in Share title");
+    for (bytes, role) in [
+        (&human, serial_nexus_protocol::PairingRole::Human),
+        (ai, serial_nexus_protocol::PairingRole::Ai),
+    ] {
+        let parsed = serial_nexus_protocol::SharingKey::parse_for(bytes, role)
+            .expect("complete copied Long key");
+        let paired = parsed.paired_with(bind).expect("host identity");
+        let authoritative = serial_nexus_client::RemoteClient::connect_to(
+            serial_nexus_client::RemoteEndpoint::from_socket_addr(bind),
+            &paired,
+            parsed.secret(),
+            None,
+            Duration::from_secs(3),
+        )
+        .expect("exact Long Copy authenticates actual host");
+        assert!(
+            authoritative.role() == role,
+            "both authoritative copied Long roles are exact"
+        );
+        authoritative.list_devices().expect("actual remote request");
+    }
 
     // The explicit Advanced row shows the older host fields a terminal without keys needs.
     activate_share_button(&mut tui, "[ Older host fields ]");
@@ -984,7 +1059,7 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     // Refresh is a separate button with a clear confirmation; Esc cancels
     // without rotating the key.
     activate_share_button(&mut tui, "[ Refresh keys ]");
-    tui.wait_for_text("AI client");
+    assert_refresh_disclosure(&mut tui);
     tui.send(KEY_ESC);
     tui.wait_for_text("[ Refresh keys ]");
     let before_cancel = tui.raw_transcript().len();
@@ -1002,7 +1077,24 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
         std::thread::sleep(Duration::from_millis(20));
     }
     activate_share_button(&mut tui, "[ Refresh keys ]");
-    tui.wait_for_text("AI client");
+    assert_refresh_disclosure(&mut tui);
+    tui.resize(6, 30);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !tui.text().contains("[ Confirm refresh ]"),
+        "clipped disclosure has no enabled confirmation"
+    );
+    tui.send(KEY_ENTER);
+    tui.resize(ROWS, COLS);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_refresh_disclosure(&mut tui);
+    let still_valid = serial_nexus_client::RemoteClient::connect_compact(
+        serial_nexus_client::RemoteEndpoint::from_socket_addr(bind),
+        &serial_nexus_protocol::CompactKey::decode(&compact).expect("key"),
+        Duration::from_secs(3),
+    )
+    .expect("clipped Enter preserves actual old authority");
+    drop(still_valid);
     activate_share_button(&mut tui, "[ Confirm refresh ]");
     tui.wait_for_text("keys refreshed");
     tui.wait_for_text("focus: share");

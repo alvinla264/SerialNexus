@@ -34,3 +34,5 @@ vt100 = "0.15"
 # `snx1` path and legacy interoperability stay unchanged.
 default = ["compact-keys"]
 compact-keys = []
+# Nondefault fault/observation seams for integration tests only.
+test-hooks = ["serial-nexus-core/test-hooks"]

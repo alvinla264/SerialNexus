@@ -481,6 +481,7 @@ impl App {
             // explicitly tear down the owner transport so the core observes
             // EOF and revokes the listener and credentials.
             self.client.shutdown_transport();
+            self.clear_pairing_surfaces();
             self.state.sharing.clear_session();
             self.state.close_share_view();
         }
@@ -1192,6 +1193,7 @@ impl App {
         match self.client.start_sharing_expected(bind, devices, expected) {
             Ok(info) => {
                 self.state.sharing.active = true;
+                self.clear_pairing_surfaces();
                 self.state.sharing.pairing = Some(info);
                 self.sync_share_status();
                 self.state.view = View::Share;
@@ -1232,6 +1234,7 @@ impl App {
                     self.state.warning(message.clone());
                     Err(message)
                 } else {
+                    self.clear_pairing_surfaces();
                     self.state.sharing.clear_session();
                     Err(error.to_string())
                 }
@@ -1249,8 +1252,8 @@ impl App {
     }
 
     /// Open the form that saves one endpoint's MCP/AI pairing. A long key only
-    /// writes the private pairing file. A compact AI key performs an explicit,
-    /// user-initiated enrollment exchange and then asks before saving. It never
+    /// writes the private pairing file. The compact sharing key performs an
+    /// explicit, user-initiated AI enrollment exchange and then asks before saving. It never
     /// requests control or changes sharing.
     pub fn start_mcp_pair(&mut self) {
         if self.refuse_if_unsaved_settings() {
@@ -1525,6 +1528,13 @@ impl App {
     }
 
     /// Take the pending clipboard request, if any.
+    /// These are owned key copies independent of the owner response. Never
+    /// leave a stale key queued for Copy/Show after revocation or rotation.
+    fn clear_pairing_surfaces(&mut self) {
+        self.state.clipboard_copy = None;
+        self.state.show_key = None;
+    }
+
     pub fn take_clipboard_copy(&mut self) -> Option<ClipboardCopy> {
         self.state.clipboard_copy.take()
     }
@@ -1610,6 +1620,7 @@ impl App {
         }
         match self.client.stop_sharing() {
             Ok(()) => {
+                self.clear_pairing_surfaces();
                 self.state.sharing.clear_session();
                 self.state.share_confirm = None;
                 self.state.share_error = None;
@@ -1715,9 +1726,13 @@ impl App {
                 .select_share_row(crate::state::ShareRow::RefreshKeys);
             return;
         }
+        if !crate::render::refresh_disclosure_fits(&self.state) {
+            return;
+        }
         self.state.share_confirm = None;
         match self.client.rotate_share_keys() {
             Ok(info) => {
+                self.clear_pairing_surfaces();
                 self.state.sharing.pairing = Some(info);
                 self.state.share_error = None;
                 self.state.set_notice(Notice::info(
@@ -1729,6 +1744,7 @@ impl App {
                 let uncertain = matches!(
                     error,
                     serial_nexus_client::ClientError::Timeout(_)
+                        | serial_nexus_client::ClientError::WriteUncertain(_)
                         | serial_nexus_client::ClientError::Disconnected(_)
                         | serial_nexus_client::ClientError::Io(_)
                         | serial_nexus_client::ClientError::UnexpectedResponse(_)
@@ -1741,6 +1757,7 @@ impl App {
                         // the fail-closed path that stops the session.
                         self.client.shutdown_transport();
                     }
+                    self.clear_pairing_surfaces();
                     self.state.sharing.clear_session();
                     self.state.share_error = Some(if stopped {
                         "the refresh outcome is unknown, so sharing was stopped; start again for fresh keys"
@@ -1928,9 +1945,6 @@ impl App {
                 return;
             }
         };
-        let candidate_bind = prepared
-            .bound
-            .expect("the client API requires a bound replacement endpoint");
         match self.client.commit_share_rebind(prepared.token.clone()) {
             Ok(info) => {
                 publication.confirm();
@@ -1940,6 +1954,7 @@ impl App {
                 } else {
                     self.state.commit_share_draft();
                 }
+                self.clear_pairing_surfaces();
                 self.state.sharing.pairing = Some(info);
                 self.sync_share_status();
                 self.state.info(
@@ -1949,40 +1964,25 @@ impl App {
             Err(error) => {
                 let uncertain = matches!(
                     error,
-                    ClientError::Timeout(_) | ClientError::WriteUncertain(_)
+                    ClientError::Timeout(_)
+                        | ClientError::WriteUncertain(_)
+                        | ClientError::Disconnected(_)
+                        | ClientError::Io(_)
+                        | ClientError::UnexpectedResponse(_)
                 );
-                let observed = if uncertain {
-                    self.client.sharing_status().ok()
-                } else {
-                    None
-                };
-                if let Some(snapshot) = observed.clone() {
-                    self.state.apply_sharing_snapshot(snapshot);
-                }
-                let active_bind = self
-                    .state
-                    .sharing
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.bind);
-                let committed_without_response = uncertain && active_bind == Some(candidate_bind);
-                let outcome_unknown = uncertain && observed.is_none();
                 let rollback = publication.rollback();
-                if committed_without_response || outcome_unknown {
+                if uncertain {
                     // The new session's one-time secrets were not received.
                     // Fail closed rather than leave an active listener whose
                     // credentials cannot be shown; preserve the draft and
                     // restore the previous preferences where possible.
                     let stop = self.client.stop_sharing();
-                    if stop.is_ok() {
-                        self.state.sharing.clear_session();
-                    } else {
-                        // If the core cannot be reached, close the owner
-                        // transport so owner-loss revocation stops the
-                        // listener, and do not keep showing old one-time keys.
+                    if stop.is_err() {
+                        // Owner loss revokes the listener if Stop cannot be confirmed.
                         self.client.shutdown_transport();
-                        self.state.sharing.pairing = None;
                     }
+                    self.clear_pairing_surfaces();
+                    self.state.sharing.clear_session();
                     self.restore_settings_checklists(
                         original_draft_checked,
                         original_pending_checked,
@@ -2354,6 +2354,7 @@ impl App {
                     )
                 );
                 if ended {
+                    self.clear_pairing_surfaces();
                     self.state.sharing.clear_session();
                     self.state.close_share_view();
                     self.state
@@ -2582,6 +2583,7 @@ impl App {
     /// event-loop error, so this terminal never leaves a listener or a remote
     /// session behind.
     pub fn shutdown(&mut self) {
+        self.clear_pairing_surfaces();
         if self.state.sharing.active {
             let _ = self.client.stop_sharing();
             self.state.sharing.clear_session();

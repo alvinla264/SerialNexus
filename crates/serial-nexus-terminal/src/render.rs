@@ -366,6 +366,31 @@ pub struct ShareLayout {
     pub hints: Rect,
 }
 
+const REFRESH_DISCLOSURE: &str = "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?";
+
+/// Consent is available only when the entire disclosure and control fit.
+pub fn refresh_disclosure_fits(state: &AppState) -> bool {
+    let right = Rect::new(
+        0,
+        0,
+        state.cols().min(u16::MAX as usize) as u16,
+        state.rows().min(u16::MAX as usize) as u16,
+    );
+    let Some(layout) = share_layout(state, right) else {
+        return false;
+    };
+    let required = wrap_line(
+        &format!(" {REFRESH_DISCLOSURE} "),
+        right.width.max(1) as usize,
+    )
+    .len();
+    layout
+        .error
+        .is_some_and(|area| area.height as usize >= required)
+        && layout.form.height > 0
+        && right.width as usize >= "▸ [ Confirm refresh ]".chars().count()
+}
+
 fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     if right.height < 2 || right.width < 12 {
         return None;
@@ -384,7 +409,7 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
                 "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
             }
             Some(crate::state::ShareConfirm::Refresh) => {
-                "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
+                REFRESH_DISCLOSURE
             }
             _ => "",
         };
@@ -1332,7 +1357,11 @@ pub fn share_max_scroll(state: &AppState) -> usize {
         let disclosure = compact_disclosure_rows(pairing, width);
         let height = layout.details.height as usize;
         if height <= disclosure {
-            return 0;
+            return COMPACT_WARNING_LINES
+                .iter()
+                .map(|line| wrap_line(line, width).len())
+                .sum::<usize>()
+                .saturating_sub(height.max(1));
         }
         let rest = pairing_lines(state)
             .iter()
@@ -1519,9 +1548,9 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             crate::state::ShareRow::ShowHuman => {
                 if state.pairing_long || !cfg!(feature = "compact-keys") {
                     format!("{marker} [ Show human key ]")
-                } else if !compact_disclosure_fits(state) {
-                    format!("{marker} [ Enlarge pane to show key ]")
                 } else {
+                    // Show has its own full-screen fit check, independent of
+                    // the split panel's disclosure capacity.
                     format!("{marker} [ Show sharing key ]")
                 }
             }
@@ -1535,7 +1564,11 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             }
             crate::state::ShareRow::RefreshKeys => {
                 if state.share_confirm == Some(crate::state::ShareConfirm::Refresh) {
-                    format!("{marker} [ Confirm refresh ]")
+                    if refresh_disclosure_fits(state) {
+                        format!("{marker} [ Confirm refresh ]")
+                    } else {
+                        format!("{marker} [ Enlarge to confirm ]")
+                    }
                 } else {
                     format!("{marker} [ Refresh keys ]  rotates all keys and disconnects clients")
                 }
@@ -1565,29 +1598,34 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
             && cfg!(feature = "compact-keys")
             && !compact_disclosure_fits(state)
         {
-            // Keep the combined-access warning visible even when the pane is
-            // too short for the key; only the key/Copy/Show action is withheld.
+            // Scroll the complete warning when the pane is too short. Key
+            // characters and Copy stay withheld; Show checks its own surface.
             let width = layout.details.width.max(1) as usize;
             let mut row = 0usize;
-            for line in COMPACT_WARNING_LINES {
-                for text in wrap_line(line, width) {
-                    if row >= layout.details.height as usize {
-                        break;
-                    }
-                    put(
-                        buffer,
-                        Rect::new(
-                            layout.details.x,
-                            layout.details.y + row as u16,
-                            layout.details.width,
-                            1,
-                        ),
-                        0,
-                        &text,
-                        RStyle::default(),
-                    );
-                    row += 1;
+            let warning: Vec<String> = COMPACT_WARNING_LINES
+                .iter()
+                .flat_map(|line| wrap_line(line, width))
+                .collect();
+            let offset = state
+                .pairing_scroll
+                .min(warning.len().saturating_sub(layout.details.height as usize));
+            for text in warning.iter().skip(offset) {
+                if row >= layout.details.height as usize {
+                    break;
                 }
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    text,
+                    RStyle::default(),
+                );
+                row += 1;
             }
             if row < layout.details.height as usize {
                 put(
@@ -1677,7 +1715,7 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         let text = state.share_error.as_deref().unwrap_or(if rebind_warning {
             "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
         } else if refresh_warning {
-            "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?"
+            REFRESH_DISCLOSURE
         } else {
             ""
         });

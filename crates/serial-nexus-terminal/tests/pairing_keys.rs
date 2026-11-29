@@ -648,6 +648,73 @@ fn an_add_raced_by_an_existing_endpoint_needs_new_replace_consent() {
 
 /// A real TCP forward, not a rewritten PairedHost fixture. Both the form's
 /// enrollment and the saved legacy reconnect must traverse it.
+struct CountedForward {
+    address: std::net::SocketAddr,
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CountedForward {
+    fn new(host: std::net::SocketAddr) -> Self {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("forward bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address");
+        let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, done) = (count.clone(), stop.clone());
+        let worker = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let (mut downstream, _) = match listener.accept() {
+                    Ok(peer) => peer,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut upstream) = std::net::TcpStream::connect(host) else {
+                    continue;
+                };
+                let mut read = downstream.try_clone().expect("read");
+                let mut write = upstream.try_clone().expect("write");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut read, &mut write);
+                    let _ = write.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut upstream, &mut downstream);
+                    let _ = downstream.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        Self {
+            address,
+            count,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountedForward {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("forward joins");
+        }
+    }
+}
+
 fn forward_to(
     host: std::net::SocketAddr,
     ip: Ipv4Addr,
@@ -1165,6 +1232,772 @@ fn full_session_output_worker() {
         "SER26 intentional crash-report control: {:?} {:?}",
         host.info, enrolled
     );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+#[ignore = "invoked as a real subprocess by the core crash lifecycle test"]
+fn core_process_lifecycle_worker() {
+    let socket = std::env::var_os("SNX_TEST_CORE_SOCKET").expect("worker socket");
+    let path = std::env::var("SNX_TEST_SERIAL_PATH").expect("worker serial path");
+    let _lister = PortListerGuard::from_path(path);
+    let config = serial_nexus_core::CoreConfig {
+        socket: socket.into(),
+        ..Default::default()
+    };
+    serial_nexus_core::server::run(config).expect("worker core server");
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn actual_core_process_crash_restart_refuses_old_authority_on_the_new_live_listener() {
+    use std::process::{Child, Command, Stdio};
+    struct CoreProcess(Child);
+    impl Drop for CoreProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let _lister = PortListerGuard::from_path(device.path.clone());
+    let directory = TempDir::new().expect("process core");
+    let socket = directory.path().join("core.sock");
+    let binary = std::env::current_exe().expect("test executable");
+    let spawn = || {
+        CoreProcess(
+            Command::new(&binary)
+                .args(["--ignored", "--exact", "core_process_lifecycle_worker"])
+                .env("SNX_TEST_CORE_SOCKET", &socket)
+                .env("SNX_TEST_SERIAL_PATH", &device.path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start core server process"),
+        )
+    };
+    let mut process = spawn();
+    support::wait_until(Duration::from_secs(5), || {
+        std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    });
+    let owner = connect(&socket, ClientInfo::human("process-owner"));
+    let old = owner
+        .start_sharing(
+            ShareBind::new(Ipv4Addr::LOCALHOST.into(), 0),
+            vec![device.path.clone()],
+        )
+        .expect("old share");
+    let (_local, local_socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&local_socket);
+    terminal.fill_mcp("127.0.0.1", old.bind.port(), &old.compact.encode());
+    terminal.app.submit_mcp_pair();
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        terminal.peers.exists(),
+        "real form consent saves before crash"
+    );
+    process.0.kill().expect("abrupt SIGKILL");
+    process.0.wait().expect("crashed core reaped");
+    assert!(
+        std::net::TcpStream::connect(old.bind).is_err(),
+        "crash closes old listener"
+    );
+    process = spawn();
+    support::wait_until(Duration::from_secs(5), || {
+        std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    });
+    let owner = connect(&socket, ClientInfo::human("restarted-owner"));
+    let new = owner
+        .start_sharing(
+            ShareBind::new(old.bind.ip(), old.bind.port()),
+            vec![device.path.clone()],
+        )
+        .expect("new live share same endpoint");
+    assert!(
+        new.compact != old.compact,
+        "restart generates independent compact authority"
+    );
+    let endpoint = serial_nexus_client::RemoteEndpoint::from_socket_addr(new.bind);
+    assert!(
+        serial_nexus_client::RemoteClient::connect_compact(
+            endpoint,
+            &old.compact,
+            Duration::from_secs(3)
+        )
+        .is_err(),
+        "new live listener rejects old compact key"
+    );
+    let peers =
+        serial_nexus_client::Peers::load(&terminal.peers).expect("reload saved old credential");
+    let saved = peers.find(&endpoint).expect("old saved endpoint");
+    assert!(
+        serial_nexus_client::RemoteClient::connect_to(
+            endpoint,
+            &saved.paired,
+            &saved.secret,
+            None,
+            Duration::from_secs(3)
+        )
+        .is_err(),
+        "new live listener rejects persisted old AI trust"
+    );
+    let fresh = serial_nexus_client::RemoteClient::connect_compact(
+        endpoint,
+        &new.compact,
+        Duration::from_secs(3),
+    )
+    .expect("new listener is truly live");
+    fresh.list_devices().expect("actual fresh request");
+    terminal.app.shutdown();
+    drop(process);
+}
+
+#[test]
+fn lost_or_unexpected_real_commit_reply_clears_cached_keys_and_stops_sharing() {
+    use serial_nexus_protocol::{Request, RequestMessage, ResponseData, ServerMessage};
+    use serial_nexus_terminal::state::{ShareConfirm, ShareRow};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let _guard = serial_test();
+    for disconnect in [false, true] {
+        let device = SimulatedDevice::new();
+        let _lister = PortListerGuard::from_path(device.path.clone());
+        let (_core, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+        let proxy_dir = TempDir::new().expect("proxy");
+        let proxy_path = proxy_dir.path().join("owner.sock");
+        let listener = UnixListener::bind(&proxy_path).expect("proxy listener");
+        let core_socket = socket.clone();
+        let saw_commit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = saw_commit.clone();
+        let worker = std::thread::spawn(move || {
+            let (mut downstream, _) = listener.accept().expect("owner");
+            let mut upstream = UnixStream::connect(core_socket).expect("core");
+            let mut response_reader = BufReader::new(upstream.try_clone().expect("response read"));
+            let mut request_reader = BufReader::new(downstream.try_clone().expect("read"));
+            let commit_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let id = commit_id.clone();
+            let requests = std::thread::spawn(move || {
+                let mut line = Vec::new();
+                while request_reader
+                    .read_until(b'\n', &mut line)
+                    .is_ok_and(|size| size > 0)
+                {
+                    let request: RequestMessage = serde_json::from_slice(&line).expect("request");
+                    if matches!(request.request, Request::ShareRebindCommit(_)) {
+                        id.store(request.id, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if upstream.write_all(&line).is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+            });
+            let mut line = Vec::new();
+            while response_reader
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|size| size > 0)
+            {
+                let message: ServerMessage = serde_json::from_slice(&line).expect("response");
+                if let ServerMessage::Response {
+                    id,
+                    result: ResponseData::ShareStarted(_),
+                } = message
+                {
+                    if id == commit_id.load(std::sync::atomic::Ordering::SeqCst) {
+                        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if disconnect {
+                            let _ = downstream.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
+                        line = serde_json::to_vec(&ServerMessage::Response {
+                            id,
+                            result: ResponseData::Pong,
+                        })
+                        .expect("unexpected response");
+                        line.push(b'\n');
+                    }
+                }
+                if downstream.write_all(&line).is_err() {
+                    break;
+                }
+                line.clear();
+            }
+            let _ = downstream.shutdown(std::net::Shutdown::Both);
+            requests.join().expect("requests joined");
+        });
+        let xdg = TempDir::new().expect("settings");
+        let settings_path = xdg.path().join("terminal.json");
+        let store = SettingsStore::at(&settings_path);
+        let settings = store.load_or_create().expect("settings");
+        let owner = connect(&proxy_path, ClientInfo::human("owner-fault"));
+        let info = owner
+            .start_sharing(
+                ShareBind::new(Ipv4Addr::LOCALHOST.into(), 0),
+                vec![device.path.clone()],
+            )
+            .expect("start");
+        let mut app = App::with_preferences(owner, 40, 110, settings, Some(store));
+        app.state.sharing.active = true;
+        app.state.sharing.pairing = Some(info.clone());
+        app.open_share();
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("new bind");
+        let replacement = reservation.local_addr().expect("address");
+        drop(reservation);
+        app.state.port_text = replacement.port().to_string();
+        app.state.select_share_row(ShareRow::Save);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.state.share_confirm, Some(ShareConfirm::Rebind));
+        // Pending clipboard/fullscreen surfaces are separate owned caches,
+        // not fields of SharingState's owner response.
+        app.copy_pairing_key(PairingRole::Human);
+        app.show_pairing_key(PairingRole::Human);
+        assert!(
+            app.state.clipboard_copy.is_some() && app.state.show_key.is_some(),
+            "key surfaces were not staged"
+        );
+        app.handle_key(Key::Enter);
+        assert!(
+            saw_commit.load(std::sync::atomic::Ordering::SeqCst),
+            "real core committed before reply loss"
+        );
+        assert!(
+            app.state.sharing.pairing.is_none()
+                && !app.state.sharing.active
+                && app.state.clipboard_copy.is_none()
+                && app.state.show_key.is_none(),
+            "uncertain commit clears all cached key surfaces"
+        );
+        assert!(
+            app.state
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains("unknown")
+                    && !notice.text.contains("previous share is unchanged")),
+            "uncertainty never claims rollback"
+        );
+        support::wait_until(Duration::from_secs(3), || {
+            std::net::TcpStream::connect(replacement).is_err()
+        });
+        let persisted = SettingsStore::at(&settings_path)
+            .load_or_create()
+            .expect("reload settings");
+        assert_eq!(
+            persisted.share_port, 7331,
+            "reversible preferences publication rolled back"
+        );
+        app.shutdown();
+        drop(app);
+        worker.join().expect("proxy joined");
+    }
+}
+
+#[test]
+fn real_paused_host_reports_both_form_failures_without_retry_or_save() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let forward = CountedForward::new(host.info.bind);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    let wrong = serial_nexus_protocol::CompactKey::generate().expect("wrong key");
+    for _ in 0..5 {
+        terminal.fill_mcp("127.0.0.1", forward.address.port(), &wrong.encode());
+        terminal.app.submit_mcp_pair();
+    }
+    assert!(
+        terminal.mcp_error().contains("paused"),
+        "fifth bad proof shows pause"
+    );
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(
+        terminal.mcp_error().contains("paused"),
+        "correct enrollment reports active pause"
+    );
+    assert!(!terminal.peers.exists(), "pause never saves");
+    let form = terminal.app.state.mcp_pair.as_ref().expect("form");
+    assert!(
+        !form.confirm_replace && form.enrollment.is_none(),
+        "pause never offers consent"
+    );
+    terminal.open_connect();
+    terminal.fill_connect(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_connect();
+    assert!(
+        terminal.form_error().contains("paused"),
+        "Human form reports active pause"
+    );
+    assert!(
+        terminal.app.state.remote_labels.is_empty(),
+        "paused form creates no session"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        forward.attempts(),
+        7,
+        "both paused outcomes are final with no automatic retry"
+    );
+    assert_no_secret_in(&terminal.form_error(), &host.info);
+    terminal.app.shutdown();
+}
+
+#[test]
+fn actual_sidebar_dismiss_leaves_the_compact_panel_grant_and_copy_intact() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    use serial_nexus_terminal::state::{Focus, SidebarButton};
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let Host {
+        _core,
+        owner,
+        info,
+        _lister,
+    } = start_host(&device);
+    let mut app = App::new(owner, 40, 110);
+    app.state.sharing.active = true;
+    app.state.sharing.pairing = Some(info.clone());
+    app.open_share();
+    app.state.warning("serious unrelated sidebar warning");
+    app.state.focus = Focus::Sidebar;
+    app.state.selected_button = Some(SidebarButton::Dismiss);
+    assert!(app.state.has_warning(), "real serious notice pending");
+    app.handle_key(Key::Enter);
+    assert!(
+        !app.state.has_warning(),
+        "Enter activates actual sidebar Dismiss"
+    );
+    app.state.focus = Focus::Right;
+    let area = Rect::new(0, 0, 140, 42);
+    let right = serial_nexus_terminal::render::panes(area).right;
+    app.resize_stream(right.height as usize, right.width as usize);
+    let mut buffer = Buffer::empty(area);
+    serial_nexus_terminal::render::render(&app.state, &mut buffer, area);
+    let text = (right.y..right.y + right.height)
+        .flat_map(|y| (right.x..right.x + right.width).map(move |x| (x, y)))
+        .map(|position| buffer[position].symbol())
+        .collect::<String>();
+    let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    for fact in ["Onesharingkey:aHumanclientcanconnect,andanAIpeercanenroll.", "Anyonewhohasitcandobothandcanpretendtobethishost.", "AnAIenrollmentalsoreceivesthissession'sAIcredential;itworksuntilRefreshkeys,endpointhandover,orStopsharing."] {
+        assert!(text.contains(fact), "Dismiss cannot remove a mandatory panel fact");
+    }
+    app.copy_pairing_key(PairingRole::Human);
+    assert!(
+        app.take_clipboard_copy()
+            .is_some_and(|copy| copy.key == info.compact.encode()),
+        "dismissed sidebar never changes actual key"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn compact_replace_edit_cancel_and_cached_consent_preserve_files_without_redial() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let forward = CountedForward::new(host.info.bind);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    let endpoint = serial_nexus_client::RemoteEndpoint::from_socket_addr(forward.address);
+    // Seed an existing endpoint and a distinct peer. Neither may change until consent.
+    let mut paired = host.info.host.clone();
+    paired.address = forward.address;
+    paired.host_cert_fingerprint_sha256 = "ab".repeat(32);
+    // Existing independently pinned Long trust must not be replaced by
+    // shared-key host proof until explicit replacement consent.
+    serial_nexus_client::save_peer(
+        &terminal.peers,
+        endpoint,
+        paired,
+        serial_nexus_protocol::PairingSecret {
+            role: PairingRole::Ai,
+            credential: "b2xkLXNlc3Npb24tY3JlZGVudGlhbA".into(),
+        },
+        false,
+    )
+    .expect("seed existing");
+    let other = serial_nexus_client::RemoteEndpoint::new("127.0.0.2".parse().expect("ip"), 7000);
+    let mut paired = host.info.host.clone();
+    paired.address = other.socket_addr();
+    paired.host_name = "127.0.0.2".into();
+    serial_nexus_client::save_peer(
+        &terminal.peers,
+        other,
+        paired,
+        host.info.ai.clone(),
+        false,
+    )
+    .expect("seed other");
+    let before = std::fs::read(&terminal.peers).expect("before");
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(
+        terminal.mcp_error().contains("replaces the existing entry"),
+        "replacement is disclosed"
+    );
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "review changes no bytes"
+    );
+    assert_eq!(forward.attempts(), 1);
+    terminal.app.handle_key(Key::Esc);
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "cancel changes no bytes"
+    );
+    assert_eq!(forward.attempts(), 1);
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert_eq!(forward.attempts(), 2);
+    terminal.app.state.mcp_pair.as_mut().expect("form").field = McpField::Key;
+    terminal.app.handle_key(Key::Backspace);
+    let form = terminal.app.state.mcp_pair.as_ref().expect("edited");
+    assert!(
+        !form.confirm_replace && form.enrollment.is_none(),
+        "edit invalidates enrollment and consent"
+    );
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert_eq!(forward.attempts(), 2, "editing or save never reenrolls");
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "edit cannot approve cached result"
+    );
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert_eq!(forward.attempts(), 3);
+    host.owner.stop_sharing().expect("stop before cached save");
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        terminal.app.state.mcp_pair.is_none(),
+        "cached replacement saves with distinct consent"
+    );
+    assert_eq!(forward.attempts(), 3, "save cannot redial");
+    let saved = serial_nexus_client::Peers::load(&terminal.peers).expect("load");
+    assert_eq!(saved.len(), 2, "other entry retained");
+    let replacement = saved.find(&endpoint).expect("replacement");
+    assert!(
+        replacement.secret.credential == host.info.ai.credential
+            && replacement.paired.host_cert_fingerprint_sha256
+                == host.info.host.host_cert_fingerprint_sha256,
+        "consent replaces old pinned authority with verified enrollment"
+    );
+    let retained = saved.find(&other).expect("other entry");
+    assert!(
+        retained.secret.credential == host.info.ai.credential
+            && retained.paired.host_name == "127.0.0.2",
+        "other authority is preserved exactly"
+    );
+    terminal.app.shutdown();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn unsupported_actual_host_is_final_in_both_receiving_forms() {
+    use serial_nexus_core::share::refresh_test_hooks::refuse_next_compact_as_unsupported;
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let forward = CountedForward::new(host.info.bind);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    refuse_next_compact_as_unsupported();
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(
+        terminal
+            .mcp_error()
+            .contains("does not support compact pairing"),
+        "enrollment reports unsupported"
+    );
+    assert!(!terminal.peers.exists(), "unsupported never saves");
+    let form = terminal.app.state.mcp_pair.as_ref().expect("form");
+    assert!(
+        !form.confirm_replace && form.enrollment.is_none(),
+        "unsupported never offers consent"
+    );
+    refuse_next_compact_as_unsupported();
+    terminal.open_connect();
+    terminal.fill_connect(
+        "127.0.0.1",
+        forward.address.port(),
+        &host.info.compact.encode(),
+    );
+    terminal.app.submit_connect();
+    assert!(
+        terminal
+            .form_error()
+            .contains("does not support compact pairing"),
+        "Human form reports unsupported"
+    );
+    assert!(
+        terminal.app.state.remote_labels.is_empty(),
+        "unsupported creates no session"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        forward.attempts(),
+        2,
+        "unsupported is final without fallback or retry"
+    );
+    assert_no_secret_in(&terminal.form_error(), &host.info);
+    terminal.app.shutdown();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn signed_invalid_enrollments_are_refused_by_the_actual_form_before_consent_or_file() {
+    use serial_nexus_core::share::refresh_test_hooks::{corrupt_next_enrollment, EnrollmentFault};
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let host = start_host(&device);
+    let forward = CountedForward::new(host.info.bind);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    for (index, fault) in [
+        EnrollmentFault::WrongRole,
+        EnrollmentFault::EmptyCa,
+        EnrollmentFault::InvalidCa,
+        EnrollmentFault::BadPin,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        corrupt_next_enrollment(fault);
+        terminal.fill_mcp(
+            "127.0.0.1",
+            forward.address.port(),
+            &host.info.compact.encode(),
+        );
+        terminal.app.submit_mcp_pair();
+        let form = terminal.app.state.mcp_pair.as_ref().expect("refused form");
+        assert!(
+            !form.confirm_replace && form.pending_prompt.is_none() && form.enrollment.is_none(),
+            "signed invalid payload never reaches save review"
+        );
+        assert!(form.error.is_some(), "invalid payload refusal is visible");
+        assert_no_secret_in(&terminal.mcp_error(), &host.info);
+        terminal.app.handle_key(Key::Ctrl('s'));
+        assert!(
+            !terminal.peers.exists(),
+            "invalid authority never creates a peer file"
+        );
+        assert_eq!(
+            forward.attempts(),
+            index + 1,
+            "invalid payload is final without retry"
+        );
+    }
+    terminal.app.shutdown();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn rerouted_legitimate_key_enrolls_a_durable_rogue_through_receiving_consent() {
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let legitimate = start_host(&device);
+    serial_nexus_core::share::refresh_test_hooks::set_next_host_compact_key(
+        legitimate.info.compact.clone(),
+    );
+    let rogue = start_host(&device);
+    assert!(
+        legitimate.info.compact == rogue.info.compact,
+        "actual rogue holds the legitimate key"
+    );
+    let forward = CountedForward::new(rogue.info.bind);
+    let (_local, socket) = start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let mut terminal = Terminal::new(&socket);
+    terminal.fill_mcp(
+        "127.0.0.1",
+        forward.address.port(),
+        &legitimate.info.compact.encode(),
+    );
+    terminal.app.submit_mcp_pair();
+    assert!(terminal
+        .app
+        .state
+        .mcp_pair
+        .as_ref()
+        .expect("review")
+        .enrollment
+        .is_some());
+    assert!(
+        !terminal.peers.exists(),
+        "rerouted enrollment still requires consent"
+    );
+    terminal.app.handle_key(Key::Ctrl('s'));
+    let before = std::fs::read(&terminal.peers).expect("consented file");
+    let endpoint = serial_nexus_client::RemoteEndpoint::from_socket_addr(forward.address);
+    let reconnect = || {
+        let peers = serial_nexus_client::Peers::load(&terminal.peers).expect("reload saved rogue");
+        let saved = peers.find(&endpoint).expect("saved");
+        assert!(
+            saved.secret.credential == rogue.info.ai.credential
+                && saved.secret.credential != legitimate.info.ai.credential,
+            "receiving form saved rogue authority"
+        );
+        serial_nexus_client::RemoteClient::connect_to(
+            endpoint,
+            &saved.paired,
+            &saved.secret,
+            None,
+            Duration::from_secs(3),
+        )
+        .expect("rogue remains usable")
+        .list_devices()
+        .expect("rogue actual request");
+    };
+    reconnect();
+    legitimate
+        .owner
+        .rotate_share_keys()
+        .expect("legitimate refresh");
+    reconnect();
+    legitimate.owner.stop_sharing().expect("legitimate stop");
+    reconnect();
+    legitimate
+        .owner
+        .start_sharing(
+            ShareBind::new(Ipv4Addr::LOCALHOST.into(), 0),
+            vec![device.path.clone()],
+        )
+        .expect("legitimate restart");
+    reconnect();
+    assert!(
+        std::fs::read(&terminal.peers).is_ok_and(|bytes| bytes == before),
+        "legitimate lifecycle cannot edit rogue trust"
+    );
+    terminal.app.shutdown();
+}
+
+#[test]
+fn short_share_panel_scrolls_the_whole_warning_without_exposing_copy() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let Host {
+        _core,
+        owner,
+        info,
+        _lister,
+    } = start_host(&device);
+    let mut app = App::new(owner, 8, 55);
+    app.state.sharing.active = true;
+    app.state.sharing.pairing = Some(info.clone());
+    app.open_share();
+    let area = Rect::new(0, 0, 80, 10);
+    let right = serial_nexus_terminal::render::panes(area).right;
+    app.resize_stream(right.height as usize, right.width as usize);
+    let frame = |app: &App| {
+        let mut buffer = Buffer::empty(area);
+        serial_nexus_terminal::render::render(&app.state, &mut buffer, area);
+        (right.y..right.y + right.height)
+            .flat_map(|y| (right.x..right.x + right.width).map(move |x| (x, y)))
+            .map(|position| buffer[position].symbol())
+            .collect::<String>()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    let first = frame(&app);
+    assert!(first.contains("Onesharingkey:"), "warning starts visible");
+    assert!(
+        !first.contains("endpointhandover,orStopsharing."),
+        "short pane cannot initially fit the warning tail"
+    );
+    app.handle_key(Key::PageDown);
+    let last = frame(&app);
+    assert!(
+        last.contains("endpointhandover,orStopsharing."),
+        "scroll reaches full credential lifetime disclosure"
+    );
+    assert!(
+        !last.contains(&info.compact.encode()),
+        "short panel never reveals key without full warning"
+    );
+    app.copy_pairing_key(PairingRole::Human);
+    assert!(
+        app.take_clipboard_copy().is_none(),
+        "scrolling never bypasses same-frame Copy requirement"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn refresh_refuses_a_clipped_disclosure_and_preserves_live_authority() {
+    use serial_nexus_terminal::state::{ShareConfirm, ShareRow};
+    let _guard = serial_test();
+    let device = SimulatedDevice::new();
+    let Host {
+        _core,
+        owner,
+        info,
+        _lister,
+    } = start_host(&device);
+    let mut app = App::new(owner, 40, 110);
+    app.state.sharing.active = true;
+    app.state.sharing.pairing = Some(info.clone());
+    app.open_share();
+    app.state.select_share_row(ShareRow::RefreshKeys);
+    app.handle_key(Key::Enter);
+    assert_eq!(app.state.share_confirm, Some(ShareConfirm::Refresh));
+    app.resize_stream(4, 30);
+    app.handle_key(Key::Enter);
+    assert_eq!(
+        app.state.share_confirm,
+        Some(ShareConfirm::Refresh),
+        "clipped disclosure must not rotate"
+    );
+    let current = &app
+        .state
+        .sharing
+        .pairing
+        .as_ref()
+        .expect("pairing retained")
+        .compact;
+    assert!(
+        current == &info.compact,
+        "clipped confirmation keeps cached authority"
+    );
+    let remote = serial_nexus_client::RemoteClient::connect_compact(
+        serial_nexus_client::RemoteEndpoint::from_socket_addr(info.host.address),
+        &info.compact,
+        Duration::from_secs(3),
+    )
+    .expect("old authority still works after refused confirmation");
+    assert_eq!(remote.role(), PairingRole::Human);
+    app.resize_stream(40, 110);
+    app.handle_key(Key::Enter);
+    assert!(
+        app.state.sharing.pairing.as_ref().expect("rotated").compact != info.compact,
+        "visible confirmation rotates"
+    );
+    app.shutdown();
 }
 
 #[test]
