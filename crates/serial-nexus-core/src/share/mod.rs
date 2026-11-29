@@ -33,9 +33,8 @@ use serial_nexus_protocol::{
 use crate::device::DeviceIdentity;
 use crate::engine::{CompactAuthOutcome, Engine, PendingWrite, WriteStart};
 
-/// Test-only compact-exchange hooks. Production never sets them; they exist so
-/// integration tests can pin host nonces or omit the exporter (the required
-/// no-exporter control for the replay test). They carry no authority.
+/// Opt-in integration-test hooks to pin nonces or run the no-exporter control.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod compact_test_hooks {
     use std::sync::{Mutex, OnceLock};
@@ -68,6 +67,51 @@ pub mod compact_test_hooks {
 
     pub(crate) fn omit_exporter() -> bool {
         hooks().lock().expect("compact test hooks").omit_exporter
+    }
+}
+
+/// Observe actual negotiated TLS state at the real listener, before any gate.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod tls_test_hooks {
+    use std::sync::{mpsc::Sender, Mutex};
+
+    pub type Negotiated = (
+        Option<rustls::HandshakeKind>,
+        Option<rustls::ProtocolVersion>,
+    );
+    static OBSERVER: Mutex<Option<(Sender<Negotiated>, usize)>> = Mutex::new(None);
+
+    pub fn observe_next_handshakes(sender: Sender<Negotiated>, count: usize) {
+        assert!(count > 0, "handshake observation count must be positive");
+        *OBSERVER.lock().expect("TLS observer") = Some((sender, count));
+    }
+
+    pub(crate) fn negotiated(connection: &rustls::Connection) {
+        let mut observer = OBSERVER.lock().expect("TLS observer");
+        if let Some((sender, remaining)) = observer.as_mut() {
+            let _ = sender.send((connection.handshake_kind(), connection.protocol_version()));
+            *remaining -= 1;
+            if *remaining == 0 {
+                *observer = None;
+            }
+        }
+    }
+}
+
+fn fresh_host_nonce() -> Result<[u8; 16], ()> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pinned) = compact_test_hooks::host_nonce() {
+        return Ok(pinned);
+    }
+    let mut nonce = [0u8; 16];
+    loop {
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| ())?;
+        if nonce != [0u8; 16] {
+            return Ok(nonce);
+        }
     }
 }
 
@@ -363,6 +407,35 @@ pub fn prepare(
     Ok(Prepared { session, info })
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod refresh_test_hooks {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Material {
+        Compact,
+        Tls,
+        Human,
+        Ai,
+    }
+
+    static FAULT: Mutex<Option<Material>> = Mutex::new(None);
+
+    pub fn fail_next(material: Material) {
+        *FAULT.lock().expect("material fault") = Some(material);
+    }
+
+    pub(crate) fn check_fault(material: Material) -> Result<(), String> {
+        let mut fault = FAULT.lock().expect("material fault");
+        if *fault == Some(material) {
+            *fault = None;
+            return Err("injected material generation failure".into());
+        }
+        Ok(())
+    }
+}
+
 /// Generate a complete new set of session material (Refresh). All fallible
 /// work happens here, before any lock is taken; a failure changes nothing.
 pub fn build_session_keys(
@@ -372,8 +445,16 @@ pub fn build_session_keys(
     compact: CompactKey,
     auth: Arc<Mutex<CompactAuth>>,
 ) -> Result<SessionKeys, String> {
+    #[cfg(feature = "test-hooks")]
+    use refresh_test_hooks::{check_fault, Material};
+    #[cfg(feature = "test-hooks")]
+    check_fault(Material::Tls)?;
     let tls = tls::build(session_id, bind.ip())?;
+    #[cfg(feature = "test-hooks")]
+    check_fault(Material::Human)?;
     let (human, human_credential) = Credential::generate(PairingRole::Human)?;
+    #[cfg(feature = "test-hooks")]
+    check_fault(Material::Ai)?;
     let (ai, ai_credential) = Credential::generate(PairingRole::Ai)?;
     Ok(SessionKeys {
         tls_config: tls.server_config,
@@ -841,6 +922,7 @@ impl SharingSession {
         let mut connections = self.connections.lock().expect("connections lock");
         let removed = connections.remove(&connection_id);
         if let Some(entry) = removed {
+            #[cfg(feature = "test-hooks")]
             crate::engine::lifecycle_test_hooks::pause_connection_close();
             let mut state = self.state.lock().expect("share state lock");
             if entry.authenticated {
@@ -971,6 +1053,8 @@ fn run_connection(
     tlsio::handshake(&mut connection, &mut tcp, handshake_deadline, &mut decoder)
         .map_err(|_| ())?;
     let tls_complete = Instant::now();
+    #[cfg(feature = "test-hooks")]
+    tls_test_hooks::negotiated(&connection);
 
     // Events are droppable for a slow remote peer (it can re-read history);
     // responses and waited-write answers use their own unbounded-by-limit path
@@ -1077,6 +1161,7 @@ fn run_connection(
                 return Err(());
             }
             let message = RemoteRequestMessage::decode(&body).map_err(|_| ())?;
+            #[cfg(feature = "test-hooks")]
             crate::engine::lifecycle_test_hooks::pause_before_dispatch();
             handle_remote_request(
                 engine,
@@ -1166,30 +1251,17 @@ fn run_compact_exchange(
         let _ = tlsio::write_frame(connection, tcp, &frame, deadline);
         return Ok(CompactExchange::Closed);
     }
-    let mut ekm = connection
+    let ekm = connection
         .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
         .map_err(|_| ())?;
-    let hook_nonce = compact_test_hooks::host_nonce();
-    let omit_exporter = compact_test_hooks::omit_exporter();
-    if omit_exporter {
-        // Test-only no-exporter control: the transcript no longer binds the
-        // TLS connection, so only the nonces separate two attempts.
-        ekm = [0u8; 32];
-    }
-    // Fresh host nonce; refuse an all-zero draw (defence in depth).
-    let mut ns = [0u8; 16];
-    if let Some(pinned) = hook_nonce {
-        ns = pinned;
+    // The test control deliberately removes TLS binding, not just freshness.
+    #[cfg(feature = "test-hooks")]
+    let ekm = if compact_test_hooks::omit_exporter() {
+        [0u8; 32]
     } else {
-        loop {
-            ring::rand::SystemRandom::new()
-                .fill(&mut ns)
-                .map_err(|_| ())?;
-            if ns != [0u8; 16] {
-                break;
-            }
-        }
-    }
+        ekm
+    };
+    let ns = fresh_host_nonce()?;
     let challenge = CompactChallenge::new(ns);
     let frame = encode_frame(&challenge).map_err(|_| ())?;
     tlsio::write_frame(connection, tcp, &frame, deadline).map_err(|_| ())?;
@@ -1209,6 +1281,7 @@ fn run_compact_exchange(
         .as_deref()
         .map(|name| name.chars().take(64).collect::<String>())
         .or_else(|| Some("remote".to_string()));
+    #[cfg(feature = "test-hooks")]
     crate::engine::lifecycle_test_hooks::pause_before_compact_auth();
     let outcome = engine.authenticate_compact(
         session,
@@ -1221,6 +1294,8 @@ fn run_compact_exchange(
         events,
         name,
     );
+    #[cfg(feature = "test-hooks")]
+    crate::engine::lifecycle_test_hooks::pause_compact_auth_done();
     match outcome {
         CompactAuthOutcome::Session {
             client_id: id,

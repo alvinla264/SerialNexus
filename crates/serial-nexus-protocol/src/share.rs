@@ -683,12 +683,36 @@ pub struct ShareStopped {
 ///
 /// The role is not part of this message: the core derives it from which
 /// credential matched, so a client can never ask for more than it paired for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAuth {
     pub credential: String,
     pub protocol: u32,
     #[serde(default)]
     pub client: Option<ClientInfo>,
+}
+
+impl std::fmt::Debug for RemoteAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAuth")
+            .field("credential", &"<redacted>")
+            .field("protocol", &self.protocol)
+            .field("client", &self.client)
+            .finish()
+    }
+}
+
+#[test]
+fn remote_auth_debug_redacts_credentials() {
+    let credential = "synthetic-auth-credential";
+    let auth = RemoteAuth {
+        credential: credential.into(),
+        protocol: SHARE_PROTOCOL_VERSION,
+        client: None,
+    };
+    assert!(
+        !format!("{auth:?}").contains(credential),
+        "legacy authentication Debug disclosed its credential"
+    );
 }
 
 /// Answer to [`RemoteAuth`]. Never contains a credential.

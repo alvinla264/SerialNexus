@@ -220,7 +220,9 @@ struct FakeState {
     live_ports: AtomicUsize,
     incoming: Mutex<VecDeque<u8>>,
     fail_reads: AtomicBool,
+    reads: AtomicUsize,
     block_writes: AtomicBool,
+    writes_started: AtomicUsize,
     written: Mutex<Vec<u8>>,
     /// Every buffer passed to `write`, including calls that then fail, so a
     /// replay attempt is visible even when it writes nothing.
@@ -249,6 +251,7 @@ impl Drop for FakePort {
 
 impl Read for FakePort {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.state.reads.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_reads.load(Ordering::SeqCst) {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
@@ -268,6 +271,7 @@ impl Read for FakePort {
 
 impl Write for FakePort {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.state.writes_started.fetch_add(1, Ordering::SeqCst);
         while self.state.block_writes.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -380,7 +384,9 @@ fn a_partial_serial_write_reports_uncertainty_and_is_never_replayed() {
         live_ports: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
         block_writes: AtomicBool::new(false),
+        writes_started: AtomicUsize::new(0),
         written: Mutex::new(Vec::new()),
         attempts: Mutex::new(Vec::new()),
         writes: AtomicUsize::new(0),
@@ -649,7 +655,9 @@ fn discovery_and_events_revalidate_a_stale_shared_identity() {
         live_ports: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
         block_writes: AtomicBool::new(false),
+        writes_started: AtomicUsize::new(0),
         written: Mutex::new(Vec::new()),
         attempts: Mutex::new(Vec::new()),
         writes: AtomicUsize::new(0),
@@ -770,7 +778,9 @@ fn a_failed_devices_stalled_writer_does_not_block_healthy_output() {
             live_ports: AtomicUsize::new(0),
             incoming: Mutex::new(VecDeque::new()),
             fail_reads: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
             block_writes: AtomicBool::new(false),
+            writes_started: AtomicUsize::new(0),
             written: Mutex::new(Vec::new()),
             attempts: Mutex::new(Vec::new()),
             writes: AtomicUsize::new(0),
@@ -870,6 +880,309 @@ fn a_failed_devices_stalled_writer_does_not_block_healthy_output() {
     install_port_lister(None);
 }
 
+fn watched_serial() -> Arc<FakeState> {
+    Arc::new(FakeState {
+        live_ports: AtomicUsize::new(0),
+        incoming: Mutex::new(VecDeque::from(b"unread marker\n".to_vec())),
+        fail_reads: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
+        block_writes: AtomicBool::new(false),
+        writes_started: AtomicUsize::new(0),
+        written: Mutex::new(Vec::new()),
+        attempts: Mutex::new(Vec::new()),
+        writes: AtomicUsize::new(0),
+        fail_after: usize::MAX,
+        baud: 115_200,
+    })
+}
+
+fn discover(path: &str) {
+    let path = path.to_owned();
+    install_port_lister(Some(Arc::new(move || {
+        vec![PortInfo {
+            path: path.clone(),
+            description: None,
+        }]
+    })));
+}
+
+#[test]
+fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
+    use serial_nexus_core::device::activation_attempts_for_test;
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    use serial_nexus_protocol::Role;
+    let _guard = seam_lock().lock().expect("seam lock");
+    for refresh in [true, false] {
+        let core = core();
+        let owner = connect(&core.socket, ClientInfo::human("owner"));
+        let mut a = SimulatedDevice::new();
+        let b = SimulatedDevice::new();
+        discover(&b.path);
+        let local_a = owner.open(&a.path, None, false).expect("local A");
+        let info = owner
+            .start_sharing(bind(), vec![a.path.clone(), b.path.clone()])
+            .expect("share A and B");
+        let old = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(5))
+            .expect("old AI");
+        let controlled = old.open(&a.path, None, true).expect("old AI takes A");
+        assert!(
+            controlled.role == Role::Controller,
+            "old AI did not hold control of A"
+        );
+
+        let state = watched_serial();
+        let factory_state = Arc::clone(&state);
+        install_serial_factory(Some(Arc::new(move |_, _| {
+            Ok(FakePort::boxed(Arc::clone(&factory_state)))
+        })));
+        let activations = activation_attempts_for_test();
+        let (prep_tx, prep_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        hooks::install_open_preparation_pause(prep_tx, resume_rx);
+        hooks::install_open_abort_done_pause(abort_tx, finish_rx);
+        let path = b.path.clone();
+        let opening = std::thread::spawn(move || old.open(&path, None, false));
+        prep_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("real preparation barrier");
+        let fresh = if refresh {
+            let refreshed = owner.rotate_share_keys().expect("Refresh during prepare");
+            let released = owner
+                .status(local_a.device_id)
+                .expect("A remains locally open");
+            assert!(
+                released.client_count == 1 && released.control.holder.is_none(),
+                "old AI retained occupancy after Refresh"
+            );
+            let ai =
+                RemoteClient::connect(&refreshed.host, &refreshed.ai, None, Duration::from_secs(5))
+                    .expect("new AI");
+            let reacquired = ai.open(&a.path, None, true).expect("new AI takes A");
+            assert!(
+                reacquired.role == Role::Controller,
+                "new AI cannot take A before stale Open is released"
+            );
+            ai.write_bytes(reacquired.device_id, b"new controller", None)
+                .expect("fresh write");
+            assert!(
+                a.read_n(14, Duration::from_secs(2)) == b"new controller",
+                "fresh write did not reach A"
+            );
+            Some(ai)
+        } else {
+            owner
+                .uncheck_shared_devices(vec![b.path.clone()])
+                .expect("uncheck during prepare");
+            None
+        };
+        resume_tx.send(()).expect("release preparation");
+        abort_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("prepared workers joined on commit refusal");
+        assert!(
+            activation_attempts_for_test() == activations,
+            "stale preparation attempted activation"
+        );
+        assert!(
+            state.reads.load(Ordering::SeqCst) == 0,
+            "stale preparation read serial bytes"
+        );
+        assert!(
+            state.live_ports.load(Ordering::SeqCst) == 0,
+            "stale prepare leaked workers"
+        );
+        assert!(
+            state.incoming.lock().expect("incoming").len() == b"unread marker\n".len(),
+            "prepared input was consumed"
+        );
+        assert!(
+            !owner
+                .list_devices()
+                .expect("list")
+                .devices
+                .iter()
+                .any(|entry| entry.path == b.path && (entry.open || entry.client_count != 0)),
+            "stale preparation published engine occupancy"
+        );
+        assert!(
+            owner.sharing_status().expect("status").remote_clients == 1,
+            "revocation or late cleanup changed unexpected reservations"
+        );
+        finish_tx.send(()).expect("release failed open response");
+        assert!(
+            opening.join().expect("open request thread").is_err(),
+            "stale open succeeded"
+        );
+        if let Some(fresh) = fresh {
+            assert!(
+                fresh.status(local_a.device_id).is_ok(),
+                "late old client cleanup detached fresh AI"
+            );
+        }
+        owner.stop_sharing().expect("stop");
+        install_serial_factory(None);
+        install_port_lister(None);
+    }
+}
+
+#[test]
+fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_failure() {
+    use serial_nexus_client::ClientError;
+    use serial_nexus_core::device::{
+        activation_attempts_for_test, fail_worker_before_activation_for_test, ActivationFault,
+    };
+    use serial_nexus_protocol::ErrorCode;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    let factory_state = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory_state)))
+    })));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share unopened device");
+    let remote = RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(5))
+        .expect("remote");
+    for fault in [ActivationFault::Reader, ActivationFault::Writer] {
+        let before = activation_attempts_for_test();
+        fail_worker_before_activation_for_test(fault);
+        let result = remote.open(&device.path, None, false);
+        assert!(
+            matches!(result, Err(ClientError::Server(error)) if error.code == ErrorCode::Internal && error.message == "an I/O worker exited before activation"),
+            "real engine activation failure did not refuse Open"
+        );
+        assert!(
+            activation_attempts_for_test() == before + 1,
+            "commit never attempted activation"
+        );
+        assert!(
+            state.live_ports.load(Ordering::SeqCst) == 0,
+            "failed activation leaked the surviving worker"
+        );
+        assert!(
+            !owner
+                .list_devices()
+                .expect("list")
+                .devices
+                .iter()
+                .any(|entry| entry.path == device.path && (entry.open || entry.client_count != 0)),
+            "failed activation published a device"
+        );
+    }
+    let opened = remote
+        .open(&device.path, None, false)
+        .expect("healthy retry can open");
+    remote
+        .write_bytes(opened.device_id, b"healthy writer", None)
+        .expect("write");
+    wait_until(Duration::from_secs(2), || {
+        state.writes.load(Ordering::SeqCst) > 0
+    });
+    wait_until(Duration::from_secs(2), || {
+        state.reads.load(Ordering::SeqCst) > 0
+    });
+    owner.stop_sharing().expect("stop");
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
+#[test]
+fn cleanup_spawn_failure_does_not_join_a_blocked_writer_or_retain_the_revocation_gate() {
+    use serial_nexus_core::engine::lifecycle_test_hooks;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    state.block_writes.store(true, Ordering::SeqCst);
+    let factory_state = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory_state)))
+    })));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share");
+    let remote = RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(3))
+        .expect("remote");
+    let opened = remote
+        .open(&device.path, None, false)
+        .expect("remote-only device");
+    remote
+        .write_bytes(opened.device_id, b"in flight", None)
+        .expect("queue write");
+    wait_until(Duration::from_secs(3), || {
+        state.writes_started.load(Ordering::SeqCst) == 1
+    });
+    let (fault_tx, fault_rx) = std::sync::mpsc::channel::<()>();
+    lifecycle_test_hooks::fail_next_cleanup_spawn(fault_tx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let refreshing = std::thread::spawn(move || {
+        let result = owner.rotate_share_keys();
+        done_tx.send(result.is_ok()).ok();
+        (owner, result)
+    });
+    let fault = fault_rx.recv_timeout(Duration::from_secs(3));
+    let done = done_rx.recv_timeout(Duration::from_secs(3));
+    // Always release the physical-I/O stand-in, including on a negative run.
+    let still_owned = state.live_ports.load(Ordering::SeqCst) != 0;
+    state.block_writes.store(false, Ordering::SeqCst);
+    assert!(fault.is_ok(), "the cleanup spawn fault was not exercised");
+    assert!(
+        matches!(done, Ok(true)),
+        "Refresh joined the blocked writer or failed after the spawn fault"
+    );
+    assert!(
+        still_owned,
+        "cleanup dropped ownership of an executing serial worker"
+    );
+    let (owner, rotated) = refreshing.join().expect("Refresh thread");
+    let rotated = rotated.expect("Refresh succeeded");
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
+    assert!(
+        owner.sharing_status().expect("status").remote_clients == 0,
+        "failed cleanup retained engine occupancy"
+    );
+    assert!(
+        !owner
+            .list_devices()
+            .expect("list")
+            .devices
+            .iter()
+            .any(|entry| entry.path == device.path && (entry.open || entry.client_count != 0)),
+        "failed cleanup retained a published device"
+    );
+    // A second writer transaction and fresh authentication prove gate and slot reuse.
+    let next = owner
+        .rotate_share_keys()
+        .expect("second Refresh acquires gate");
+    assert!(
+        next.bind == rotated.bind,
+        "cleanup fault changed the listener"
+    );
+    let fresh = RemoteClient::connect(&next.host, &next.ai, None, Duration::from_secs(3))
+        .expect("fresh reservation");
+    let reopened = fresh.open(&device.path, None, true).expect("fresh Open");
+    assert!(
+        reopened.role == serial_nexus_protocol::Role::Controller,
+        "fresh AI cannot acquire released control"
+    );
+    owner.stop_sharing().expect("stop");
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
 #[test]
 fn discovery_revalidation_expires_without_any_event() {
     let _guard = seam_lock().lock().expect("seam lock");
@@ -890,7 +1203,9 @@ fn discovery_revalidation_expires_without_any_event() {
         live_ports: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
         block_writes: AtomicBool::new(false),
+        writes_started: AtomicUsize::new(0),
         written: Mutex::new(Vec::new()),
         attempts: Mutex::new(Vec::new()),
         writes: AtomicUsize::new(0),

@@ -441,6 +441,158 @@ fn refresh_fails_an_admitted_write_waiter_and_releases_it() {
 }
 
 #[test]
+fn refresh_material_generation_failure_preserves_listener_keys_control_and_cooldown() {
+    use serial_nexus_core::share::refresh_test_hooks::{fail_next, Material};
+    use serial_nexus_protocol::Role;
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, mut device, info) = started();
+    let human = remote(&info);
+    let ai = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(5))
+        .expect("legacy AI");
+    let opened = ai
+        .open(&device.path, None, true)
+        .expect("AI controls device");
+    assert!(
+        opened.role == Role::Controller,
+        "AI did not acquire control"
+    );
+    human
+        .open(&device.path, None, false)
+        .expect("compact attachment");
+    let wrong = serial_nexus_protocol::CompactKey::generate().expect("wrong key");
+    let endpoint = RemoteEndpoint::from_socket_addr(info.bind);
+    for _ in 0..4 {
+        let failed = RemoteClient::connect_compact(endpoint, &wrong, Duration::from_secs(3));
+        assert!(
+            failed.is_err_and(|error| error.to_string().contains("refused")),
+            "initial proof must count without pausing"
+        );
+    }
+    for material in [
+        Material::Compact,
+        Material::Tls,
+        Material::Human,
+        Material::Ai,
+    ] {
+        fail_next(material);
+        let failure = owner.rotate_share_keys();
+        assert!(
+            failure.is_err_and(|error| error
+                .to_string()
+                .contains("injected material generation failure")),
+            "Refresh did not report the generation fault"
+        );
+        let current = owner.sharing_status().expect("sharing remains active");
+        assert!(
+            current.remote_clients == 2 && current.bind == Some(info.bind),
+            "failed Refresh affected sessions or listener"
+        );
+        let owner_status = owner.status(opened.device_id).expect("device remains open");
+        assert!(
+            owner_status.client_count == 3 && owner_status.control.holder.is_some(),
+            "failed Refresh dropped occupancy"
+        );
+        ai.write_bytes(opened.device_id, b"keep", None)
+            .expect("old AI write");
+        assert!(
+            device.read_n(4, Duration::from_secs(2)) == b"keep",
+            "old AI write did not reach device"
+        );
+        let long_human =
+            RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(3))
+                .expect("old Human CA/pin and credential remain valid");
+        let long_ai = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3))
+            .expect("old AI CA/pin and credential remain valid");
+        drop((long_human, long_ai));
+        wait_until(Duration::from_secs(3), || {
+            owner.sharing_status().expect("status").remote_clients == 2
+        });
+    }
+    let fifth = RemoteClient::connect_compact(endpoint, &wrong, Duration::from_secs(3));
+    assert!(
+        fifth.is_err_and(|error| error.to_string().contains("paused")),
+        "failed Refresh reset the compact budget"
+    );
+    assert!(
+        human.status(opened.device_id).is_ok(),
+        "existing compact connection was revoked"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn both_legacy_roles_verified_before_refresh_are_revoked_not_registered_under_new_keys() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, device, mut info) = started();
+    let local = owner.open(&device.path, None, false).expect("local device");
+    for role in [
+        serial_nexus_protocol::PairingRole::Human,
+        serial_nexus_protocol::PairingRole::Ai,
+    ] {
+        let secret = match role {
+            serial_nexus_protocol::PairingRole::Human => info.human.clone(),
+            serial_nexus_protocol::PairingRole::Ai => info.ai.clone(),
+        };
+        let host = info.host.clone();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        lifecycle_test_hooks::install_legacy_auth_pause(reached_tx, resume_rx);
+        let connecting = std::thread::spawn(move || {
+            RemoteClient::connect(&host, &secret, None, Duration::from_secs(5))
+        });
+        reached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("legacy credential already verified");
+        let (rotated_tx, rotated_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                rotated_tx.send(owner.rotate_share_keys()).ok();
+            });
+            let premature = rotated_rx.recv_timeout(Duration::from_millis(200));
+            resume_tx.send(()).expect("resume snapshot commit");
+            assert!(
+                matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+                "Refresh crossed the verification snapshot gate"
+            );
+            info = rotated_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Refresh finished")
+                .expect("Refresh");
+        });
+        if let Ok(stale) = connecting.join().expect("old Long thread") {
+            assert!(
+                stale.open(&device.path, None, true).is_err(),
+                "old Long acquired authority after Refresh"
+            );
+        }
+        assert!(
+            owner.sharing_status().expect("status").remote_clients == 0,
+            "old Long registration survived Refresh"
+        );
+        let status = owner.status(local.device_id).expect("local status");
+        assert!(
+            status.client_count == 1 && status.control.holder.is_none(),
+            "stale legacy client attached or claimed control"
+        );
+        let fresh = match role {
+            serial_nexus_protocol::PairingRole::Human => &info.human,
+            serial_nexus_protocol::PairingRole::Ai => &info.ai,
+        };
+        let next = RemoteClient::connect(&info.host, fresh, None, Duration::from_secs(3))
+            .expect("new Long credential");
+        assert!(
+            next.role() == role,
+            "new Long authenticated with incorrect role"
+        );
+        drop(next);
+        wait_until(Duration::from_secs(3), || {
+            owner.sharing_status().expect("status").remote_clients == 0
+        });
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn a_delayed_pre_gate_open_from_an_old_ai_is_refused_after_refresh() {
     let _serial = lifecycle_lock().lock().expect("lifecycle lock");
     let (_core, owner, device, info) = started();

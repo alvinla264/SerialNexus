@@ -39,6 +39,8 @@ fn abort_prepared_open(mut device: Device, quiescent: device::QuiescentIo) {
     device.stop.store(true, Ordering::SeqCst);
     drop(device);
     drop(quiescent);
+    #[cfg(feature = "test-hooks")]
+    lifecycle_test_hooks::pause_open_abort_done();
 }
 
 /// Result of the compact authentication gated commit.
@@ -335,6 +337,7 @@ fn lock_until<T>(
 /// they exist so tests can prove the claim lock/state serialization windows and
 /// have no effect otherwise. The hook is consumed once.
 #[doc(hidden)]
+#[cfg(feature = "test-hooks")]
 pub mod lifecycle_test_hooks {
     use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
@@ -372,6 +375,62 @@ pub mod lifecycle_test_hooks {
     fn compact_auth() -> &'static Mutex<Option<Pause>> {
         static HOOK: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
         HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    macro_rules! pause_point {
+        ($install:ident, $reach:ident) => {
+            pub fn $install(reached: Sender<()>, resume: Receiver<()>) {
+                *$reach::HOOK.lock().expect("lifecycle hook") = Some(Pause { reached, resume });
+            }
+
+            mod $reach {
+                pub(super) static HOOK: super::Mutex<Option<super::Pause>> =
+                    super::Mutex::new(None);
+            }
+
+            pub(crate) fn $reach() {
+                let pause = $reach::HOOK.lock().expect("lifecycle hook").take();
+                if let Some(pause) = pause {
+                    let _ = pause.reached.send(());
+                    let _ = pause.resume.recv();
+                }
+            }
+        };
+    }
+
+    pause_point!(install_compact_auth_done_pause, pause_compact_auth_done);
+    pause_point!(install_refresh_gate_pause, pause_refresh_gate);
+    pause_point!(install_compact_mutex_pause, pause_compact_mutex);
+    pause_point!(install_open_preparation_pause, pause_open_preparation);
+    pause_point!(install_open_abort_done_pause, pause_open_abort_done);
+
+    static COMPACT_VERIFICATIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Count actual proof derivations, not reservations, Challenges, or pauses.
+    pub fn compact_verifications() -> usize {
+        COMPACT_VERIFICATIONS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn record_compact_verification() {
+        COMPACT_VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    static CLEANUP_SPAWN_FAULT: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+    /// Fail exactly the next cleanup-worker spawn, reporting that the fault ran.
+    pub fn fail_next_cleanup_spawn(reached: Sender<()>) {
+        *CLEANUP_SPAWN_FAULT.lock().expect("cleanup hook") = Some(reached);
+    }
+
+    pub(crate) fn spawn_cleanup_fault() -> std::io::Result<()> {
+        if let Some(reached) = CLEANUP_SPAWN_FAULT.lock().expect("cleanup hook").take() {
+            let _ = reached.send(());
+            return Err(std::io::Error::other(
+                "injected cleanup worker spawn failure",
+            ));
+        }
+        Ok(())
     }
 
     pub fn install_detach_pause(reached: Sender<()>, resume: Receiver<()>) {
@@ -644,6 +703,7 @@ impl Engine {
     fn detach_client_parts(&self, client_id: u64) -> Option<ClientParts> {
         let mut clients = self.clients.lock().expect("clients lock");
         let record = clients.remove(&client_id)?;
+        #[cfg(feature = "test-hooks")]
         lifecycle_test_hooks::pause_detach();
         // Capture the remote session from the removed record; never lock
         // `sharing` here (handover already holds it and it is non-reentrant).
@@ -2431,6 +2491,9 @@ impl Engine {
     fn rotate_shared_keys(&self, client_id: u64) -> Result<ResponseData, ErrorBody> {
         let session = self.active_owner_session(client_id)?;
         let expected_epoch = session.epoch();
+        #[cfg(feature = "test-hooks")]
+        share::refresh_test_hooks::check_fault(share::refresh_test_hooks::Material::Compact)
+            .map_err(|message| ErrorBody::new(ErrorCode::Internal, message))?;
         let compact = CompactKey::generate().map_err(|_| {
             ErrorBody::new(
                 ErrorCode::Internal,
@@ -2451,6 +2514,8 @@ impl Engine {
             )
         })?;
         let gate = self.share_gate.write().expect("share gate");
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_refresh_gate();
         // The session must still be the active one at commit; a handover or a
         // concurrent rotate during generation invalidates this request.
         if !self.is_active_session(&session) || session.epoch() != expected_epoch {
@@ -2965,6 +3030,7 @@ impl Engine {
             PairingRole::Human => ClientKind::Human,
             PairingRole::Ai => ClientKind::Ai,
         };
+        #[cfg(feature = "test-hooks")]
         lifecycle_test_hooks::pause_before_legacy_registration();
         if !session.reservation_live(connection_id) {
             return None;
@@ -3025,6 +3091,8 @@ impl Engine {
         let Some(mut auth) = lock_until(deadline, || auth.try_lock()) else {
             return CompactAuthOutcome::Refused;
         };
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_compact_mutex();
         // Sample the clock inside the dedicated critical section, so a thread
         // suspended before acquisition cannot install an already-expired pause.
         let now = Instant::now();
@@ -3036,6 +3104,8 @@ impl Engine {
                 retry_after_seconds,
             };
         }
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::record_compact_verification();
         let transcript = compact_transcript(role, purpose, &nc, ns, ekm);
         let key = keys.compact_key();
         let (client_direction, host_direction) = compact_direction_keys(key, role, purpose);
@@ -3053,6 +3123,7 @@ impl Engine {
         drop(auth);
         match purpose {
             CompactPurpose::Session => {
+                #[cfg(feature = "test-hooks")]
                 lifecycle_test_hooks::pause_before_registration();
                 let kind = ClientKind::Human;
                 let id = self.register_remote_client(
@@ -4009,22 +4080,27 @@ impl Engine {
             .extend(devices);
     }
 
-    /// Schedule queued device cleanup off the gate. A spawn failure stops the
-    /// workers and detaches them; it never joins inline while a gate may be
-    /// held (the serial handles are released when the detached workers exit).
+    /// Schedule queued device cleanup off the gate. A spawn failure leaves
+    /// ownership queued for a later attempt; it never joins inline.
     fn flush_pending_cleanup(&self) {
         let devices = std::mem::take(&mut *self.pending_cleanup.lock().expect("pending cleanup"));
         if devices.is_empty() {
             return;
         }
         let (tx, rx) = crossbeam_channel::bounded::<Vec<Device>>(1);
-        let spawned = std::thread::Builder::new()
-            .name("serial-expiry-cleanup".into())
-            .spawn(move || {
-                if let Ok(devices) = rx.recv() {
-                    join_devices(devices);
-                }
-            });
+        let spawn = || {
+            std::thread::Builder::new()
+                .name("serial-expiry-cleanup".into())
+                .spawn(move || {
+                    if let Ok(devices) = rx.recv() {
+                        join_devices(devices);
+                    }
+                })
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let spawned = spawn();
+        #[cfg(feature = "test-hooks")]
+        let spawned = lifecycle_test_hooks::spawn_cleanup_fault().and_then(|()| spawn());
         match spawned {
             Ok(_) => {
                 if let Err(crossbeam_channel::SendError(devices)) = tx.send(devices) {

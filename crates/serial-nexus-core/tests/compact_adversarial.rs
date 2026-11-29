@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serial_nexus_client::{Client, ClientError, ClientInfo, RemoteClient, RemoteEndpoint};
+#[cfg(feature = "test-hooks")]
 use serial_nexus_core::share::compact_test_hooks;
 use serial_nexus_protocol::{
     classify_remote_frame, compact_client_tag, compact_host_tag, compact_transcript,
@@ -232,6 +233,18 @@ impl RawPeer {
     }
 }
 
+fn is_terminal_close(outcome: std::io::Result<usize>) -> bool {
+    use std::io::ErrorKind::*;
+    match outcome {
+        Ok(0) => true,
+        Err(error) => matches!(
+            error.kind(),
+            UnexpectedEof | ConnectionReset | ConnectionAborted
+        ),
+        Ok(_) => false,
+    }
+}
+
 /// Run the raw compact exchange. `candidate` is hashed in the transcript;
 /// `claim` is the hello's role claim. Returns the host's final frame.
 #[allow(clippy::too_many_arguments)]
@@ -283,6 +296,7 @@ fn raw_exchange_keep_peer(
     Ok((peer, result))
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
     let _guard = test_lock();
@@ -362,6 +376,221 @@ fn the_exporter_alone_refuses_a_replayed_compact_confirm() {
         "the no-exporter control must accept the replay: {accepted:?}"
     );
     compact_test_hooks::clear();
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn legacy_connect_to_cannot_use_the_compact_certificate_verifier() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let endpoint = RemoteEndpoint::from_socket_addr(info.bind);
+    let long = RemoteClient::connect_to(
+        endpoint,
+        &info.host,
+        &info.human,
+        None,
+        Duration::from_secs(3),
+    );
+    assert!(long.is_ok(), "trusted Long identity did not authenticate");
+    drop(long);
+    // A different, syntactically valid CA isolates trust validation from decoding.
+    let key = rcgen::KeyPair::generate().expect("CA key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("CA params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = params.self_signed(&key).expect("unrelated CA");
+    let mut bad_ca = info.host.clone();
+    bad_ca.ca_cert_der_b64 = serial_nexus_protocol::encode_bytes(ca.der().as_ref());
+    let rejected =
+        RemoteClient::connect_to(endpoint, &bad_ca, &info.human, None, Duration::from_secs(3));
+    assert!(
+        matches!(rejected, Err(ClientError::Tls(_))),
+        "Long reached an accept-any verifier instead of validating its CA"
+    );
+    let mut bad_pin = info.host.clone();
+    bad_pin.host_cert_fingerprint_sha256 = "00".repeat(32);
+    let rejected = RemoteClient::connect_to(
+        endpoint,
+        &bad_pin,
+        &info.human,
+        None,
+        Duration::from_secs(3),
+    );
+    assert!(
+        matches!(rejected, Err(ClientError::HostRejected(_))),
+        "Long bypassed its leaf pin after a valid CA handshake"
+    );
+    let compact = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3));
+    assert!(
+        compact.is_ok(),
+        "same certificate was not accepted through compact mutual proof"
+    );
+    drop(compact);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn the_compact_certificate_verifier_is_not_exported_to_core_callers() {
+    // Compile against the actual client artifact, with a successful public-API
+    // control so a bad compiler/dependency path cannot satisfy privacy checks.
+    let deps = std::env::current_exe()
+        .expect("test executable")
+        .parent()
+        .expect("deps directory")
+        .to_path_buf();
+    let mut libraries: Vec<_> = std::fs::read_dir(&deps)
+        .expect("deps")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("libserial_nexus_client-") && name.ends_with(".rlib")
+                })
+        })
+        .collect();
+    libraries.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    let library = libraries.last().expect("compiled client library");
+    let dir = TempDir::new().expect("compiler tempdir");
+    let source = dir.path().join("verifier_boundary.rs");
+    let compile = |code: &str| {
+        std::fs::write(&source, code).expect("compiler input");
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2021")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("--out-dir")
+            .arg(dir.path())
+            .arg("-L")
+            .arg(format!("dependency={}", deps.display()))
+            .arg("--extern")
+            .arg(format!("serial_nexus_client={}", library.display()))
+            .arg(&source)
+            .output()
+            .expect("compiler process")
+    };
+    assert!(
+        compile("pub use serial_nexus_client::{RemoteClient, RemoteEndpoint};")
+            .status
+            .success(),
+        "public API compile control failed"
+    );
+    let private = compile("pub use serial_nexus_client::remote::AcceptAnyCert;");
+    assert!(
+        !private.status.success() && String::from_utf8_lossy(&private.stderr).contains("E0603"),
+        "compact verifier was reachable through the private client module"
+    );
+    let unexported = compile("pub use serial_nexus_client::AcceptAnyCert;");
+    assert!(
+        !unexported.status.success()
+            && String::from_utf8_lossy(&unexported.stderr).contains("E0432"),
+        "compact verifier was exported from the client crate"
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn repeated_compact_connections_are_full_handshakes_beside_a_resumed_long_connection() {
+    use serial_nexus_protocol::{
+        decode_bytes, RemoteAuth, RemoteAuthResult, SHARE_PROTOCOL_VERSION,
+    };
+    let _guard = test_lock();
+    let (owner, device, info) = started();
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    serial_nexus_core::share::tls_test_hooks::observe_next_handshakes(observed_tx, 5);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(
+            decode_bytes(&info.host.ca_cert_der_b64).expect("CA encoding"),
+        ))
+        .expect("CA");
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS13")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    // Reuse the same trusted Long config so the second connection really can resume.
+    for expected in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+        let mut tcp = TcpStream::connect(info.bind).expect("Long TCP");
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        tcp.set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("write timeout");
+        let mut conn = rustls::ClientConnection::new(
+            Arc::clone(&config),
+            ServerName::IpAddress(info.bind.ip().into()),
+        )
+        .expect("Long TLS");
+        assert!(
+            complete_tls(&mut conn, &mut tcp).is_ok(),
+            "trusted Long handshake failed"
+        );
+        assert!(
+            conn.handshake_kind() == Some(expected),
+            "Long resumption positive control did not negotiate the expected handshake"
+        );
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let auth = RemoteAuth {
+            credential: info.human.credential.clone(),
+            client: None,
+            protocol: SHARE_PROTOCOL_VERSION,
+        };
+        assert!(
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&auth).expect("auth encoding")
+            )
+            .is_ok(),
+            "Long auth send failed"
+        );
+        let body = read_frame(&mut stream);
+        assert!(
+            body.as_ref()
+                .is_ok_and(|body| serde_json::from_slice::<RemoteAuthResult>(body).is_ok()),
+            "Long connection did not authenticate"
+        );
+        let observed = observed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server handshake observation");
+        assert!(
+            observed == (Some(expected), Some(rustls::ProtocolVersion::TLSv1_3)),
+            "real listener did not observe the expected Long handshake kind"
+        );
+    }
+    for _ in 0..3 {
+        let compact = RemoteClient::connect_compact(
+            RemoteEndpoint::from_socket_addr(info.bind),
+            &info.compact,
+            Duration::from_secs(3),
+        );
+        assert!(
+            compact.is_ok(),
+            "full compact connection did not complete its mutual proof"
+        );
+        let compact = compact.unwrap();
+        assert!(
+            compact.open(&device.path, None, false).is_ok(),
+            "compact proof did not grant checked-device access"
+        );
+        let observed = observed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("compact handshake observation");
+        assert!(
+            observed
+                == (
+                    Some(rustls::HandshakeKind::Full),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                ),
+            "compact connection resumed or negotiated a non-TLS13 version"
+        );
+    }
     owner.stop_sharing().expect("stop");
 }
 
@@ -1046,7 +1275,7 @@ fn a_v1_hello_and_out_of_order_or_oversized_frames_close_without_a_session() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("read timeout");
     let mut byte = [0u8; 1];
-    let closed = matches!(peer.stream.read(&mut byte), Ok(0) | Err(_));
+    let closed = is_terminal_close(peer.stream.read(&mut byte));
     assert!(closed, "the host did not close an oversized frame");
     drop(peer);
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
@@ -1130,6 +1359,323 @@ fn a_post_auth_compact_frame_is_fatal_and_releases_the_session_slot() {
     owner.stop_sharing().expect("stop");
 }
 
+#[cfg(feature = "test-hooks")]
+#[test]
+fn compact_admission_closes_with_no_late_reply_while_the_gate_or_cooldown_is_held() {
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+    let _guard = test_lock();
+    for hold_gate in [true, false] {
+        let (owner, _device, mut info) = started();
+        let (held_tx, held_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let mut holder = None;
+        std::thread::scope(|scope| {
+            let writer = if hold_gate {
+                hooks::install_refresh_gate_pause(held_tx, release_rx);
+                let owner = &owner;
+                Some(scope.spawn(move || owner.rotate_share_keys()))
+            } else {
+                hooks::install_compact_mutex_pause(held_tx, release_rx);
+                let mut peer = RawPeer::connect(info.bind).expect("mutex holder TLS");
+                let confirm = human_confirm(&mut peer, &info.compact);
+                peer.send(&confirm).expect("mutex holder Confirm");
+                holder = Some(peer);
+                None
+            };
+            held_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("admission lock held");
+            let started = Instant::now();
+            let mut delayed = RawPeer::connect(info.bind).expect("waiting peer TLS");
+            let confirm = human_confirm(&mut delayed, &info.compact);
+            delayed.send(&confirm).expect("waiting peer valid Confirm");
+            delayed
+                .stream
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(7)))
+                .expect("read bound");
+            let mut byte = [0u8; 1];
+            let closed = is_terminal_close(delayed.stream.read(&mut byte));
+            let elapsed = started.elapsed();
+            release_tx.send(()).expect("release admission lock");
+            if let Some(writer) = writer {
+                info = writer.join().expect("owner thread").expect("Refresh");
+            }
+            assert!(
+                closed && elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7),
+                "blocked compact admission must close near its absolute deadline without any reply"
+            );
+        });
+        if let Some(mut holder) = holder {
+            assert!(
+                is_terminal_close(holder.stream.read(&mut [0])),
+                "the expired mutex holder also must not reply"
+            );
+        }
+        assert!(
+            owner.sharing_status().expect("status").remote_clients == 0,
+            "expired valid proof registered"
+        );
+        let fresh = RemoteClient::connect_compact(
+            RemoteEndpoint::from_socket_addr(info.bind),
+            &info.compact,
+            Duration::from_secs(3),
+        )
+        .expect("normal admission resumes");
+        drop(fresh);
+        owner.stop_sharing().expect("stop");
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn human_confirm(peer: &mut RawPeer, key: &CompactKey) -> CompactConfirm {
+    let nc = [9; 16];
+    let role = CompactRole::Human;
+    let purpose = CompactPurpose::Session;
+    peer.send(&CompactHello::new(nc, role, purpose, None))
+        .expect("Hello");
+    let Ok(CompactFrame::Challenge(challenge)) = peer.recv() else {
+        panic!("valid Hello did not receive a Challenge");
+    };
+    let ns = challenge.nonce().expect("nonce");
+    let transcript = compact_transcript(role, purpose, &nc, &ns, &peer.ekm);
+    CompactConfirm::new(compact_client_tag(key, role, purpose, &transcript))
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn mixed_bad_proofs_have_an_exact_threshold_and_keep_the_live_handover_cooldown_generation() {
+    let _guard = test_lock();
+    let (owner, mut device, info) = started();
+    let existing = RemoteClient::connect_compact(
+        RemoteEndpoint::from_socket_addr(info.bind),
+        &info.compact,
+        Duration::from_secs(3),
+    )
+    .expect("existing compact session");
+    let opened = existing
+        .open(&device.path, None, false)
+        .expect("existing attachment");
+    let wrong = CompactKey::generate().expect("wrong key");
+    let capabilities = [
+        (CompactRole::Human, CompactPurpose::Session),
+        (CompactRole::Ai, CompactPurpose::Enroll),
+    ];
+    let verifications = serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications();
+    // Seven peers plus the existing session fill all eight slots. Every peer
+    // obtains a real Challenge BEFORE any Confirm is released; transport/slot
+    // rejection cannot satisfy this test.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for index in 0..7 {
+        let (role, purpose) = capabilities[index % 2];
+        let mut peer = RawPeer::connect(info.bind).expect("TLS peer");
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        peer.stream
+            .sock
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("write timeout");
+        let nc = [index as u8 + 1; 16];
+        assert!(
+            peer.send(&CompactHello::new(nc, role, purpose, None))
+                .is_ok(),
+            "mixed proof Hello did not reach listener"
+        );
+        let ns = match peer.recv() {
+            Ok(CompactFrame::Challenge(challenge)) => challenge.nonce().expect("challenge nonce"),
+            _ => panic!(
+                "mixed proof did not reach Challenge; slot rejection is not proof verification"
+            ),
+        };
+        let transcript = compact_transcript(role, purpose, &nc, &ns, &peer.ekm);
+        let tag = compact_client_tag(&wrong, role, purpose, &transcript);
+        let release = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            release.wait();
+            peer.send(&CompactConfirm::new(tag))?;
+            peer.recv()
+        }));
+    }
+    barrier.wait();
+    let mut refused = 0;
+    let mut paused = 0;
+    for handle in handles {
+        match handle.join().expect("proof thread") {
+            Ok(CompactFrame::Error(error)) if error.code == CompactErrorCode::Refused => {
+                refused += 1
+            }
+            Ok(CompactFrame::Error(error)) if error.code == CompactErrorCode::Paused => paused += 1,
+            _ => panic!("mixed Confirm was neither a bounded refusal nor a pause"),
+        }
+    }
+    assert!(
+        refused == 4 && paused == 3,
+        "mixed proofs did not pause exactly on the fifth proof failure"
+    );
+    // The remaining thirteen of twenty mixed attempts must be explicit paused
+    // replies, not connection-limit errors, EOF, or timeouts.
+    for index in 7..20 {
+        let (role, purpose) = capabilities[index % 2];
+        let result = raw_exchange(
+            info.bind,
+            &wrong,
+            role,
+            purpose,
+            role,
+            purpose,
+            [index as u8; 16],
+            false,
+        );
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(error), _)) if error.code == CompactErrorCode::Paused),
+            "post-threshold mixed attempt was not explicitly paused"
+        );
+    }
+    assert!(
+        serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications()
+            == verifications + 5,
+        "paused mixed attempts performed extra proof derivations"
+    );
+    existing
+        .write_bytes(opened.device_id, b"during pause", None)
+        .expect("existing session write");
+    assert!(
+        device.read_n(12, Duration::from_secs(3)) == b"during pause",
+        "cooldown interrupted existing compact serial I/O"
+    );
+    wait_until(Duration::from_secs(3), || {
+        owner.sharing_status().expect("status").remote_clients == 1
+    });
+    let fresh = owner
+        .rotate_share_keys()
+        .expect("Refresh resets generation");
+    assert!(
+        fresh.compact.as_bytes() != info.compact.as_bytes(),
+        "Refresh retained the old compact key generation"
+    );
+    // Mutate the LIVE budget after prepare, not just before it: a copied
+    // cooldown snapshot would lose failures three and four at commit.
+    for index in 0..2 {
+        let (role, purpose) = capabilities[index % 2];
+        let result = raw_exchange(
+            fresh.bind,
+            &wrong,
+            role,
+            purpose,
+            role,
+            purpose,
+            [30 + index as u8; 16],
+            false,
+        );
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(error), _)) if error.code == CompactErrorCode::Refused),
+            "Refresh failed to reset mixed failure budget"
+        );
+    }
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare handover");
+    for index in 2..4 {
+        let (role, purpose) = capabilities[index % 2];
+        let result = raw_exchange(
+            fresh.bind,
+            &wrong,
+            role,
+            purpose,
+            role,
+            purpose,
+            [30 + index as u8; 16],
+            false,
+        );
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(error), _)) if error.code == CompactErrorCode::Refused),
+            "pre-commit failure did not charge the live cooldown"
+        );
+    }
+    let handed = owner.commit_share_rebind(prepared.token).expect("handover");
+    assert!(
+        handed.compact.as_bytes() == fresh.compact.as_bytes(),
+        "handover changed the compact generation"
+    );
+    let fifth = raw_exchange(
+        handed.bind,
+        &wrong,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        [35; 16],
+        false,
+    );
+    assert!(
+        matches!(fifth, Ok((CompactFrame::Error(error), _)) if error.code == CompactErrorCode::Paused),
+        "handover lost post-prepare failures or replaced the cooldown generation"
+    );
+    // Also mutate a prepared generation all the way into paused state.
+    let reset = owner.rotate_share_keys().expect("reset after handover");
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            localhost_bind(),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare before pause");
+    for index in 0..5 {
+        let (role, purpose) = capabilities[index % 2];
+        let result = raw_exchange(
+            reset.bind,
+            &wrong,
+            role,
+            purpose,
+            role,
+            purpose,
+            [40 + index as u8; 16],
+            false,
+        );
+        let expected = if index == 4 {
+            CompactErrorCode::Paused
+        } else {
+            CompactErrorCode::Refused
+        };
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(error), _)) if error.code == expected),
+            "new mixed budget did not have exactly five failures"
+        );
+    }
+    let handed = owner
+        .commit_share_rebind(prepared.token)
+        .expect("commit during pause");
+    let result = raw_exchange(
+        handed.bind,
+        &handed.compact,
+        CompactRole::Human,
+        CompactPurpose::Session,
+        CompactRole::Human,
+        CompactPurpose::Session,
+        [46; 16],
+        false,
+    );
+    assert!(
+        matches!(result, Ok((CompactFrame::Error(error), _)) if error.code == CompactErrorCode::Paused),
+        "handover lost a pause started after preparation"
+    );
+    assert!(
+        owner.sharing_status().expect("status").remote_clients == 0,
+        "mixed failure or late cleanup leaked a registered session"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_confirm_paused_before_compact_auth_cannot_charge_the_new_cooldown_or_register() {
     let _guard = test_lock();
@@ -1142,16 +1688,44 @@ fn a_confirm_paused_before_compact_auth_cannot_charge_the_new_cooldown_or_regist
     let addr = info.host.address;
     let key = info.compact.clone();
     let peer = std::thread::spawn(move || {
-        raw_exchange(
-            addr,
+        let mut peer = RawPeer::connect(addr).expect("TLS peer");
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        let nc = [0x6bu8; 16];
+        assert!(
+            peer.send(&CompactHello::new(
+                nc,
+                CompactRole::Human,
+                CompactPurpose::Session,
+                None
+            ))
+            .is_ok(),
+            "stale peer Hello failed"
+        );
+        let ns = match peer.recv() {
+            Ok(CompactFrame::Challenge(challenge)) => challenge.nonce().expect("challenge nonce"),
+            _ => panic!("stale peer did not reach Challenge"),
+        };
+        let transcript = compact_transcript(
+            CompactRole::Human,
+            CompactPurpose::Session,
+            &nc,
+            &ns,
+            &peer.ekm,
+        );
+        let tag = compact_client_tag(
             &key,
             CompactRole::Human,
             CompactPurpose::Session,
-            CompactRole::Human,
-            CompactPurpose::Session,
-            [0x6bu8; 16],
-            false,
-        )
+            &transcript,
+        );
+        assert!(
+            peer.send(&CompactConfirm::new(tag)).is_ok(),
+            "stale peer Confirm failed"
+        );
+        is_terminal_close(peer.stream.read(&mut [0u8; 1]))
     });
     reached_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1159,21 +1733,64 @@ fn a_confirm_paused_before_compact_auth_cannot_charge_the_new_cooldown_or_regist
     let rotated = owner
         .rotate_share_keys()
         .expect("Refresh drains the reservation");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    serial_nexus_core::engine::lifecycle_test_hooks::install_compact_auth_done_pause(
+        done_tx, finish_rx,
+    );
+    let verifications = serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications();
     resume_tx.send(()).expect("resume compact auth");
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stale proof completed its engine admission");
+    finish_tx.send(()).expect("release completed admission");
     let outcome = peer.join().expect("peer thread");
     assert!(
-        outcome.is_err()
-            || matches!(
-                outcome.as_ref().map(|(frame, _)| frame),
-                Ok(CompactFrame::Error(_))
-            ),
-        "a drained proof must not authenticate: {outcome:?}"
+        outcome,
+        "a drained proof received a late reply or timed out instead of closing"
+    );
+    assert!(
+        serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications() == verifications,
+        "a drained old-generation Confirm reached new-generation proof derivation"
     );
     assert_eq!(
         owner.sharing_status().expect("status").remote_clients,
         0,
         "a drained proof registered a session"
     );
+    let wrong = CompactKey::generate().expect("wrong key");
+    for index in 0..5 {
+        let (frame, _) = raw_exchange(
+            rotated.bind,
+            &wrong,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            [index as u8; 16],
+            false,
+        )
+        .unwrap_or_else(|_| panic!("new-generation attempt did not reach proof verification"));
+        if index < 4 {
+            assert!(
+                matches!(frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Refused),
+                "old Confirm charged the new failure budget"
+            );
+        } else {
+            assert!(
+                matches!(frame, CompactFrame::Error(error) if error.code == CompactErrorCode::Paused),
+                "fifth new-generation bad proof did not start the pause"
+            );
+        }
+    }
+    assert!(
+        serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications()
+            == verifications + 5,
+        "new-generation budget did not perform exactly five proof verifications"
+    );
+    let rotated = owner
+        .rotate_share_keys()
+        .expect("Refresh clears the new generation pause");
     let fresh = RemoteClient::connect_compact(
         RemoteEndpoint::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rotated.host.address.port()),
         &rotated.compact,
