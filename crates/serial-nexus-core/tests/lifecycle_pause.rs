@@ -83,13 +83,38 @@ fn remote(info: &ShareSessionInfo) -> RemoteClient {
 }
 
 #[test]
-fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
-    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
-    let (_core, owner, _device, info) = started();
-    let client = remote(&info);
-    let opened = client
-        .open(&_device.path, Some(115_200), true)
-        .expect("remote open with control");
+fn refresh_cannot_pass_claimed_but_still_live_occupancy() {
+    claimed_occupancy_race(false);
+}
+
+#[test]
+fn handover_cannot_pass_claimed_but_still_live_occupancy() {
+    claimed_occupancy_race(true);
+}
+
+fn claimed_occupancy_race(handover: bool) {
+    let _serial = lifecycle_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (core, owner, mut device, info) = started();
+    let observer = connect(&core.socket, ClientInfo::human("claim-observer"));
+    observer
+        .open(&device.path, None, false)
+        .expect("claim observer attaches");
+    let client = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3))
+        .expect("AI remote");
+    let opened = client.open(&device.path, None, true).expect("AI open");
+    assert!(
+        opened.role == serial_nexus_protocol::Role::Controller,
+        "AI did not acquire control"
+    );
+    let prepared = owner
+        .prepare_share_rebind_expected(
+            ShareBind::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            vec![device.path.clone()],
+            Default::default(),
+        )
+        .expect("prepare handover");
     let (reached_tx, reached_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     lifecycle_test_hooks::install_detach_pause(reached_tx, resume_rx);
@@ -100,37 +125,146 @@ fn refresh_cannot_pass_a_detach_pause_before_occupancy_is_released() {
     reached_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("detach pause reached");
-    // The claim lock is retained through occupancy detachment, so a new
-    // compact authentication cannot even be registered while the pause holds.
-    let contender = RemoteClient::connect_compact(
-        RemoteEndpoint::from_socket_addr(info.host.address).canonical(),
-        &info.compact,
-        Duration::from_secs(1),
-    );
-    assert!(
-        contender.is_err(),
-        "a new client registered while detachment was paused"
-    );
-
     let (done_tx, done_rx) = mpsc::channel();
     let owner_thread = std::thread::spawn(move || {
-        let result = owner.rotate_share_keys();
+        let result = if handover {
+            owner.commit_share_rebind(prepared.token)
+        } else {
+            owner.rotate_share_keys()
+        };
         let _ = done_tx.send(result.is_ok());
-        result
+        (owner, result)
     });
-    assert!(
-        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-        "Refresh must not return while occupancy detachment is paused"
-    );
+    let premature = done_rx.recv_timeout(Duration::from_millis(300));
+    let leaked_occupancy = if matches!(premature, Ok(true)) {
+        let status = observer
+            .status(opened.device_id)
+            .expect("early-return occupancy observation");
+        status.client_count == 3 && status.control.holder.is_some()
+    } else {
+        false
+    };
+    // Always release the hook, even in the deliberately early-unlocked control.
     resume_tx.send(()).expect("resume detach");
-    assert!(done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("refresh done"));
-    owner_thread
-        .join()
-        .expect("refresh thread")
-        .expect("refresh");
-    let _ = opened;
+    let (owner, result) = owner_thread.join().expect("writer thread");
+    let next = result.expect("writer transaction");
+    assert!(
+        !leaked_occupancy,
+        "writer returned while claimed occupancy was still live"
+    );
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "writer crossed retained claim barrier"
+    );
+    let status = owner.status(opened.device_id).expect("local occupancy");
+    assert!(
+        status.client_count == 2 && status.control.holder.is_none(),
+        "writer returned without releasing occupancy and control"
+    );
+    assert!(
+        owner.sharing_status().expect("status").remote_clients == 0,
+        "writer retained an old reservation"
+    );
+    let fresh = RemoteClient::connect(&next.host, &next.ai, None, Duration::from_secs(3))
+        .expect("fresh AI");
+    let taken = fresh.open(&device.path, None, true).expect("fresh control");
+    assert!(
+        taken.role == serial_nexus_protocol::Role::Controller,
+        "released control was not reusable"
+    );
+    fresh
+        .write_bytes(taken.device_id, b"claim-reused", None)
+        .expect("fresh write");
+    assert!(
+        device.read_n(12, Duration::from_secs(2)) == b"claim-reused",
+        "fresh controller did not reach serial sink"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn revocation_detaches_inside_the_gate_but_emits_only_after_release() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (core, owner, device, info) = started();
+    let observer = connect(&core.socket, ClientInfo::human("observer"));
+    observer
+        .open(&device.path, None, false)
+        .expect("observer attaches");
+    let ai = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3)).expect("AI");
+    let opened = ai.open(&device.path, None, true).expect("AI controls");
+    assert!(
+        opened.role == serial_nexus_protocol::Role::Controller,
+        "AI lacks control"
+    );
+    let events = owner.subscribe();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_client_left_emit_pause(opened.device_id, reached_tx, resume_rx);
+    let rotating = owner.clone();
+    let writer = std::thread::spawn(move || rotating.rotate_share_keys());
+    let unlocked = reached_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cleanup emit barrier");
+    if !unlocked {
+        resume_tx
+            .send(())
+            .expect("release negative-control emitter");
+        let _ = writer.join();
+        panic!("cleanup event attempted under the gate");
+    }
+    let status = observer
+        .status(opened.device_id)
+        .expect("detached engine status");
+    let (again_tx, again_rx) = mpsc::channel();
+    let path = device.path.clone();
+    let second = std::thread::spawn(move || {
+        let result = observer.open(&path, None, false);
+        again_tx.send(result.is_ok()).ok();
+        (observer, result)
+    });
+    let crossed = again_rx.recv_timeout(Duration::from_secs(3));
+    // Resume before assertions so a failing control cannot orphan the emitter.
+    resume_tx.send(()).expect("resume cleanup emit");
+    assert!(unlocked, "cleanup event attempted under the gate");
+    assert!(
+        status.client_count == 2 && status.control.holder.is_none(),
+        "cleanup event preceded engine detachment"
+    );
+    assert!(
+        matches!(crossed, Ok(true)),
+        "cleanup emission retained the gate"
+    );
+    assert!(
+        writer.join().expect("first writer").is_ok(),
+        "first Refresh failed"
+    );
+    let (_observer, joined) = second.join().expect("gate reader");
+    assert!(joined.is_ok(), "post-detach gate reader failed");
+    let mut left = false;
+    let mut released = false;
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !(left && released) && std::time::Instant::now() < until {
+        if let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+            match event {
+                serial_nexus_protocol::Event::ClientLeft { device_id, .. }
+                    if device_id == opened.device_id =>
+                {
+                    left = true
+                }
+                serial_nexus_protocol::Event::ControlReleased { device_id, .. }
+                    if device_id == opened.device_id =>
+                {
+                    released = true
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        left && released,
+        "post-gate cleanup events were not delivered"
+    );
+    owner.stop_sharing().expect("stop");
 }
 
 #[test]
@@ -183,6 +317,293 @@ fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
     // After resume and Refresh the slot is reusable with the new key.
     let after = remote(&rotated);
     drop(after);
+}
+
+/// Finite lock-order campaign at the real listener: every round pins compact
+/// authentication inside its gated commit, then queues Write, device emit,
+/// request churn and a writer transaction together before releasing the proof.
+#[test]
+fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_handover() {
+    use std::sync::{Arc, Barrier};
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, mut device, mut info) = started();
+    let local = owner.open(&device.path, None, false).expect("local anchor");
+    let events = owner.subscribe();
+    for round in 0..16 {
+        let old = remote(&info);
+        let opened = old
+            .open(&device.path, None, false)
+            .expect("round attachment");
+        old.write_bytes(opened.device_id, b"before", None)
+            .expect("pre-writer admission");
+        assert!(
+            device.read_n(6, Duration::from_secs(2)) == b"before",
+            "pre-writer serial sink missing"
+        );
+        let prepared = owner
+            .prepare_share_rebind_expected(
+                ShareBind::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                vec![device.path.clone()],
+                Default::default(),
+            )
+            .expect("prepare");
+        let (auth_tx, auth_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        lifecycle_test_hooks::install_registration_pause(auth_tx, resume_rx);
+        let endpoint = RemoteEndpoint::from_socket_addr(info.host.address).canonical();
+        let key = info.compact.clone();
+        let auth = std::thread::spawn(move || {
+            RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(5))
+        });
+        auth_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("compact auth holds read gate");
+        let marker = format!("stress-event-{round}\n").into_bytes();
+        let emitted_marker = marker.clone();
+        let barrier = Arc::new(Barrier::new(5));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let next = std::thread::scope(|scope| {
+            let b = barrier.clone();
+            let entered = entered_tx.clone();
+            let done = done_tx.clone();
+            let writer_client = old.clone();
+            scope.spawn(move || {
+                b.wait();
+                entered.send(()).ok();
+                let result = writer_client.write_bytes(opened.device_id, b"racing", None);
+                done.send(()).ok();
+                result.is_ok()
+            });
+            let b = barrier.clone();
+            let entered = entered_tx.clone();
+            let done = done_tx.clone();
+            let churn = old.clone();
+            let path = device.path.clone();
+            scope.spawn(move || {
+                b.wait();
+                entered.send(()).ok();
+                // Deliberately include all helper families each round, not a
+                // name-only stress test or a single read/socket-close probe.
+                let _ = churn.open(&path, None, false);
+                let _ = churn.read(opened.device_id, Some(10));
+                let _ = churn.status(opened.device_id);
+                let _ = churn.list_devices();
+                let _ = churn.close(opened.device_id);
+                done.send(()).ok();
+            });
+            let b = barrier.clone();
+            let entered = entered_tx.clone();
+            let done = done_tx.clone();
+            let emitting_device = &mut device;
+            scope.spawn(move || {
+                b.wait();
+                entered.send(()).ok();
+                emitting_device.write(&emitted_marker);
+                done.send(()).ok();
+            });
+            let b = barrier.clone();
+            let entered = entered_tx.clone();
+            let done = done_tx.clone();
+            let owner_ref = &owner;
+            let rotating = scope.spawn(move || {
+                b.wait();
+                entered.send(()).ok();
+                let result = if round % 2 == 0 {
+                    owner_ref.rotate_share_keys()
+                } else {
+                    owner_ref.commit_share_rebind(prepared.token)
+                };
+                done.send(()).ok();
+                result
+            });
+            barrier.wait();
+            for _ in 0..4 {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("action start barrier");
+            }
+            resume_tx.send(()).expect("release authenticated commit");
+            for _ in 0..4 {
+                done_rx
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("bounded stress completion");
+            }
+            rotating
+                .join()
+                .expect("writer transaction thread")
+                .expect("writer transaction")
+        });
+        if let Ok(stale) = auth.join().expect("compact auth thread") {
+            assert!(
+                stale.open(&device.path, None, false).is_err(),
+                "racing authentication retained authority"
+            );
+        }
+        let status = owner
+            .status(local.device_id)
+            .expect("post-writer occupancy");
+        assert!(
+            status.client_count == 1 && status.control.holder.is_none(),
+            "old churn retained engine occupancy"
+        );
+        assert!(
+            owner
+                .sharing_status()
+                .expect("post-writer counters")
+                .remote_clients
+                == 0,
+            "old authentication retained a reservation"
+        );
+        assert!(
+            old.open(&device.path, None, false).is_err()
+                && old
+                    .write_bytes(local.device_id, b"forbidden", None)
+                    .is_err(),
+            "old connection mutated after writer completion"
+        );
+        // A successful pre-writer admission may execute; no other old bytes
+        // are allowed. Drain before proving the new epoch's exact sink bytes.
+        let drained = device.read_available(Duration::from_millis(40));
+        assert!(
+            drained.is_empty() || drained == b"racing",
+            "unexpected old-epoch serial bytes"
+        );
+        let fresh = remote(&next);
+        let fresh_open = fresh
+            .open(&device.path, None, false)
+            .expect("new epoch Open");
+        fresh
+            .write_bytes(fresh_open.device_id, b"fresh", None)
+            .expect("new epoch Write");
+        assert!(
+            device.read_n(5, Duration::from_secs(2)) == b"fresh",
+            "new epoch serial bytes missing"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut observed = Vec::new();
+        while !observed.ends_with(&marker) && std::time::Instant::now() < deadline {
+            if let Ok(event @ serial_nexus_protocol::Event::DeviceOutput { device_id, .. }) =
+                events.recv_timeout(Duration::from_millis(100))
+            {
+                if device_id == local.device_id {
+                    if let Some(Ok(bytes)) = event.bytes() {
+                        observed.extend(bytes);
+                    }
+                }
+            }
+        }
+        assert!(
+            observed.ends_with(&marker),
+            "this round's device emit lost during writer contention"
+        );
+        drop((old, fresh));
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .expect("round cleanup")
+                .remote_clients
+                == 0
+        });
+        info = next;
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn each_delayed_mutation_is_denied_after_refresh_or_handover_without_engine_or_serial_effects() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, mut device, mut info) = started();
+    let local = owner.open(&device.path, None, false).expect("local anchor");
+    for handover in [false, true] {
+        for action in 0..6 {
+            let old = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3))
+                .expect("old AI");
+            let opened = old.open(&device.path, None, true).expect("old controller");
+            assert!(
+                opened.role == serial_nexus_protocol::Role::Controller,
+                "old AI lacks control"
+            );
+            let prepared = owner
+                .prepare_share_rebind_expected(
+                    ShareBind::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    vec![device.path.clone()],
+                    Default::default(),
+                )
+                .expect("prepare");
+            let (reached_tx, reached_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            lifecycle_test_hooks::install_dispatch_pause(reached_tx, resume_rx);
+            let path = device.path.clone();
+            let request = std::thread::spawn(move || match action {
+                0 => old.open(&path, None, true).is_err(),
+                1 => old
+                    .write_bytes(opened.device_id, b"forbidden", None)
+                    .is_err(),
+                2 => old.close(opened.device_id).is_err(),
+                3 => old.read(opened.device_id, Some(10)).is_err(),
+                4 => old.status(opened.device_id).is_err(),
+                5 => old.list_devices().is_err(),
+                _ => unreachable!(),
+            });
+            reached_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("each action decoded before gate");
+            info = if handover {
+                owner.commit_share_rebind(prepared.token).expect("handover")
+            } else {
+                owner.rotate_share_keys().expect("Refresh")
+            };
+            let released = owner.status(local.device_id).expect("released occupancy");
+            assert!(
+                released.client_count == 1 && released.control.holder.is_none(),
+                "writer retained old attachment or control"
+            );
+            assert!(
+                owner
+                    .sharing_status()
+                    .expect("released slots")
+                    .remote_clients
+                    == 0,
+                "writer retained old reservation"
+            );
+            let fresh = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3))
+                .expect("new AI");
+            let controlled = fresh
+                .open(&device.path, None, true)
+                .expect("new AI attachment");
+            assert!(
+                controlled.role == serial_nexus_protocol::Role::Controller,
+                "new AI lacks released control"
+            );
+            resume_tx.send(()).expect("release old decoded action");
+            assert!(
+                request.join().expect("old action thread"),
+                "old decoded action succeeded after writer"
+            );
+            let after = owner.status(local.device_id).expect("late action effects");
+            assert!(
+                after.client_count == 2 && after.control.holder.is_some(),
+                "late action changed fresh occupancy or control"
+            );
+            assert!(
+                device.read_available(Duration::from_millis(30)).is_empty(),
+                "denied action reached serial sink"
+            );
+            fresh
+                .write_bytes(controlled.device_id, b"new", None)
+                .expect("fresh control write");
+            assert!(
+                device.read_n(3, Duration::from_secs(2)) == b"new",
+                "fresh control lost after late cleanup"
+            );
+            drop(fresh);
+            wait_until(Duration::from_secs(3), || {
+                owner.sharing_status().expect("cleanup").remote_clients == 0
+            });
+        }
+    }
+    owner.stop_sharing().expect("stop");
 }
 
 #[test]

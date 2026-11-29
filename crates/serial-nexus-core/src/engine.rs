@@ -403,6 +403,8 @@ pub mod lifecycle_test_hooks {
     pause_point!(install_compact_mutex_pause, pause_compact_mutex);
     pause_point!(install_open_preparation_pause, pause_open_preparation);
     pause_point!(install_open_abort_done_pause, pause_open_abort_done);
+    pause_point!(install_open_prepared_pause, pause_open_prepared);
+    pause_point!(install_activation_cleanup_pause, pause_activation_cleanup);
 
     static COMPACT_VERIFICATIONS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
@@ -414,6 +416,45 @@ pub mod lifecycle_test_hooks {
 
     pub(crate) fn record_compact_verification() {
         COMPACT_VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    struct EmitPause {
+        device_id: u64,
+        reached: Sender<bool>,
+        resume: Receiver<()>,
+    }
+
+    static CLIENT_LEFT_EMIT: Mutex<Option<EmitPause>> = Mutex::new(None);
+
+    /// Observe only the selected cleanup event, without carrying event payloads.
+    pub fn install_client_left_emit_pause(
+        device_id: u64,
+        reached: Sender<bool>,
+        resume: Receiver<()>,
+    ) {
+        *CLIENT_LEFT_EMIT.lock().expect("emit hook") = Some(EmitPause {
+            device_id,
+            reached,
+            resume,
+        });
+    }
+
+    pub(crate) fn observe_cleanup_emit(events: &[super::Event]) {
+        let pause = {
+            let mut hook = CLIENT_LEFT_EMIT.lock().expect("emit hook");
+            if hook.as_ref().is_some_and(|pause| events.iter().any(|event|
+                matches!(event, super::Event::ClientLeft { device_id, .. } if *device_id == pause.device_id))) {
+                hook.take()
+            } else { None }
+        };
+        if let Some(pause) = pause {
+            // Observe this emitter's guard ownership, not unrelated readers
+            // (a try_write probe would spuriously fail under legitimate emit
+            // contention on another thread). No lock is acquired by the probe.
+            let unlocked = super::GATE_DEPTH.with(|depth| depth.get() == 0);
+            let _ = pause.reached.send(unlocked);
+            let _ = pause.resume.recv();
+        }
     }
 
     static CLEANUP_SPAWN_FAULT: Mutex<Option<Sender<()>>> = Mutex::new(None);
@@ -1163,6 +1204,8 @@ impl Engine {
             waiters: Vec::new(),
             io: None,
         };
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::pause_open_prepared();
         match self.commit_fresh(
             client_id,
             device,
@@ -1397,6 +1440,8 @@ impl Engine {
                     .remove(&device_id);
                 drop(state);
                 drop(gate);
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::pause_activation_cleanup();
                 // Close the write channel and stop the workers before joining:
                 // the surviving writer may be waiting on this channel.
                 if let Some(device) = removed.as_mut() {
@@ -3817,6 +3862,8 @@ impl Engine {
     }
 
     fn emit(&self, events: Vec<Event>) {
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::observe_cleanup_emit(&events);
         if events.is_empty() {
             return;
         }

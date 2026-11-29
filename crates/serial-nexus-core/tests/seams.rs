@@ -930,6 +930,7 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
             "old AI did not hold control of A"
         );
 
+        let events = owner.subscribe();
         let state = watched_serial();
         let factory_state = Arc::clone(&state);
         install_serial_factory(Some(Arc::new(move |_, _| {
@@ -940,6 +941,9 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let (abort_tx, abort_rx) = std::sync::mpsc::channel();
         let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+        let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+        hooks::install_open_prepared_pause(prepared_tx, commit_rx);
         hooks::install_open_preparation_pause(prep_tx, resume_rx);
         hooks::install_open_abort_done_pause(abort_tx, finish_rx);
         let path = b.path.clone();
@@ -978,6 +982,32 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
             None
         };
         resume_tx.send(()).expect("release preparation");
+        prepared_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("quiescent preparation complete");
+        assert!(
+            activation_attempts_for_test() == activations,
+            "preparation activated workers before commit"
+        );
+        assert!(
+            state.live_ports.load(Ordering::SeqCst) == 2,
+            "preparation did not retain both serial descriptors"
+        );
+        assert!(
+            state.reads.load(Ordering::SeqCst) == 0
+                && state.writes_started.load(Ordering::SeqCst) == 0,
+            "quiescent preparation performed serial I/O"
+        );
+        assert!(
+            !owner
+                .list_devices()
+                .expect("prepared list")
+                .devices
+                .iter()
+                .any(|entry| entry.path == b.path && (entry.open || entry.client_count != 0)),
+            "preparation published occupancy before commit"
+        );
+        commit_tx.send(()).expect("release stale commit");
         abort_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("prepared workers joined on commit refusal");
@@ -1009,6 +1039,15 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
         assert!(
             owner.sharing_status().expect("status").remote_clients == 1,
             "revocation or late cleanup changed unexpected reservations"
+        );
+        owner
+            .check_shared_devices(vec![b.path.clone()])
+            .expect("writer gate available after abort joins");
+        assert!(
+            events
+                .try_iter()
+                .all(|event| event.device_id().is_none_or(|id| id == local_a.device_id)),
+            "aborted preparation emitted an event for another device"
         );
         finish_tx.send(()).expect("release failed open response");
         assert!(
@@ -1051,8 +1090,38 @@ fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_fai
         .expect("remote");
     for fault in [ActivationFault::Reader, ActivationFault::Writer] {
         let before = activation_attempts_for_test();
+        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        serial_nexus_core::engine::lifecycle_test_hooks::install_activation_cleanup_pause(
+            cleanup_tx, resume_rx,
+        );
         fail_worker_before_activation_for_test(fault);
-        let result = remote.open(&device.path, None, false);
+        let opening_client = remote.clone();
+        let path = device.path.clone();
+        let opening = std::thread::spawn(move || opening_client.open(&path, None, false));
+        cleanup_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("activation rollback before worker join");
+        let retained = state.live_ports.load(Ordering::SeqCst) > 0;
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let checking_owner = owner.clone();
+        let path = device.path.clone();
+        let checking = std::thread::spawn(move || {
+            let result = checking_owner.check_shared_devices(vec![path]);
+            checked_tx.send(result.is_ok()).ok();
+        });
+        let gate_reused = checked_rx.recv_timeout(Duration::from_secs(3));
+        resume_tx.send(()).expect("release activation rollback");
+        checking.join().expect("writer gate reuse thread");
+        let result = opening.join().expect("failed Open thread");
+        assert!(
+            retained,
+            "rollback did not own the surviving worker before join"
+        );
+        assert!(
+            matches!(gate_reused, Ok(true)),
+            "activation rollback retained gate across worker join"
+        );
         assert!(
             matches!(result, Err(ClientError::Server(error)) if error.code == ErrorCode::Internal && error.message == "an I/O worker exited before activation"),
             "real engine activation failure did not refuse Open"
@@ -1075,6 +1144,12 @@ fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_fai
             "failed activation published a device"
         );
     }
+    state
+        .incoming
+        .lock()
+        .expect("healthy input")
+        .extend(b"healthy activation\n");
+    let events = remote.subscribe();
     let opened = remote
         .open(&device.path, None, false)
         .expect("healthy retry can open");
@@ -1085,9 +1160,33 @@ fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_fai
         state.writes.load(Ordering::SeqCst) > 0
     });
     wait_until(Duration::from_secs(2), || {
-        state.reads.load(Ordering::SeqCst) > 0
+        remote.read(opened.device_id, Some(10)).is_ok_and(|read| {
+            read.lines
+                .iter()
+                .any(|line| line.text.contains("healthy activation"))
+        })
     });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut output = false;
+    while !output && Instant::now() < deadline {
+        if let Ok(serial_nexus_protocol::Event::DeviceOutput { device_id, .. }) =
+            events.recv_timeout(Duration::from_millis(100))
+        {
+            output = device_id == opened.device_id;
+        }
+    }
+    assert!(
+        output,
+        "healthy activated reader event was lost before publication"
+    );
+    assert!(
+        state.written.lock().expect("healthy sink").as_slice() == b"healthy writer",
+        "healthy activated writer did not deliver exact bytes"
+    );
     owner.stop_sharing().expect("stop");
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
     install_serial_factory(None);
     install_port_lister(None);
 }
