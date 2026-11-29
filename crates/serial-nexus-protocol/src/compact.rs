@@ -309,8 +309,16 @@ pub struct CompactHello {
     pub role: CompactRole,
     pub purpose: CompactPurpose,
     pub nc: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
     pub name: Option<String>,
+}
+
+fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Host's challenge with a fresh nonce.
@@ -1248,6 +1256,20 @@ mod tests {
             classify_remote_frame(&serde_json::to_vec(&padded).unwrap()),
             Err(CompactFrameError)
         );
+    }
+
+    #[test]
+    fn an_optional_name_must_be_a_string_when_present() {
+        let hello = CompactHello::new([2; 16], CompactRole::Human, CompactPurpose::Session, None);
+        let body = serde_json::to_string(&hello).expect("hello");
+        assert!(classify_remote_frame(body.as_bytes()).is_ok());
+        for value in ["null", "false", "0", "[]", "{}"] {
+            let malformed = body.replacen('{', &format!("{{\"name\":{value},"), 1);
+            assert!(
+                classify_remote_frame(malformed.as_bytes()).is_err(),
+                "present name must be a string"
+            );
+        }
     }
 
     #[test]

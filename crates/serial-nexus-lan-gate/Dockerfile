@@ -32,7 +32,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         target/release/serial-nexus-terminal \
         target/release/serial-nexus-mcp \
         target/release/serial-nexus-lan-gate \
-        /out/
+        /out/ \
+ && cargo build --release --locked \
+        -p serial-nexus-core \
+        --features test-hooks \
+        --bin serial-nexus-core-replay-fixture \
+ && cp target/release/serial-nexus-core-replay-fixture /out/
 
 FROM ${RUNTIME_IMAGE}
 
