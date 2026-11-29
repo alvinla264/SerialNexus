@@ -41,11 +41,16 @@ say() { printf 'lan-docker: %s\n' "$*"; }
 # purpose; this is the harness's own second line of defence for the case where
 # a future diagnostic changes.
 redact() {
-    sed -E \
+    # Repeat the compact substitution: POSIX sed consumes a boundary delimiter,
+    # so one global pass would skip the next key sharing that delimiter. Copy
+    # the captured delimiter byte-for-byte, including non-ASCII text.
+    LC_ALL=C sed -E \
         -e 's/snx[0-9]+\.[a-z]+\.[A-Za-z0-9_-]+/<redacted>/g' \
         -e 's/"(human_key|ai_key|credential)"[[:space:]]*:[[:space:]]*"[^"]*"/"\1":"<redacted>"/g' \
         -e 's/(credential|credential=)[A-Za-z0-9_+\/=-]{8,}/\1<redacted>/Ig' \
-        -e 's/(^|[^1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{22}([^1-9A-HJ-NP-Za-km-z]|$)/\1<redacted>\2/g'
+        -e ':compact' \
+        -e 's/(^|[^1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{22}([^1-9A-HJ-NP-Za-km-z]|$)/\1<redacted>\2/g' \
+        -e 't compact'
 }
 
 die() {

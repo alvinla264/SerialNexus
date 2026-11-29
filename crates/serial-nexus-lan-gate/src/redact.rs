@@ -41,8 +41,11 @@ fn mask_compact_runs(text: &str) -> String {
                 out.push_str(&text[start..index]);
             }
         } else {
-            out.push(bytes[index] as char);
-            index += 1;
+            // ASCII base58 runs end on a UTF-8 character boundary. Copy the
+            // complete untouched scalar, never reinterpret its bytes as chars.
+            let end = index + text[index..].chars().next().expect("character").len_utf8();
+            out.push_str(&text[index..end]);
+            index = end;
         }
     }
     out
@@ -97,6 +100,20 @@ mod tests {
         let masked = redact(&format!("compact={compact},{second} failed"));
         assert!(!masked.contains(compact), "{masked}");
         assert!(!masked.contains(second), "{masked}");
+    }
+
+    #[test]
+    fn compact_redaction_preserves_unicode_and_adjacent_delimiters() {
+        let first = "YcVfxkQb6JRzqk5kF2tNLv";
+        let second = "1111111111111111111111";
+        for delimiter in [",", ";", "=", "é", "🦀"] {
+            let source = format!("診断 compact={first}{delimiter}{second} café 🦀");
+            let expected = format!("診断 compact=<redacted>{delimiter}<redacted> café 🦀");
+            assert!(
+                redact(&source) == expected,
+                "redaction must preserve UTF-8 and delimiters while masking both keys"
+            );
+        }
     }
 
     #[test]
