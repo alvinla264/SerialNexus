@@ -951,32 +951,6 @@ fn serve_connection(
     let _ = tcp.shutdown(Shutdown::Both);
 }
 
-fn compact_unsupported_version(body: &[u8]) -> bool {
-    // Only a bounded, unambiguous envelope may earn the version error; a
-    // duplicate/oversized/malformed body stays on the plain-close path.
-    if body.len() > serial_nexus_protocol::MAX_COMPACT_HELLO_BYTES {
-        return false;
-    }
-    let count = |needle: &[u8]| body.windows(needle.len()).filter(|w| *w == needle).count();
-    if count(b"\"cx\"") != 1 || count(b"\"v\"") != 1 {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    let Some(cx) = object.get("cx").and_then(|cx| cx.as_str()) else {
-        return false;
-    };
-    matches!(cx, "h" | "c" | "p" | "r" | "e")
-        && object
-            .get("v")
-            .and_then(|version| version.as_u64())
-            .is_some_and(|version| version != u64::from(serial_nexus_protocol::COMPACT_VERSION))
-}
-
 fn run_connection(
     engine: &Arc<Engine>,
     session: &Arc<SharingSession>,
@@ -1003,25 +977,29 @@ fn run_connection(
     // so they are never dropped.
     let (events_tx, events_rx) = bounded::<ServerMessage>(1024);
     let (responses_tx, responses_rx) = unbounded::<ServerMessage>();
-    let auth_deadline = Instant::now() + session.limits.auth_timeout;
+    let auth_deadline = tls_complete + session.limits.auth_timeout;
+    let compact_deadline = tls_complete + Duration::from_secs(5);
 
     let first_body = read_auth_frame(
         session,
         &mut connection,
         &mut tcp,
         &mut decoder,
-        auth_deadline,
+        // Before classification, a silent/partial frame could be compact.
+        // Bound this shared admission phase by the earlier deadline; Long
+        // authentication retains its own deadline after dispatch.
+        auth_deadline.min(compact_deadline),
     )?;
     let classified = match classify_remote_frame(&first_body) {
         Ok(frame) => frame,
         Err(_) => {
             // A well-formed compact envelope with a different version gets the
             // bounded unsupported answer; other malformed frames close.
-            if Instant::now() < tls_complete + Duration::from_secs(5)
-                && compact_unsupported_version(&first_body)
+            if Instant::now() < compact_deadline
+                && serial_nexus_protocol::compact_version_mismatch(&first_body)
             {
                 let frame = encode_frame(&CompactError::unsupported()).map_err(|_| ())?;
-                let _ = tlsio::write_frame(&mut connection, &mut tcp, &frame, auth_deadline);
+                let _ = tlsio::write_frame(&mut connection, &mut tcp, &frame, compact_deadline);
             }
             return Ok(());
         }
@@ -1032,7 +1010,6 @@ fn run_connection(
             // independent of the configurable Long authentication timeout.
             // One absolute compact window starts at TLS completion, including
             // the hello wait. The Long auth timeout remains separate.
-            let compact_deadline = tls_complete + Duration::from_secs(5);
             if Instant::now() >= compact_deadline {
                 return Ok(());
             }

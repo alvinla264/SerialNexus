@@ -287,6 +287,17 @@ impl ShareGate {
         Ok(GateRead(guard))
     }
 
+    fn read_until(&self, deadline: Instant) -> Option<GateRead<'_>> {
+        #[cfg(debug_assertions)]
+        assert!(
+            GATE_DEPTH.with(|depth| depth.get()) == 0,
+            "recursive share_gate acquisition: use the _under_gate path"
+        );
+        let guard = lock_until(deadline, || self.inner.try_read())?;
+        GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Some(GateRead(guard))
+    }
+
     fn write(&self) -> LockResult<GateWrite<'_>> {
         #[cfg(debug_assertions)]
         assert!(
@@ -299,6 +310,24 @@ impl ShareGate {
         };
         GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Ok(GateWrite(guard))
+    }
+}
+
+/// Bounded admission to an exchange-critical lock. Never wait on an
+/// uninterruptible `lock()` past the absolute compact deadline.
+fn lock_until<T>(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> std::sync::TryLockResult<T>,
+) -> Option<T> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match attempt() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("exchange lock poisoned"),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        }
     }
 }
 
@@ -2977,10 +3006,9 @@ impl Engine {
         ) {
             return CompactAuthOutcome::Refused;
         }
-        let _gate = self.share_gate.read().expect("share gate");
-        if Instant::now() >= deadline {
+        let Some(_gate) = self.share_gate.read_until(deadline) else {
             return CompactAuthOutcome::Refused;
-        }
+        };
         if session.is_stopped() || !self.is_active_session(session) {
             return CompactAuthOutcome::Refused;
         }
@@ -2994,7 +3022,9 @@ impl Engine {
         let auth = keys.compact_auth();
         let role = hello.role;
         let purpose = hello.purpose;
-        let mut auth = auth.lock().expect("compact auth lock");
+        let Some(mut auth) = lock_until(deadline, || auth.try_lock()) else {
+            return CompactAuthOutcome::Refused;
+        };
         // Sample the clock inside the dedicated critical section, so a thread
         // suspended before acquisition cannot install an already-expired pause.
         let now = Instant::now();

@@ -640,7 +640,11 @@ impl CompactResult {
     }
 
     pub fn validate(&self) -> Result<(), CompactFrameError> {
-        if self.v != COMPACT_VERSION || self.tag().is_none() || self.payload().is_none() {
+        if self.v != COMPACT_VERSION
+            || self.tag().is_none()
+            || self.payload_b64.is_none()
+            || self.payload().is_none()
+        {
             return Err(CompactFrameError);
         }
         Ok(())
@@ -688,8 +692,9 @@ impl CompactEnrolled {
     }
 }
 
-/// Strictly parse one compact frame from its exact wire bytes.
-fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameError> {
+/// Decode the exact original bytes, preserving duplicate/unknown-field
+/// rejection. Semantic validation (including the supported version) follows.
+fn decode_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameError> {
     let frame = match tag {
         "h" => {
             if body.len() > MAX_COMPACT_HELLO_BYTES {
@@ -697,7 +702,6 @@ fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameErr
             }
             let hello: CompactHello =
                 serde_json::from_slice(body).map_err(|_| CompactFrameError)?;
-            hello.validate()?;
             CompactFrame::Hello(hello)
         }
         "c" => {
@@ -706,7 +710,6 @@ fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameErr
             }
             let challenge: CompactChallenge =
                 serde_json::from_slice(body).map_err(|_| CompactFrameError)?;
-            challenge.validate()?;
             CompactFrame::Challenge(challenge)
         }
         "p" => {
@@ -715,7 +718,6 @@ fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameErr
             }
             let confirm: CompactConfirm =
                 serde_json::from_slice(body).map_err(|_| CompactFrameError)?;
-            confirm.validate()?;
             CompactFrame::Confirm(confirm)
         }
         "r" => {
@@ -724,7 +726,6 @@ fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameErr
             }
             let result: CompactResult =
                 serde_json::from_slice(body).map_err(|_| CompactFrameError)?;
-            result.validate()?;
             CompactFrame::Result(result)
         }
         "e" => {
@@ -733,12 +734,63 @@ fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameErr
             }
             let error: CompactError =
                 serde_json::from_slice(body).map_err(|_| CompactFrameError)?;
-            error.validate()?;
             CompactFrame::Error(error)
         }
         _ => return Err(CompactFrameError),
     };
     Ok(frame)
+}
+
+impl CompactFrame {
+    fn validate(&self) -> Result<(), CompactFrameError> {
+        match self {
+            Self::Hello(frame) => frame.validate(),
+            Self::Challenge(frame) => frame.validate(),
+            Self::Confirm(frame) => frame.validate(),
+            Self::Result(frame) => frame.validate(),
+            Self::Error(frame) => frame.validate(),
+        }
+    }
+
+    fn version_mut(&mut self) -> &mut u32 {
+        match self {
+            Self::Hello(frame) => &mut frame.v,
+            Self::Challenge(frame) => &mut frame.v,
+            Self::Confirm(frame) => &mut frame.v,
+            Self::Result(frame) => &mut frame.v,
+            Self::Error(frame) => &mut frame.v,
+        }
+    }
+}
+
+fn parse_compact(body: &[u8], tag: &str) -> Result<CompactFrame, CompactFrameError> {
+    let frame = decode_compact(body, tag)?;
+    frame.validate()?;
+    Ok(frame)
+}
+
+/// Whether the *only* validation failure is an unsupported version. This is
+/// diagnostic only; it never accepts a frame or retries authentication. The
+/// exact original envelope passes the same bounded, duplicate-aware decoder
+/// as authentication, including escaped field names.
+pub fn compact_version_mismatch(body: &[u8]) -> bool {
+    if body.len() > MAX_COMPACT_RESULT_BYTES {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(tag) = value.get("cx").and_then(|tag| tag.as_str()) else {
+        return false;
+    };
+    let Ok(mut frame) = decode_compact(body, tag) else {
+        return false;
+    };
+    if *frame.version_mut() == COMPACT_VERSION {
+        return false;
+    }
+    *frame.version_mut() = COMPACT_VERSION;
+    frame.validate().is_ok()
 }
 
 /// The §6.2 dispatch: does this first frame select the compact path, and if so
@@ -1196,6 +1248,72 @@ mod tests {
             classify_remote_frame(&serde_json::to_vec(&padded).unwrap()),
             Err(CompactFrameError)
         );
+    }
+
+    #[test]
+    fn required_result_payload_is_enforced_before_proof_or_payload_processing() {
+        let tag = encode_canonical_base64url(&[7; 32]);
+        for suffix in [
+            "",
+            ",\"payload_b64\":null",
+            ",\"payload_b64\":false",
+            ",\"payload_b64\":0",
+        ] {
+            let body = format!("{{\"cx\":\"r\",\"v\":2,\"tag\":\"{tag}\"{suffix}}}");
+            assert!(
+                classify_remote_frame(body.as_bytes()).is_err(),
+                "a required result payload was accepted"
+            );
+            assert!(
+                !compact_version_mismatch(body.as_bytes()),
+                "malformed payload earned a diagnostic"
+            );
+        }
+        let valid = serde_json::to_vec(&CompactResult::new([7; 32], Some(b""))).expect("result");
+        assert!(
+            classify_remote_frame(&valid).is_ok_and(|frame| frame.is_some()),
+            "present empty payload must parse"
+        );
+        assert!(
+            CompactResult::new([7; 32], None).validate().is_err(),
+            "in-memory null payload must also fail validation"
+        );
+    }
+
+    #[test]
+    fn version_diagnostics_validate_the_original_duplicate_aware_envelope() {
+        let hello = CompactHello::new([3; 16], CompactRole::Human, CompactPurpose::Session, None);
+        let original = serde_json::to_string(&hello).expect("hello");
+        let wrong_version = original.replace("\"v\":2", "\"v\":1");
+        assert!(compact_version_mismatch(wrong_version.as_bytes()));
+        let escaped = wrong_version
+            .replace("\"v\"", "\"\\u0076\"")
+            .replace("\"cx\"", "\"\\u0063x\"");
+        assert!(
+            compact_version_mismatch(escaped.as_bytes()),
+            "escaped valid keys are structural fields"
+        );
+        for malformed in [
+            wrong_version.replacen('{', "{\"v\":1,", 1),
+            wrong_version.replacen('{', "{\"\\u0076\":1,", 1),
+            wrong_version.replacen('{', "{\"cx\":\"h\",", 1),
+            wrong_version.replacen('{', "{\"\\u0063x\":\"h\",", 1),
+            wrong_version.replacen('{', "{\"extra\":0,", 1),
+            wrong_version.replace("\"v\":1", "\"v\":null"),
+            wrong_version.replace("\"v\":1", "\"v\":\"1\""),
+            wrong_version.replace(&hello.nc, "AA"),
+            wrong_version.replace("\"human\"", "\"invalid\""),
+        ] {
+            assert!(
+                !compact_version_mismatch(malformed.as_bytes()),
+                "malformed original envelope earned a version diagnostic"
+            );
+            assert!(
+                classify_remote_frame(malformed.as_bytes()).is_err(),
+                "malformed compact envelope escaped classification"
+            );
+        }
+        assert!(!compact_version_mismatch(original.as_bytes()));
     }
 
     #[test]

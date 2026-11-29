@@ -35,6 +35,10 @@ struct SharedCore {
 }
 
 fn shared_core() -> SharedCore {
+    shared_core_with_auth_timeout(Duration::from_secs(3))
+}
+
+fn shared_core_with_auth_timeout(auth_timeout: Duration) -> SharedCore {
     let directory = TempDir::new().expect("tempdir");
     let socket = directory.path().join("core.sock");
     let config = serial_nexus_core::CoreConfig {
@@ -44,7 +48,7 @@ fn shared_core() -> SharedCore {
         history_max_lines: 500,
         history_max_bytes: 128 * 1024,
         share_handshake_timeout: Duration::from_secs(3),
-        share_auth_timeout: Duration::from_secs(3),
+        share_auth_timeout: auth_timeout,
         ..serial_nexus_core::CoreConfig::default()
     };
     std::thread::spawn(move || {
@@ -500,6 +504,20 @@ fn fake_host(
             &payload,
         );
         let body = match mode {
+            "missing-payload" | "null-payload" => {
+                // A valid tag cannot make a structurally incomplete result
+                // reach host-proof or inner-payload processing.
+                let tag =
+                    compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, b"");
+                let mut result = serde_json::json!({
+                    "cx": "r", "v": 2,
+                    "tag": serial_nexus_protocol::encode_canonical_base64url(&tag),
+                });
+                if mode == "null-payload" {
+                    result["payload_b64"] = serde_json::Value::Null;
+                }
+                serde_json::to_vec(&result).expect("wire result")
+            }
             "reflection" => {
                 serde_json::to_vec(&CompactResult::new(client_tag, Some(&payload))).unwrap()
             }
@@ -623,6 +641,8 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
     let _guard = test_lock();
     let (owner, _device, info) = started();
     for mode in [
+        "missing-payload",
+        "null-payload",
         "reflection",
         "tampered-payload",
         "substituted-enroll-payload",
@@ -641,18 +661,28 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
         let error = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
             .expect_err("a hostile host must be refused");
         match mode {
+            "missing-payload" | "null-payload" => assert!(
+                matches!(&error, ClientError::Authentication(message) if message == "invalid compact frame"),
+                "a missing or null payload must fail at the frame boundary"
+            ),
             "signed-enroll-schema" => assert!(
                 matches!(error, ClientError::Protocol(_)),
-                "a correctly signed wrong-schema payload must fail post-authentication parsing: {error}"
+                "a correctly signed wrong-schema payload must fail post-authentication parsing"
             ),
             "noncanonical-payload" => assert!(
-                matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
-                "a non-canonical payload must fail before parsing: {error}"
+                matches!(
+                    error,
+                    ClientError::Protocol(_) | ClientError::Authentication(_)
+                ),
+                "a non-canonical payload must fail before parsing"
             ),
             "malformed-inner" | "secret-in-role" | "key-as-credential" => {
                 assert!(
-                    matches!(error, ClientError::Protocol(_) | ClientError::Authentication(_)),
-                    "a valid MAC over rejected inner JSON must fail post-authentication parsing: {error}"
+                    matches!(
+                        error,
+                        ClientError::Protocol(_) | ClientError::Authentication(_)
+                    ),
+                    "a valid MAC over rejected inner JSON must fail post-authentication parsing"
                 );
                 assert!(
                     !format!("{error}").contains(&info.compact.encode())
@@ -662,7 +692,7 @@ fn a_hostile_host_reflection_and_tampered_payload_are_refused() {
             }
             _ => assert!(
                 matches!(error, ClientError::HostRejected(_)),
-                "{mode} must fail host proof verification, not framing/close: {error}"
+                "a bad host proof must fail verification, not framing/close"
             ),
         }
         host.join().expect("host thread").expect("host completed");
@@ -852,6 +882,117 @@ fn a_tls12_only_host_cannot_complete_the_tls13_compact_handshake() {
         "unexpected: {error}"
     );
     let _ = host.join();
+    assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn silent_and_partial_first_frames_obey_the_host_compact_deadline() {
+    let _guard = test_lock();
+    let core = shared_core_with_auth_timeout(Duration::from_secs(30));
+    let owner = local_owner(&core);
+    let device = SimulatedDevice::new();
+    owner.open(&device.path, None, false).expect("local open");
+    let info = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("share");
+    for partial in [false, true] {
+        let mut peer = RawPeer::connect(info.bind).expect("TLS");
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .expect("read bound");
+        let start = std::time::Instant::now();
+        if partial {
+            peer.stream
+                .write_all(&[0, 0, 0, 50, b'{'])
+                .expect("partial first frame");
+            peer.stream.flush().expect("flush partial frame");
+        }
+        let mut response = [0; 1];
+        let closed = match peer.stream.read(&mut response) {
+            Ok(0) => true,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            _ => false,
+        };
+        assert!(
+            closed,
+            "host must close a silent or partial first frame, not reply or time out"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(5800),
+            "Long timeout must not extend compact first-frame admission"
+        );
+        wait_until(Duration::from_secs(1), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|status| status.pending_connections == 0)
+        });
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn only_structurally_valid_version_mismatches_receive_a_diagnostic() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let original = serde_json::to_string(&CompactHello::new(
+        [4; 16],
+        CompactRole::Human,
+        CompactPurpose::Session,
+        None,
+    ))
+    .expect("hello")
+    .replace("\"v\":2", "\"v\":1");
+    for body in [
+        original.replacen('{', "{\"extra\":0,", 1),
+        original.replacen('{', "{\"v\":1,", 1),
+        original.replacen('{', "{\"\\u0076\":1,", 1),
+        original.replacen('{', "{\"\\u0063x\":\"h\",", 1),
+        original.replace("\"human\"", "null"),
+        original.replace("\"nc\":", "\"missing_nonce\":"),
+    ] {
+        let mut peer = RawPeer::connect(info.bind).expect("peer");
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read bound");
+        write_frame(&mut peer.stream, body.as_bytes()).expect("malformed hello");
+        let mut reply = [0u8; 1];
+        let closed = match peer.stream.read(&mut reply) {
+            Ok(0) => true,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        };
+        assert!(
+            closed,
+            "malformed envelope must close, not reply or time out"
+        );
+    }
+    for body in [
+        original.clone(),
+        original
+            .replace("\"v\"", "\"\\u0076\"")
+            .replace("\"cx\"", "\"\\u0063x\""),
+    ] {
+        let mut peer = RawPeer::connect(info.bind).expect("peer");
+        write_frame(&mut peer.stream, body.as_bytes()).expect("version hello");
+        assert!(
+            matches!(peer.recv(), Ok(CompactFrame::Error(error)) if error.code == CompactErrorCode::Unsupported),
+            "valid wrong-version envelope must get the bounded diagnostic"
+        );
+    }
     assert_eq!(owner.sharing_status().expect("status").remote_clients, 0);
     owner.stop_sharing().expect("stop");
 }
