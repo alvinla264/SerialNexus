@@ -395,15 +395,6 @@ pub fn build_session_keys(
     })
 }
 
-fn mark_expired(state: &mut SessionState, expired: &mut Vec<String>) {
-    for entry in state.devices.values_mut() {
-        if !entry.expired && !entry.identity.still_valid() {
-            entry.expired = true;
-            expired.push(entry.identity.canonical.clone());
-        }
-    }
-}
-
 impl SharingSession {
     pub fn id(&self) -> &str {
         &self.id
@@ -492,41 +483,19 @@ impl SharingSession {
                 ));
             }
         };
-        let mut state = self.state.lock().expect("share state lock");
-        let Some(stored) = state.devices.get(&canonical) else {
-            return Err(ErrorBody::new(
-                ErrorCode::PermissionDenied,
-                "device is not shared",
-            ));
-        };
-        if stored.expired {
-            return Err(ErrorBody::new(
-                ErrorCode::DeviceFailed,
-                "device is no longer available; check it again",
-            ));
-        }
-        let stored = stored.identity.clone();
-        if !stored.still_valid() {
-            if let Some(entry) = state.devices.get_mut(&canonical) {
-                entry.expired = true;
-            }
-            return Err(ErrorBody::new(
+        let stored = self
+            .allowed_identity(&canonical)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::PermissionDenied, "device is not shared"))?;
+        // This convenience API is for ungated callers only. The engine uses
+        // prepared observations plus memory-only commits instead.
+        if stored.still_valid() {
+            Ok(stored)
+        } else {
+            self.expire_observed(&[stored]);
+            Err(ErrorBody::new(
                 ErrorCode::DeviceFailed,
                 "device changed since it was checked; check it again",
-            ));
-        }
-        let current = DeviceIdentity::capture(&canonical).ok();
-        match current {
-            Some(current) if current == stored => Ok(current),
-            _ => {
-                if let Some(entry) = state.devices.get_mut(&canonical) {
-                    entry.expired = true;
-                }
-                Err(ErrorBody::new(
-                    ErrorCode::DeviceFailed,
-                    "device changed since it was checked; check it again",
-                ))
-            }
+            ))
         }
     }
 
@@ -540,10 +509,15 @@ impl SharingSession {
     /// never leaves a partial authorization behind.
     pub fn check_many(&self, identities: Vec<DeviceIdentity>) -> Result<Vec<String>, ErrorBody> {
         let mut state = self.state.lock().expect("share state lock");
-        // Mark vanished entries expired first, then drop them; otherwise a
-        // sequence of unplugged checks retains descriptors without bound.
-        let mut expired = Vec::new();
-        mark_expired(&mut state, &mut expired);
+        // Freshness observations are prepared outside the engine locks and
+        // applied before this memory-only commit. Drop expired tombstones so
+        // repeated checks cannot retain descriptors without bound.
+        let expired = state
+            .devices
+            .values()
+            .filter(|entry| entry.expired)
+            .map(|entry| entry.identity.canonical.clone())
+            .collect();
         state.devices.retain(|_, entry| !entry.expired);
         let live = state.devices.len();
         let mut additions = 0;
@@ -573,8 +547,12 @@ impl SharingSession {
         identities: Vec<DeviceIdentity>,
     ) -> Result<(Vec<String>, Vec<String>), ErrorBody> {
         let mut state = self.state.lock().expect("share state lock");
-        let mut expired = Vec::new();
-        mark_expired(&mut state, &mut expired);
+        let expired: Vec<String> = state
+            .devices
+            .values()
+            .filter(|entry| entry.expired)
+            .map(|entry| entry.identity.canonical.clone())
+            .collect();
         let keep: std::collections::HashSet<String> = identities
             .iter()
             .map(|identity| identity.canonical.clone())
@@ -599,19 +577,9 @@ impl SharingSession {
     /// Remove one device from the allowlist and return it when it was checked.
     pub fn uncheck(&self, requested: &str) -> Option<DeviceIdentity> {
         let mut state = self.state.lock().expect("share state lock");
-        // Stored keys are canonical, and callers normally pass one. Try the
-        // given key first so a vanished node can still be removed, then its
-        // canonical form for aliases.
-        if let Some(entry) = state.devices.remove(requested) {
-            return Some(entry.identity);
-        }
-        if let Ok(canonical) = std::fs::canonicalize(requested) {
-            let canonical = canonical.to_string_lossy().into_owned();
-            if let Some(entry) = state.devices.remove(&canonical) {
-                return Some(entry.identity);
-            }
-        }
-        None
+        // Callers resolve aliases before acquiring the engine gate. A vanished
+        // canonical path is still removable without any filesystem lookup.
+        state.devices.remove(requested).map(|entry| entry.identity)
     }
 
     /// Expire an allowlist entry (used when a device closes, fails or is
@@ -619,16 +587,10 @@ impl SharingSession {
     /// remote clients still see the `DeviceClosed` event.
     pub fn revoke_path(&self, path: &str) {
         let mut state = self.state.lock().expect("share state lock");
-        // The stored key is canonical, but a removed device may no longer
-        // resolve, so match the given path directly as well.
+        // Every engine record stores a canonical path. Revocation must work
+        // even when that path no longer resolves, and never performs I/O.
         if let Some(entry) = state.devices.get_mut(path) {
             entry.expired = true;
-        }
-        if let Ok(canonical) = std::fs::canonicalize(path) {
-            let canonical = canonical.to_string_lossy().into_owned();
-            if let Some(entry) = state.devices.get_mut(&canonical) {
-                entry.expired = true;
-            }
         }
     }
 
@@ -644,6 +606,18 @@ impl SharingSession {
             .get(path)
             .filter(|entry| !entry.expired)
             .is_some_and(|entry| entry.identity.token() == token)
+    }
+
+    /// Snapshot the checked generations before any filesystem observations.
+    pub fn checked_identities(&self) -> BTreeMap<String, DeviceIdentity> {
+        self.state
+            .lock()
+            .expect("share state lock")
+            .devices
+            .iter()
+            .filter(|(_, entry)| !entry.expired)
+            .map(|(path, entry)| (path.clone(), entry.identity.clone()))
+            .collect()
     }
 
     /// The checked identity for a path, if it is still authorized.
@@ -708,12 +682,38 @@ impl SharingSession {
             .remove(path);
     }
 
-    /// Expire checked entries whose pinned node is no longer valid and return
-    /// their paths, so callers can perform engine-side revocation.
-    pub fn expire_invalid(&self) -> Vec<String> {
+    /// Prepare freshness evidence without holding any engine gate or state
+    /// lock. Keep the pinned generation with it: a delayed observation must
+    /// never expire a newer check of the same path.
+    pub fn invalid_identities(&self) -> Vec<DeviceIdentity> {
+        let identities: Vec<_> = self
+            .state
+            .lock()
+            .expect("share state lock")
+            .devices
+            .values()
+            .filter(|entry| !entry.expired)
+            .map(|entry| entry.identity.clone())
+            .collect();
+        identities
+            .into_iter()
+            .filter(|identity| !identity.still_valid())
+            .collect()
+    }
+
+    /// Memory-only commit of prepared evidence, conditional on the exact
+    /// checked generation still being current.
+    pub fn expire_observed(&self, invalid: &[DeviceIdentity]) -> Vec<String> {
         let mut state = self.state.lock().expect("share state lock");
         let mut expired = Vec::new();
-        mark_expired(&mut state, &mut expired);
+        for identity in invalid {
+            if let Some(entry) = state.devices.get_mut(&identity.canonical) {
+                if !entry.expired && entry.identity.token() == identity.token() {
+                    entry.expired = true;
+                    expired.push(identity.canonical.clone());
+                }
+            }
+        }
         expired
     }
 

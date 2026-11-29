@@ -100,6 +100,33 @@ struct ClientRecord {
     session_epoch: Option<u64>,
 }
 
+/// Immutable pre-gate evidence. Keep the checked generation as well as the
+/// observed node: a delayed lookup may deny access, but must never expire a
+/// newer check. `MemoryOnly` is reserved for an already-revoked cleanup path.
+enum Freshness {
+    Observed {
+        checked: Option<DeviceIdentity>,
+        current: Option<DeviceIdentity>,
+    },
+    MemoryOnly,
+}
+
+impl Freshness {
+    /// None means the observation is stale, not that the new entry is invalid.
+    fn matches_checked(&self, allowed: Option<&DeviceIdentity>) -> Option<bool> {
+        match self {
+            Self::MemoryOnly => Some(true),
+            Self::Observed { checked, current } => {
+                if checked.as_ref().map(DeviceIdentity::token) != allowed.map(DeviceIdentity::token)
+                {
+                    return None;
+                }
+                Some(allowed.is_some() && current.as_ref() == allowed)
+            }
+        }
+    }
+}
+
 /// Cleanup produced by one atomic client detach. Resources are drained and
 /// events emitted by the caller, after any `share_gate` is released.
 struct ClientParts {
@@ -440,6 +467,8 @@ struct PreparedShare {
     owner: u64,
     token: String,
     identities: Vec<DeviceIdentity>,
+    source: Arc<SharingSession>,
+    source_epoch: u64,
 }
 
 struct PreparedRebind {
@@ -784,7 +813,24 @@ impl Engine {
         serial_nexus_protocol::DevicesResult,
         HashMap<String, DeviceIdentity>,
     ) {
-        // Every path/identity syscall happens before the engine state lock.
+        // Snapshot open paths without resolving them. All following filesystem
+        // observations happen after releasing state and before the commit lock.
+        let open_paths: Vec<_> = self
+            .state
+            .lock()
+            .expect("state lock")
+            .devices
+            .values()
+            .map(|device| device.path.clone())
+            .collect();
+        let open_identities: HashMap<_, _> = open_paths
+            .into_iter()
+            .filter_map(|path| {
+                DeviceIdentity::capture(&path)
+                    .ok()
+                    .map(|identity| (path, identity))
+            })
+            .collect();
         let ports: Vec<_> = enumerate::list_ports()
             .into_iter()
             .map(|port| {
@@ -792,15 +838,24 @@ impl Engine {
                 (port, captured)
             })
             .collect();
-        let state = self.state.lock().expect("state lock");
-        let mut devices: Vec<DeviceSummary> = Vec::new();
-        let mut identities = HashMap::new();
-        let mut seen = HashSet::new();
         // Keep the last published cache available until the replacement is
         // complete. Owner validation may run concurrently with discovery and
         // must not observe a transiently empty map for unchanged devices.
-        let mut token_cache = self.detected_tokens.lock().expect("detected tokens lock");
-        let previous = token_cache.clone();
+        // The liveness fstats of the previous tokens run here, outside the
+        // engine state lock; the locked loop below is memory-only.
+        let previous = self
+            .detected_tokens
+            .lock()
+            .expect("detected tokens lock")
+            .clone();
+        let previous_live: HashMap<String, bool> = previous
+            .iter()
+            .map(|(path, (_, identity))| (path.clone(), identity.still_valid()))
+            .collect();
+        let state = self.state.lock().expect("state lock");
+        let mut devices: Vec<DeviceSummary> = Vec::new();
+        let mut identities = open_identities;
+        let mut seen = HashSet::new();
         let mut tokens: HashMap<String, (String, DeviceIdentity)> = HashMap::new();
         for (port, captured) in ports {
             seen.insert(port.path.clone());
@@ -810,13 +865,16 @@ impl Engine {
                 .find(|device| device.path == port.path)
             {
                 Some(device) => {
-                    identities.insert(port.path.clone(), device.identity.clone());
+                    if let Some(captured) = captured {
+                        identities.insert(port.path.clone(), captured);
+                    }
                     let mut entry = summary(device);
                     entry.description = port.description;
                     entry.identity = Some(self.detected_token(
                         &port.path,
                         device.identity.clone(),
                         &previous,
+                        &previous_live,
                         &mut tokens,
                     ));
                     devices.push(entry);
@@ -826,7 +884,13 @@ impl Engine {
                         identities.insert(port.path.clone(), identity);
                     }
                     let token = captured.as_ref().map(|identity| {
-                        self.detected_token(&port.path, identity.clone(), &previous, &mut tokens)
+                        self.detected_token(
+                            &port.path,
+                            identity.clone(),
+                            &previous,
+                            &previous_live,
+                            &mut tokens,
+                        )
                     });
                     devices.push(DeviceSummary {
                         path: port.path.clone(),
@@ -848,11 +912,14 @@ impl Engine {
                     &device.path,
                     device.identity.clone(),
                     &previous,
+                    &previous_live,
                     &mut tokens,
                 ));
                 devices.push(entry);
             }
         }
+        drop(state);
+        let mut token_cache = self.detected_tokens.lock().expect("detected tokens lock");
         *token_cache = tokens;
         devices.sort_by(|a, b| a.path.cmp(&b.path));
         (serial_nexus_protocol::DevicesResult { devices }, identities)
@@ -865,11 +932,16 @@ impl Engine {
         path: &str,
         identity: DeviceIdentity,
         previous: &HashMap<String, (String, DeviceIdentity)>,
+        previous_live: &HashMap<String, bool>,
         tokens: &mut HashMap<String, (String, DeviceIdentity)>,
     ) -> String {
+        // Pure memory: the liveness of the previous token was checked
+        // outside every lock, and node identity is compared by value.
         let token = previous
             .get(path)
-            .filter(|(_, cached)| cached.still_valid() && cached.canonical == identity.canonical)
+            .filter(|(_, cached)| {
+                previous_live.get(path).copied().unwrap_or(false) && *cached == identity
+            })
             .map(|(token, _)| token.clone())
             .unwrap_or_else(|| {
                 format!(
@@ -1443,13 +1515,18 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
-        self.begin_write_with_share_gate(client_id, params)
+        let freshness = self
+            .remote_scope(client_id)
+            .map(|session| self.capture_freshness(params.device_id, &session))
+            .unwrap_or(Freshness::MemoryOnly);
+        self.begin_write_with_share_gate(client_id, params, &freshness)
     }
 
     fn begin_write_with_share_gate(
         &self,
         client_id: u64,
         params: WriteParams,
+        freshness: &Freshness,
     ) -> Result<WriteStart, ErrorBody> {
         let gate = self.share_gate.read().expect("share gate");
         let (kind, _name) = self.identity(client_id);
@@ -1460,12 +1537,12 @@ impl Engine {
                 return Err(Self::remote_denied());
             }
             if self
-                .authorize_remote_device_only(session, params.device_id)
+                .authorize_remote_device_only(session, params.device_id, freshness)
                 .is_err()
             {
                 // Revoke under the SAME gate/epoch transaction that refused
                 // admission; never release the gate and detach later.
-                self.revalidate_shared_instance_under_gate(params.device_id, session);
+                self.revalidate_shared_instance_under_gate(params.device_id, session, freshness);
                 return Err(Self::remote_denied());
             }
         }
@@ -2017,7 +2094,7 @@ impl Engine {
             .collect();
         let authorized: HashMap<String, DeviceIdentity> = checked
             .iter()
-            .filter_map(|path| session.authorize(path).ok().map(|id| (path.clone(), id)))
+            .filter_map(|path| session.allowed_identity(path).map(|id| (path.clone(), id)))
             .collect();
         let mut state = self.state.lock().expect("state lock");
         for device in state.devices.values_mut() {
@@ -2127,10 +2204,9 @@ impl Engine {
                     .filter(|(token, identity)| {
                         token == expected_token || identity.token() == *expected_token
                     })
-                    .map(|(_, identity)| identity.clone())
-                    .filter(|identity| {
-                        identity.still_valid() && identity.canonical == detected.canonical
-                    });
+                    .map(|(_, identity)| identity.clone());
+                let cached =
+                    cached.filter(|identity| identity.still_valid() && *identity == detected);
                 match cached {
                     Some(identity) => identity,
                     None => {
@@ -2405,11 +2481,18 @@ impl Engine {
         client_id: u64,
         params: ShareDevicesParams,
     ) -> Result<ResponseData, ErrorBody> {
-        let _gate = self.share_gate.read().expect("share gate");
-        let session = self.active_owner_session(client_id)?;
-        // Validate every path first, then add the whole batch at once. A
-        // failed batch leaves the allowlist exactly as it was.
+        // Prepare all identity observations before the gate. Revalidate the
+        // session and epoch before applying any expiry or checked entries.
+        let source = self.active_owner_session(client_id)?;
+        let epoch = source.epoch();
         let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
+        let invalid = source.invalid_identities();
+        let _gate = self.share_gate.write().expect("share gate");
+        let session = self.active_owner_session(client_id)?;
+        if !Arc::ptr_eq(&source, &session) || session.epoch() != epoch {
+            return Err(Self::remote_denied());
+        }
+        session.expire_observed(&invalid);
         let expired = session.check_many(identities.clone())?;
         {
             let mut state = self.state.lock().expect("state lock");
@@ -2439,7 +2522,8 @@ impl Engine {
         client_id: u64,
         params: ShareDevicesParams,
     ) -> Result<ResponseData, ErrorBody> {
-        let _session = self.active_owner_session(client_id)?;
+        let source = self.active_owner_session(client_id)?;
+        let source_epoch = source.epoch();
         let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         if identities.len() > MAX_SHARED_DEVICES {
             return Err(ErrorBody::new(
@@ -2455,6 +2539,8 @@ impl Engine {
             owner: client_id,
             token: token.clone(),
             identities,
+            source,
+            source_epoch,
         });
         Ok(ResponseData::SharePrepared(SharePrepared {
             token,
@@ -2480,7 +2566,10 @@ impl Engine {
                 "the prepared checklist is no longer available; save again",
             ));
         };
-        self.apply_shared_identities(&session, prepared.identities)
+        if !Arc::ptr_eq(&session, &prepared.source) {
+            return Err(Self::remote_denied());
+        }
+        self.apply_shared_identities(&session, prepared.source_epoch, prepared.identities)
     }
 
     fn prepare_share_rebind(
@@ -2488,9 +2577,11 @@ impl Engine {
         client_id: u64,
         params: ShareRebindParams,
     ) -> Result<ResponseData, ErrorBody> {
-        // Resolve the owner and snapshot material under the gate, then release
-        // it while binding/generating TLS and credentials. The commit rechecks
-        // the session identity and epoch before installing anything.
+        // Preparation (canonicalize/O_PATH/stat, then TLS/credential
+        // generation) happens outside the gate; the commit under the gate
+        // re-resolves the owner and rechecks the session identity and epoch
+        // before installing anything.
+        let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         let gate = self.share_gate.read().expect("share gate");
         let active = self.active_owner_session(client_id)?;
         if params.bind.socket_addr() == active.bind() {
@@ -2499,7 +2590,6 @@ impl Engine {
                 "the replacement endpoint is unchanged",
             ));
         }
-        let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         if identities.len() > MAX_SHARED_DEVICES {
             return Err(ErrorBody::new(
                 ErrorCode::LimitExceeded,
@@ -2666,12 +2756,21 @@ impl Engine {
     fn apply_shared_identities(
         &self,
         session: &SharingSession,
+        source_epoch: u64,
         identities: Vec<DeviceIdentity>,
     ) -> Result<ResponseData, ErrorBody> {
         // Serialize authorization removal and write-epoch invalidation against
         // remote admission. A command is either queued before the bump (then
         // dropped by the writer) or admitted after the revoked ACL (denied).
         let _gate = self.share_gate.write().expect("share gate");
+        if session.is_stopped()
+            || session.epoch() != source_epoch
+            || !self
+                .sharing_session()
+                .is_some_and(|active| std::ptr::eq(active.as_ref(), session))
+        {
+            return Err(Self::remote_denied());
+        }
         let (expired, removed) = session.replace(identities)?;
         for path in expired.into_iter().chain(removed) {
             let _ = self.revoke_path_everywhere(&path, session, true, true);
@@ -2689,10 +2788,11 @@ impl Engine {
         params: ShareDevicesParams,
     ) -> Result<ResponseData, ErrorBody> {
         let session = self.active_owner_session(client_id)?;
+        let epoch = session.epoch();
         let identities = self.validated_shared_identities(&params.devices, &params.expected)?;
         // Revoke while the removed instances still carry their shared marker;
         // revalidation needs it to detach remote clients and cancel waits.
-        self.apply_shared_identities(&session, identities)
+        self.apply_shared_identities(&session, epoch, identities)
     }
 
     fn uncheck_shared_devices(
@@ -2701,9 +2801,15 @@ impl Engine {
         params: ShareDevicesParams,
     ) -> Result<ResponseData, ErrorBody> {
         let session = self.owner_session(client_id)?;
+        // Resolve aliases before the gate; retain vanished canonical paths.
+        let paths: Vec<_> = params
+            .devices
+            .iter()
+            .map(|path| identity_path(path))
+            .collect();
         let gate = self.share_gate.write().expect("share gate");
         let mut revoked = Vec::new();
-        for path in &params.devices {
+        for path in &paths {
             if let Some(identity) = session.uncheck(path) {
                 // Share replacement and individual unchecks use the same
                 // authorization, attached-instance, and queued-write revoke.
@@ -2730,12 +2836,21 @@ impl Engine {
     fn sharing_status(&self, client_id: u64) -> Result<ResponseData, ErrorBody> {
         match self.sharing_session() {
             Some(session) if session.owner_client_id() == client_id => {
-                for path in session.expire_invalid() {
-                    // Revoke open instances and queued writes through the same
-                    // path used by allowlist replacement.
-                    let _ = self.revoke_path_everywhere(&path, &session, true, false);
+                let epoch = session.epoch();
+                let invalid = session.invalid_identities();
+                let gate = self.share_gate.write().expect("share gate");
+                let current = self.active_owner_session(client_id)?;
+                if !Arc::ptr_eq(&session, &current) || session.epoch() != epoch {
+                    return Err(Self::remote_denied());
                 }
-                Ok(ResponseData::Sharing(session.snapshot()))
+                for path in session.expire_observed(&invalid) {
+                    let _ = self.revoke_path_everywhere_under_gate(&path, &session, true);
+                }
+                let snapshot = session.snapshot();
+                drop(gate);
+                self.flush_pending_events();
+                self.flush_pending_cleanup();
+                Ok(ResponseData::Sharing(snapshot))
             }
             Some(_) => Err(ErrorBody::new(
                 ErrorCode::PermissionDenied,
@@ -2949,11 +3064,32 @@ impl Engine {
         }
     }
 
+    /// Capture the device's current node identity outside every lock, then
+    /// revalidate under the gate. This is the pre-gate preparation step for
+    /// every caller that has no dedicated preparation phase.
+    fn capture_freshness(&self, device_id: u64, session: &SharingSession) -> Freshness {
+        let identity = {
+            let state = self.state.lock().expect("state lock");
+            state
+                .devices
+                .get(&device_id)
+                .map(|device| device.identity.clone())
+        };
+        let checked = identity
+            .as_ref()
+            .and_then(|identity| session.allowed_identity(&identity.canonical));
+        // Both the pinned fstat and current path lookup happen after state is
+        // released. Keep the stored pin, not an unrelated generation token.
+        let current = identity.filter(DeviceIdentity::still_valid);
+        Freshness::Observed { checked, current }
+    }
+
     /// Revalidate an open instance against the current session and expire it
     /// if its node is no longer the authorized one.
     fn revalidate_shared_instance(&self, device_id: u64, session: &SharingSession) -> bool {
+        let freshness = self.capture_freshness(device_id, session);
         let gate = self.share_gate.read().expect("share gate");
-        let result = self.revalidate_shared_instance_under_gate(device_id, session);
+        let result = self.revalidate_shared_instance_under_gate(device_id, session, &freshness);
         drop(gate);
         self.flush_pending_events();
         self.flush_pending_cleanup();
@@ -2968,6 +3104,7 @@ impl Engine {
         &self,
         device_id: u64,
         session: &SharingSession,
+        freshness: &Freshness,
     ) -> bool {
         if session.is_stopped() {
             return false;
@@ -2989,8 +3126,17 @@ impl Engine {
             let Some(shared) = device.shared.clone() else {
                 return false;
             };
+            // Memory-only visibility: the open instance is unchanged, the
+            // allowlist still pins the same node, and (when the caller
+            // captured it outside the locks) the live node matches. No
+            // fstat, canonicalize or path resolution happens here.
+            let allowed = session.allowed_identity(&device.path);
+            let Some(fresh_ok) = freshness.matches_checked(allowed.as_ref()) else {
+                return false;
+            };
             let visible = shared == device.identity
-                && shared.still_valid()
+                && allowed.as_ref() == Some(&shared)
+                && fresh_ok
                 && session.allows_path(&device.path);
             if visible {
                 None
@@ -3085,6 +3231,17 @@ impl Engine {
                 "core is shutting down",
             ));
         }
+        // Preparation: capture the referenced device's live node identity
+        // outside the revocation gate, so the gated checks below compare
+        // stored identities in memory and never touch the filesystem.
+        let freshness = match &request {
+            Request::Read(params) => self.capture_freshness(params.device_id, &session),
+            Request::Status(device) | Request::Close(device) => {
+                self.capture_freshness(device.device_id, &session)
+            }
+            _ => Freshness::MemoryOnly,
+        };
+        let checked_before = session.checked_identities();
         // `Open` may block on the serial port, so it authorizes under the gate
         // and commits later; every other request completes its gated mutation
         // here and performs no blocking I/O.
@@ -3092,12 +3249,12 @@ impl Engine {
             // Path canonicalization and identity capture can block on a mount;
             // do it before the revocation gate without mutating the allowlist.
             // The gated commit rechecks the session, epoch and current allowlist.
-            let prepared = DeviceIdentity::capture(
-                &std::fs::canonicalize(&params.port)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| params.port.clone()),
-            )
-            .map_err(|_| ErrorBody::new(ErrorCode::NotFound, "requested device is not available"));
+            let requested = identity_path(&params.port);
+            let prepared = DeviceIdentity::capture(&requested).ok();
+            let freshness = Freshness::Observed {
+                checked: checked_before.get(&requested).cloned(),
+                current: prepared,
+            };
             let gate = self.share_gate.read().expect("share gate");
             if !self.remote_session_ok(client_id, &session) {
                 drop(gate);
@@ -3105,14 +3262,14 @@ impl Engine {
                 self.flush_pending_cleanup();
                 return Err(Self::remote_denied());
             }
-            let identity = match prepared.ok().and_then(|prepared| {
-                session
-                    .allowed_identity(&prepared.canonical)
-                    .filter(|stored| *stored == prepared)
-            }) {
-                Some(stored) => stored,
-                None => {
-                    let _ = self.revoke_path_everywhere_under_gate(&params.port, &session, true);
+            let allowed = session.allowed_identity(&requested);
+            let identity = match freshness.matches_checked(allowed.as_ref()) {
+                Some(true) => allowed.expect("verified checked identity"),
+                result => {
+                    if result == Some(false) && allowed.is_some() {
+                        session.revoke_path(&requested);
+                        let _ = self.revoke_path_everywhere_under_gate(&requested, &session, true);
+                    }
                     drop(gate);
                     self.flush_pending_events();
                     self.flush_pending_cleanup();
@@ -3149,25 +3306,51 @@ impl Engine {
         let result = match request {
             Request::Ping => Ok(ResponseData::Pong),
             Request::ListDevices => {
-                let (mut devices, _discovered_identities) =
+                let (mut devices, discovered_identities) =
                     discovered.take().expect("discovery prepared");
                 let mut expired_paths = Vec::new();
+                let device_paths: HashMap<u64, String> = {
+                    let state = self.state.lock().expect("state lock");
+                    state
+                        .devices
+                        .iter()
+                        .map(|(id, device)| (*id, device.path.clone()))
+                        .collect()
+                };
                 devices.devices.retain(|device| match device.device_id {
                     // An open instance is visible only if it was authorized
-                    // for sharing when it opened.
+                    // for sharing when it opened. The frozen node identity
+                    // comes from discovery's pre-gate capture.
                     Some(device_id) => {
-                        self.revalidate_shared_instance_under_gate(device_id, &session)
+                        let path = device_paths.get(&device_id);
+                        let freshness = Freshness::Observed {
+                            checked: path.and_then(|path| checked_before.get(path)).cloned(),
+                            current: path
+                                .and_then(|path| discovered_identities.get(path))
+                                .cloned(),
+                        };
+                        self.revalidate_shared_instance_under_gate(device_id, &session, &freshness)
                     }
                     None => {
-                        if session.allows_path(&device.path) {
-                            true
-                        } else {
-                            expired_paths.push(device.path.clone());
-                            false
+                        let allowed = session.allowed_identity(&device.path);
+                        let freshness = Freshness::Observed {
+                            checked: checked_before.get(&device.path).cloned(),
+                            current: discovered_identities.get(&device.path).cloned(),
+                        };
+                        match freshness.matches_checked(allowed.as_ref()) {
+                            Some(true) => true,
+                            Some(false) => {
+                                if allowed.is_some() {
+                                    expired_paths.push(device.path.clone());
+                                }
+                                false
+                            }
+                            None => false, // a newer check must not be expired
                         }
                     }
                 });
                 for path in expired_paths {
+                    session.revoke_path(&path);
                     let _ = self.revoke_path_everywhere_under_gate(&path, &session, true);
                 }
                 // Identity tokens are owner-only pinning data.
@@ -3178,10 +3361,14 @@ impl Engine {
             }
             Request::Close(device) => {
                 if self
-                    .authorize_remote_device_only(&session, device.device_id)
+                    .authorize_remote_device_only(&session, device.device_id, &freshness)
                     .is_err()
                 {
-                    self.revalidate_shared_instance_under_gate(device.device_id, &session);
+                    self.revalidate_shared_instance_under_gate(
+                        device.device_id,
+                        &session,
+                        &freshness,
+                    );
                     Err(Self::remote_denied())
                 } else {
                     match self.close_parts(client_id, device.device_id, Some(&session)) {
@@ -3212,10 +3399,14 @@ impl Engine {
             }
             Request::Read(params) => {
                 if self
-                    .authorize_remote_device_only(&session, params.device_id)
+                    .authorize_remote_device_only(&session, params.device_id, &freshness)
                     .is_err()
                 {
-                    self.revalidate_shared_instance_under_gate(params.device_id, &session);
+                    self.revalidate_shared_instance_under_gate(
+                        params.device_id,
+                        &session,
+                        &freshness,
+                    );
                     Err(Self::remote_denied())
                 } else {
                     if !self.remote_session_ok(client_id, &session) {
@@ -3227,10 +3418,14 @@ impl Engine {
             }
             Request::Status(device) => {
                 if self
-                    .authorize_remote_device_only(&session, device.device_id)
+                    .authorize_remote_device_only(&session, device.device_id, &freshness)
                     .is_err()
                 {
-                    self.revalidate_shared_instance_under_gate(device.device_id, &session);
+                    self.revalidate_shared_instance_under_gate(
+                        device.device_id,
+                        &session,
+                        &freshness,
+                    );
                     Err(Self::remote_denied())
                 } else {
                     if !self.remote_session_ok(client_id, &session) {
@@ -3277,7 +3472,13 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
-        let result = self.begin_write_with_share_gate(client_id, params);
+        // Capture the live node identity outside every lock; the gated commit
+        // compares it against the allowlist in memory.
+        let freshness = self
+            .remote_scope(client_id)
+            .map(|session| self.capture_freshness(params.device_id, &session))
+            .unwrap_or(Freshness::MemoryOnly);
+        let result = self.begin_write_with_share_gate(client_id, params, &freshness);
         // A refused write can have queued identity expiration cleanup while
         // holding the gate; deliver/finish it after the gate is released.
         self.flush_pending_events();
@@ -3325,7 +3526,7 @@ impl Engine {
             .collect();
         if revalidate_instances {
             for id in &ids {
-                self.revalidate_shared_instance_under_gate(*id, session);
+                self.revalidate_shared_instance_under_gate(*id, session, &Freshness::MemoryOnly);
             }
         } else {
             let mut state = self.state.lock().expect("state lock");
@@ -3356,13 +3557,19 @@ impl Engine {
         &self,
         session: &SharingSession,
         device_id: u64,
+        freshness: &Freshness,
     ) -> Result<(), ErrorBody> {
+        // Pure memory comparison: the allowlist entry must pin the node this
+        // instance opened, and (when captured outside the locks) the live
+        // node must still match it.
         let state = self.state.lock().expect("state lock");
         let Some(device) = state.devices.get(&device_id) else {
             return Err(Self::remote_denied());
         };
         let allowed = session.allowed_identity(&device.path);
-        if allowed.is_some_and(|identity| device_matches_identity(device, &identity)) {
+        let fresh_ok = freshness.matches_checked(allowed.as_ref()).unwrap_or(false);
+        let matched = allowed.is_some_and(|identity| device_matches_identity(device, &identity));
+        if matched && fresh_ok {
             Ok(())
         } else {
             Err(Self::remote_denied())
@@ -3509,10 +3716,6 @@ impl Engine {
     }
 
     fn emit(&self, events: Vec<Event>) {
-        self.emit_with_share_gate(events, false);
-    }
-
-    fn emit_with_share_gate(&self, events: Vec<Event>, share_gate_held: bool) {
         if events.is_empty() {
             return;
         }
@@ -3532,11 +3735,7 @@ impl Engine {
             for (tx, remote) in &clients {
                 match remote {
                     Some(session) => {
-                        let visible = if share_gate_held {
-                            self.remote_may_see_under_gate(session, &event)
-                        } else {
-                            self.remote_may_see(session, &event)
-                        };
+                        let visible = self.remote_may_see(session, &event);
                         if !visible {
                             continue;
                         }
@@ -3561,16 +3760,6 @@ impl Engine {
         }
         match event.device_id() {
             Some(device_id) => self.revalidate_shared_instance(device_id, session),
-            None => true,
-        }
-    }
-
-    fn remote_may_see_under_gate(&self, session: &SharingSession, event: &Event) -> bool {
-        if let Event::DeviceClosed { path, .. } = event {
-            return session.is_vacated(path);
-        }
-        match event.device_id() {
-            Some(device_id) => self.revalidate_shared_instance_under_gate(device_id, session),
             None => true,
         }
     }
@@ -3694,9 +3883,10 @@ fn instance_is_expected(
     device_identity: &DeviceIdentity,
     expected: &DeviceIdentity,
 ) -> bool {
-    device_path == expected.canonical
-        && *device_identity == *expected
-        && device_identity.still_valid()
+    // Memory-only comparison of the stored captured identities. Node
+    // freshness is established by a pre-gate capture at the call sites
+    // (see `Freshness`); no fstat or path resolution here.
+    device_path == expected.canonical && *device_identity == *expected
 }
 
 fn summary(device: &Device) -> DeviceSummary {
@@ -4116,18 +4306,20 @@ mod identity_tests {
         std::fs::write(&path, b"a").expect("node");
         let path_text = path.to_string_lossy().into_owned();
         let first = DeviceIdentity::capture(&path_text).expect("first");
-        assert!(instance_is_expected(&path_text, &first, &first));
+        let current = DeviceIdentity::capture(&path_text).expect("observe live node");
+        assert!(first.still_valid() && instance_is_expected(&path_text, &first, &current));
 
         std::fs::remove_file(&path).expect("unlink old node");
         std::fs::write(&path, b"b").expect("replacement node");
+        let current = DeviceIdentity::capture(&path_text).expect("observe replacement");
         assert!(
-            !instance_is_expected(&path_text, &first, &first),
+            !first.still_valid() && !instance_is_expected(&path_text, &first, &current),
             "a replacement at the same path must not match"
         );
 
         std::fs::remove_file(&path).expect("unlink");
         assert!(
-            !instance_is_expected(&path_text, &first, &first),
+            !first.still_valid() && DeviceIdentity::capture(&path_text).is_err(),
             "an unlinked node must not match"
         );
     }

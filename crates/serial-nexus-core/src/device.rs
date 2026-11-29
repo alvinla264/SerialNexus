@@ -386,6 +386,16 @@ pub enum DeviceEvent {
 /// owner checks a device and compares it again at authorization and open time.
 static NEXT_DEVICE_IDENTITY_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// Test seam for a filesystem identity lookup that stalls before resolution.
+#[doc(hidden)]
+pub type IdentityLookupHook = dyn Fn(&str) + Send + Sync;
+static IDENTITY_LOOKUP_HOOK: Mutex<Option<Arc<IdentityLookupHook>>> = Mutex::new(None);
+
+#[doc(hidden)]
+pub fn install_identity_lookup_hook(hook: Option<Arc<IdentityLookupHook>>) {
+    *IDENTITY_LOOKUP_HOOK.lock().expect("identity lookup hook") = hook;
+}
+
 #[derive(Clone)]
 pub struct DeviceIdentity {
     /// Canonical path used for every later lookup.
@@ -435,6 +445,13 @@ impl DeviceIdentity {
     /// An `O_PATH` open succeeds without read/write permission and without
     /// initializing the device; its only purpose is pinning the node.
     pub fn capture(path: &str) -> io::Result<Self> {
+        let hook = IDENTITY_LOOKUP_HOOK
+            .lock()
+            .expect("identity lookup hook")
+            .clone();
+        if let Some(hook) = hook {
+            hook(path);
+        }
         let canonical = std::fs::canonicalize(path)?;
         let raw = nix::fcntl::open(
             &canonical,

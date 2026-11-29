@@ -69,6 +69,80 @@ fn bind() -> ShareBind {
 }
 
 #[test]
+fn stalled_identity_lookup_cannot_hold_up_revocation() {
+    let _guard = seam_lock().lock().expect("seam lock");
+    for action in ["refresh", "stop", "uncheck", "handover", "recheck"] {
+        let core = core();
+        let device = SimulatedDevice::new();
+        let owner = connect(&core.socket, ClientInfo::human("owner"));
+        owner.open(&device.path, None, false).expect("local open");
+        let info = owner
+            .start_sharing(bind(), vec![device.path.clone()])
+            .expect("share");
+        let remote = RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(5))
+            .expect("remote");
+        let opened = remote.open(&device.path, None, false).expect("remote open");
+        let replacement = owner
+            .prepare_share_rebind_expected(bind(), vec![device.path.clone()], Default::default())
+            .expect("prepare endpoint");
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let armed = Arc::new(AtomicBool::new(true));
+        let lookup_armed = Arc::clone(&armed);
+        let path = device.path.clone();
+        serial_nexus_core::device::install_identity_lookup_hook(Some(Arc::new(move |requested| {
+            if requested == path && lookup_armed.swap(false, Ordering::SeqCst) {
+                entered_tx.send(()).expect("lookup entered");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release lookup");
+            }
+        })));
+        let lookup = std::thread::spawn(move || remote.status(opened.device_id));
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("lookup stalled");
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let path = device.path.clone();
+        let revoke = std::thread::spawn(move || {
+            let ok = match action {
+                "refresh" => owner.rotate_share_keys().is_ok(),
+                "stop" => owner.stop_sharing().is_ok(),
+                "uncheck" => owner.uncheck_shared_devices(vec![path]).is_ok(),
+                "handover" => owner.commit_share_rebind(replacement.token).is_ok(),
+                "recheck" => owner.check_shared_devices(vec![path]).is_ok(),
+                _ => unreachable!(),
+            };
+            done_tx.send(ok).expect("revocation result");
+            owner
+        });
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        // Always release the stalled lookup before assertions or thread joins.
+        release_tx.send(()).expect("release");
+        serial_nexus_core::device::install_identity_lookup_hook(None);
+        let denied = lookup.join().expect("lookup worker").is_err();
+        let owner = revoke.join().expect("revocation worker");
+        assert!(
+            completed.is_ok_and(|ok| ok),
+            "revocation must finish while identity lookup is stalled"
+        );
+        assert!(denied, "the delayed request must not use revoked authority");
+        if action == "recheck" {
+            assert_eq!(
+                owner
+                    .sharing_status()
+                    .expect("new check remains live")
+                    .checked
+                    .len(),
+                1,
+                "a stale observation must not expire a newer checked generation"
+            );
+        }
+        owner.stop_sharing().expect("stop");
+    }
+}
+
+#[test]
 fn an_enumerated_device_can_be_shared_and_opened_remotely_without_a_host_open() {
     let _guard = seam_lock().lock().expect("seam lock");
     let core = core();
