@@ -1118,9 +1118,9 @@ mod tests {
             compact_transcript(CompactRole::Ai, CompactPurpose::Enroll, &nc, &ns, &ekm);
         let payload = b"ENROLLED-CREDENTIAL-AND-CA:";
         let client = compact_client_tag(&key, CompactRole::Ai, CompactPurpose::Enroll, &transcript);
-        assert_eq!(
-            client,
-            hex32("d24034d5009b48c5e7680c228f11f9dd90a75ab98267838d93b0d7457a8488e0")
+        assert!(
+            client == hex32("d24034d5009b48c5e7680c228f11f9dd90a75ab98267838d93b0d7457a8488e0"),
+            "AI client KAT mismatch"
         );
         let host = compact_host_tag(
             &key,
@@ -1130,9 +1130,9 @@ mod tests {
             &client,
             payload,
         );
-        assert_eq!(
-            host,
-            hex32("754c5ffda63bf947bc234837eedf78de99832c87e42a28a8ecf15366be6a1d0d")
+        assert!(
+            host == hex32("754c5ffda63bf947bc234837eedf78de99832c87e42a28a8ecf15366be6a1d0d"),
+            "AI host KAT mismatch"
         );
 
         let transcript =
@@ -1143,9 +1143,9 @@ mod tests {
             CompactPurpose::Session,
             &transcript,
         );
-        assert_eq!(
-            client,
-            hex32("8ba8b642b9354ae29e24bc713a2c9cd8071d7ca067a64d85ad81c9cad75d3b48")
+        assert!(
+            client == hex32("8ba8b642b9354ae29e24bc713a2c9cd8071d7ca067a64d85ad81c9cad75d3b48"),
+            "Human client KAT mismatch"
         );
         let host = compact_host_tag(
             &key,
@@ -1155,9 +1155,9 @@ mod tests {
             &client,
             b"",
         );
-        assert_eq!(
-            host,
-            hex32("52c3a04e58c1699e7da2ae8f7ee4b6825057722e34bb1be7ba74cdebbe225f42")
+        assert!(
+            host == hex32("52c3a04e58c1699e7da2ae8f7ee4b6825057722e34bb1be7ba74cdebbe225f42"),
+            "Human host KAT mismatch"
         );
     }
 
@@ -1174,12 +1174,15 @@ mod tests {
             compact_direction_keys(&key, CompactRole::Human, CompactPurpose::Session);
         let (enroll_c2h, enroll_h2c) =
             compact_direction_keys(&key, CompactRole::Ai, CompactPurpose::Enroll);
-        assert_ne!(session_c2h, session_h2c);
-        assert_ne!(enroll_c2h, enroll_h2c);
-        assert_ne!(session_c2h, enroll_c2h);
-        assert_ne!(session_h2c, enroll_h2c);
-        for derived in [session_c2h, session_h2c, enroll_c2h, enroll_h2c] {
-            assert_ne!(derived.as_slice(), key.as_bytes());
+        let directions = [session_c2h, session_h2c, enroll_c2h, enroll_h2c];
+        let mut master = [0; 32];
+        master[..16].copy_from_slice(key.as_bytes());
+        for (i, derived) in directions.iter().enumerate() {
+            for other in &directions[i + 1..] {
+                assert!(derived != other, "capability/direction keys collided");
+            }
+            // Compare equal-width master material, not unequal-length slices.
+            assert!(*derived != master, "master material reused");
         }
         let session_client = compact_client_tag(
             &key,
@@ -1189,7 +1192,7 @@ mod tests {
         );
         let enroll_client =
             compact_client_tag(&key, CompactRole::Ai, CompactPurpose::Enroll, &enroll_t);
-        assert_ne!(session_client, enroll_client);
+        assert!(session_client != enroll_client, "capability tags collided");
         // A recorded session tag cannot be relabelled as enrollment even with
         // the enrollment transcript.
         assert!(!tags_equal(&session_client, &enroll_client));
@@ -1202,6 +1205,149 @@ mod tests {
             b"payload",
         );
         assert!(!tags_equal(&session_client, &enroll_host));
+    }
+
+    #[test]
+    fn kat_binds_every_transcript_byte_and_host_only_field_in_both_capabilities() {
+        let key = CompactKey::from_bytes(std::array::from_fn(|i| i as u8));
+        let nc = std::array::from_fn(|i| i as u8);
+        let ns = std::array::from_fn(|i| (i + 16) as u8);
+        let ekm = std::array::from_fn(|i| (i + 32) as u8);
+        let capabilities = [
+            (CompactRole::Human, CompactPurpose::Session, b"".as_slice()),
+            (
+                CompactRole::Ai,
+                CompactPurpose::Enroll,
+                b"ENROLLED-CREDENTIAL-AND-CA:".as_slice(),
+            ),
+        ];
+        for (role, purpose, payload) in capabilities {
+            let transcript = compact_transcript(role, purpose, &nc, &ns, &ekm);
+            let client = compact_client_tag(&key, role, purpose, &transcript);
+            let host = compact_host_tag(&key, role, purpose, &transcript, &client, payload);
+            for field in 0..5 {
+                let mut changed_nc = nc;
+                let mut changed_ns = ns;
+                let mut changed_ekm = ekm;
+                let mut changed_role = role;
+                let mut changed_purpose = purpose;
+                match field {
+                    0 => changed_nc[0] ^= 1,
+                    1 => changed_ns[0] ^= 1,
+                    2 => changed_ekm[0] ^= 1,
+                    3 => {
+                        changed_role = if role == CompactRole::Human {
+                            CompactRole::Ai
+                        } else {
+                            CompactRole::Human
+                        }
+                    }
+                    _ => {
+                        changed_purpose = if purpose == CompactPurpose::Session {
+                            CompactPurpose::Enroll
+                        } else {
+                            CompactPurpose::Session
+                        }
+                    }
+                }
+                let changed = compact_transcript(
+                    changed_role,
+                    changed_purpose,
+                    &changed_nc,
+                    &changed_ns,
+                    &changed_ekm,
+                );
+                assert!(
+                    !tags_equal(&client, &compact_client_tag(&key, role, purpose, &changed)),
+                    "transcript builder omitted an input field"
+                );
+                assert!(
+                    !tags_equal(
+                        &host,
+                        &compact_host_tag(&key, role, purpose, &changed, &client, payload)
+                    ),
+                    "host transcript builder omitted an input field"
+                );
+            }
+            let mut changed_master = *key.as_bytes();
+            changed_master[0] ^= 1;
+            let changed_key = CompactKey::from_bytes(changed_master);
+            assert!(
+                !tags_equal(
+                    &client,
+                    &compact_client_tag(&changed_key, role, purpose, &transcript)
+                ),
+                "client proof omitted master key"
+            );
+            assert!(
+                !tags_equal(
+                    &host,
+                    &compact_host_tag(&changed_key, role, purpose, &transcript, &client, payload)
+                ),
+                "host proof omitted master key"
+            );
+            // Covers label, version, role, purpose, both nonces and exporter,
+            // independently, including every byte within each bound field.
+            for index in 0..transcript.len() {
+                let mut changed = transcript;
+                changed[index] ^= 1;
+                assert!(
+                    !tags_equal(&client, &compact_client_tag(&key, role, purpose, &changed)),
+                    "client tag omitted transcript material"
+                );
+                assert!(
+                    !tags_equal(
+                        &host,
+                        &compact_host_tag(&key, role, purpose, &changed, &client, payload)
+                    ),
+                    "host tag omitted transcript material"
+                );
+            }
+            let mut changed_client = client;
+            changed_client[0] ^= 1;
+            assert!(
+                !tags_equal(
+                    &host,
+                    &compact_host_tag(&key, role, purpose, &transcript, &changed_client, payload)
+                ),
+                "host tag omitted client proof"
+            );
+            let mut changed_payload = payload.to_vec();
+            changed_payload.push(0);
+            assert!(
+                !tags_equal(
+                    &host,
+                    &compact_host_tag(&key, role, purpose, &transcript, &client, &changed_payload)
+                ),
+                "host tag omitted payload hash"
+            );
+            let (other_role, other_purpose) = if role == CompactRole::Human {
+                (CompactRole::Ai, CompactPurpose::Enroll)
+            } else {
+                (CompactRole::Human, CompactPurpose::Session)
+            };
+            assert!(
+                !tags_equal(
+                    &client,
+                    &compact_client_tag(&key, other_role, other_purpose, &transcript)
+                ),
+                "cross-capability client verifier accepted"
+            );
+            assert!(
+                !tags_equal(
+                    &host,
+                    &compact_host_tag(
+                        &key,
+                        other_role,
+                        other_purpose,
+                        &transcript,
+                        &client,
+                        payload
+                    )
+                ),
+                "cross-capability host verifier accepted"
+            );
+        }
     }
 
     #[test]

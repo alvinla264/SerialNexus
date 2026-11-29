@@ -141,22 +141,41 @@ fn client_config(
 }
 
 fn server_config() -> Arc<rustls::ServerConfig> {
+    server_identity().0
+}
+
+fn server_identity() -> (Arc<rustls::ServerConfig>, serial_nexus_protocol::PairedHost) {
     let key = rcgen::KeyPair::generate().expect("key");
     let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
     params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.self_signed(&key).expect("cert");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let versions = [&rustls::version::TLS13, &rustls::version::TLS12];
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&versions)
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert.der().to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .expect("server config"),
+    use base64::Engine as _;
+    let pin = ring::digest::digest(&ring::digest::SHA256, cert.der().as_ref())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let paired = serial_nexus_protocol::PairedHost {
+        address: "127.0.0.1:1".parse().expect("address"),
+        host_name: "127.0.0.1".into(),
+        ca_cert_der_b64: base64::engine::general_purpose::STANDARD.encode(cert.der()),
+        host_cert_fingerprint_sha256: pin,
+    };
+    (
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&versions)
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
+                .expect("server config"),
+        ),
+        paired,
     )
 }
 
@@ -689,15 +708,237 @@ fn a_recorded_human_proof_cannot_be_relabelled_as_ai_enrollment() {
     owner.stop_sharing().expect("stop");
 }
 
+fn response_for(peer: &mut RawPeer, wanted: u64) -> serial_nexus_protocol::ServerMessage {
+    loop {
+        let body = read_frame(&mut peer.stream).unwrap_or_else(|_| panic!("response frame"));
+        let message: serial_nexus_protocol::ServerMessage =
+            serde_json::from_slice(&body).unwrap_or_else(|_| panic!("response shape"));
+        match &message {
+            serial_nexus_protocol::ServerMessage::Response { id, .. }
+            | serial_nexus_protocol::ServerMessage::Error { id, .. }
+                if *id == wanted =>
+            {
+                return message
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn changing_the_wire_display_name_preserves_human_authorization_and_the_full_bounded_name() {
+    use serial_nexus_protocol::{Event, PairingRole, ResponseData, ServerMessage};
+    let _guard = test_lock();
+    let (owner, device, info) = started();
+    let unchecked = SimulatedDevice::new();
+    let events = owner.subscribe();
+    for name in [
+        "original display".to_owned(),
+        "ai".to_owned(),
+        "owner-terminal".to_owned(),
+        "界".repeat(64),
+    ] {
+        let mut peer = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("name peer"));
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("name timeout");
+        // Simulates changing only the display field in transit. The proof is
+        // still calculated solely for the original Human/session capability.
+        peer.send(&CompactHello::new(
+            [51; 16],
+            CompactRole::Human,
+            CompactPurpose::Session,
+            Some(name.clone()),
+        ))
+        .unwrap_or_else(|_| panic!("named Hello"));
+        let ns = match peer.recv() {
+            Ok(CompactFrame::Challenge(c)) => c.nonce().expect("nonce"),
+            _ => panic!("bounded display name rejected"),
+        };
+        let transcript = compact_transcript(
+            CompactRole::Human,
+            CompactPurpose::Session,
+            &[51; 16],
+            &ns,
+            &peer.ekm,
+        );
+        peer.send(&CompactConfirm::new(compact_client_tag(
+            &info.compact,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            &transcript,
+        )))
+        .unwrap_or_else(|_| panic!("named Confirm"));
+        let result = match peer.recv() {
+            Ok(CompactFrame::Result(result)) => result,
+            _ => panic!("display name affected authentication"),
+        };
+        let payload = result
+            .payload()
+            .expect("canonical session payload")
+            .expect("session payload");
+        let auth: serial_nexus_protocol::RemoteAuthResult =
+            serde_json::from_slice(&payload).unwrap_or_else(|_| panic!("session result"));
+        assert!(
+            auth.role == PairingRole::Human,
+            "display name escalated role"
+        );
+        peer.send(&serde_json::json!({"id":1,"method":"open","params":{"port":device.path,"request_control":false}}))
+            .unwrap_or_else(|_| panic!("checked Open"));
+        assert!(
+            matches!(response_for(&mut peer, 1), ServerMessage::Response { result: ResponseData::Opened(ref opened), .. }
+            if opened.role == serial_nexus_protocol::Role::Human),
+            "name changed checked-device authorization"
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                std::time::Instant::now() < until,
+                "named join event missing"
+            );
+            if let Ok(Event::ClientJoined { client, .. }) =
+                events.recv_timeout(Duration::from_millis(50))
+            {
+                if client.client_id == auth.client_id {
+                    assert!(
+                        client.name.as_deref() == Some(name.as_str()),
+                        "full wire display name was not preserved"
+                    );
+                    break;
+                }
+            }
+        }
+        peer.send(&serde_json::json!({"id":2,"method":"open","params":{"port":unchecked.path,"request_control":false}}))
+            .unwrap_or_else(|_| panic!("unchecked Open"));
+        assert!(
+            matches!(response_for(&mut peer, 2), ServerMessage::Error { .. }),
+            "name bypassed unchecked-device restriction"
+        );
+        drop(peer);
+        wait_until(Duration::from_secs(3), || {
+            owner.sharing_status().is_ok_and(|s| s.remote_clients == 0)
+        });
+    }
+    for name in ["x".repeat(65), "name\ncontrol".to_owned()] {
+        let mut peer = RawPeer::connect(info.bind).expect("invalid name peer");
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("invalid name timeout");
+        peer.send(&CompactHello::new(
+            [52; 16],
+            CompactRole::Human,
+            CompactPurpose::Session,
+            Some(name),
+        ))
+        .expect("invalid name Hello");
+        assert!(
+            is_terminal_close(peer.stream.read(&mut [0])),
+            "invalid display name reached Challenge"
+        );
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn each_forbidden_matrix_pair_preserves_a_near_threshold_failure_budget() {
+    let _guard = test_lock();
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Enroll),
+        (CompactRole::Ai, CompactPurpose::Session),
+    ] {
+        for finish_good in [true, false] {
+            let (owner, _device, info) = started();
+            let wrong = CompactKey::from_bytes([0x73; 16]);
+            for _ in 0..4 {
+                let (frame, _) = raw_exchange(
+                    info.host.address,
+                    &wrong,
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    CompactRole::Human,
+                    CompactPurpose::Session,
+                    [31; 16],
+                    false,
+                )
+                .unwrap_or_else(|_| panic!("bad proof exchange"));
+                assert!(
+                    matches!(frame, CompactFrame::Error(e) if e.code == CompactErrorCode::Refused),
+                    "budget reached threshold too early"
+                );
+            }
+            #[cfg(feature = "test-hooks")]
+            let verified = serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications();
+            for _ in 0..4 {
+                let (frame, _) = raw_exchange(
+                    info.host.address,
+                    &info.compact,
+                    role,
+                    purpose,
+                    role,
+                    purpose,
+                    [32; 16],
+                    false,
+                )
+                .expect("matrix exchange");
+                assert!(
+                    matches!(frame, CompactFrame::Error(e) if e.code == CompactErrorCode::Refused),
+                    "forbidden capability charged the budget"
+                );
+            }
+            #[cfg(feature = "test-hooks")]
+            assert!(
+                serial_nexus_core::engine::lifecycle_test_hooks::compact_verifications()
+                    == verified,
+                "forbidden matrix reached proof derivation"
+            );
+            let (frame, _) = raw_exchange(
+                info.host.address,
+                if finish_good { &info.compact } else { &wrong },
+                CompactRole::Ai,
+                CompactPurpose::Enroll,
+                CompactRole::Ai,
+                CompactPurpose::Enroll,
+                [33; 16],
+                false,
+            )
+            .unwrap_or_else(|_| panic!("good proof exchange"));
+            if finish_good {
+                assert!(
+                    matches!(frame, CompactFrame::Result(_)),
+                    "matrix refusals consumed budget"
+                );
+            } else {
+                assert!(
+                    matches!(frame, CompactFrame::Error(e) if e.code == CompactErrorCode::Paused),
+                    "matrix refusals reset the pre-existing budget"
+                );
+            }
+            owner.stop_sharing().expect("stop");
+        }
+    }
+}
+
 fn fake_host(
     listener: TcpListener,
     key: CompactKey,
     mode: &'static str,
     valid_ca: String,
 ) -> std::thread::JoinHandle<Result<(), String>> {
+    fake_host_with_config(listener, key, mode, valid_ca, server_config())
+}
+
+fn fake_host_with_config(
+    listener: TcpListener,
+    key: CompactKey,
+    mode: &'static str,
+    valid_ca: String,
+    config: Arc<rustls::ServerConfig>,
+) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
         let (mut tcp, _) = listener.accept().map_err(|e| e.to_string())?;
-        let mut conn = rustls::ServerConnection::new(server_config()).map_err(|e| e.to_string())?;
+        let mut conn = rustls::ServerConnection::new(config).map_err(|e| e.to_string())?;
         server_complete_tls(&mut conn, &mut tcp)?;
         let ekm = conn
             .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
@@ -788,6 +1029,47 @@ fn fake_host(
                 let tag =
                     compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, wrong);
                 serde_json::to_vec(&CompactResult::new(tag, Some(wrong))).unwrap()
+            }
+            "nested-extra" | "outer-extra" | "wrong-enroll-role" | "valid-enroll" => {
+                let mut payload = serde_json::json!({
+                    "host": {"address":"127.0.0.1:1", "host_name":"127.0.0.1",
+                        "ca_cert_der_b64":valid_ca, "host_cert_fingerprint_sha256":"ab".repeat(32)},
+                    "secret": {"role":"ai", "credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+                });
+                match mode {
+                    "nested-extra" => {
+                        payload["host"]["future"] = serde_json::json!({"nested":[1,2]});
+                        payload["secret"]["future"] = serde_json::json!(true);
+                    }
+                    "outer-extra" => payload["future"] = serde_json::json!(true),
+                    "wrong-enroll-role" => payload["secret"]["role"] = serde_json::json!("human"),
+                    _ => {}
+                }
+                let bytes = serde_json::to_vec(&payload).expect("inner bytes");
+                let tag =
+                    compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, &bytes);
+                serde_json::to_vec(&CompactResult::new(tag, Some(&bytes))).expect("signed result")
+            }
+            "valid-session" | "wrong-session-protocol" | "wrong-session-role" => {
+                let mut payload = serde_json::json!({
+                    "client_id":77, "protocol":serial_nexus_protocol::SHARE_PROTOCOL_VERSION,
+                    "core_version":"test", "role":"human",
+                    "limits":{"read_default_lines":100, "read_max_lines":1000,
+                        "write_default_timeout_ms":1000, "write_max_timeout_ms":5000,
+                        "control_idle_ms":60000, "history_max_lines":500},
+                    "max_frame_bytes":serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES,
+                    "max_pending_writes":8
+                });
+                if mode == "wrong-session-protocol" {
+                    payload["protocol"] = serde_json::json!(999);
+                }
+                if mode == "wrong-session-role" {
+                    payload["role"] = serde_json::json!("ai");
+                }
+                let bytes = serde_json::to_vec(&payload).expect("session bytes");
+                let tag =
+                    compact_host_tag(&key, role, hello.purpose, &transcript, &client_tag, &bytes);
+                serde_json::to_vec(&CompactResult::new(tag, Some(&bytes))).expect("signed result")
             }
             "bad-enroll-ca" | "bad-enroll-pin" => {
                 let ca = if mode == "bad-enroll-ca" {
@@ -959,6 +1241,140 @@ fn enrollment_rejects_invalid_ca_and_pin_payloads_before_any_save() {
 }
 
 #[test]
+fn valid_long_ca_and_pin_do_not_substitute_for_the_compact_host_proof() {
+    let _guard = test_lock();
+    let (config, mut paired) = server_identity();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("host bind");
+    paired.address = listener.local_addr().expect("host address");
+    let endpoint = RemoteEndpoint::from_socket_addr(paired.address);
+    let legacy_config = config.clone();
+    let legacy = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("legacy accept");
+        let mut tls = rustls::ServerConnection::new(legacy_config).expect("legacy TLS");
+        assert!(
+            server_complete_tls(&mut tls, &mut tcp).is_ok(),
+            "legacy handshake failed"
+        );
+        let mut stream = rustls::StreamOwned::new(tls, tcp);
+        let auth = read_frame(&mut stream).expect("legacy auth");
+        assert!(
+            serde_json::from_slice::<serial_nexus_protocol::RemoteAuth>(&auth).is_ok(),
+            "not legacy auth"
+        );
+        let result = serde_json::json!({"client_id":77,
+            "protocol":serial_nexus_protocol::SHARE_PROTOCOL_VERSION, "core_version":"test", "role":"human",
+            "limits":{"read_default_lines":100,"read_max_lines":1000,"write_default_timeout_ms":1000,
+                "write_max_timeout_ms":5000,"control_idle_ms":60000,"history_max_lines":500},
+            "max_frame_bytes":serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES,"max_pending_writes":8});
+        assert!(
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&result).expect("legacy result")
+            )
+            .is_ok(),
+            "legacy response failed"
+        );
+        listener
+    });
+    let secret = serial_nexus_protocol::PairingSecret {
+        role: serial_nexus_protocol::PairingRole::Human,
+        credential: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+    };
+    let connected =
+        RemoteClient::connect_to(endpoint, &paired, &secret, None, Duration::from_secs(3));
+    assert!(connected.is_ok(), "valid CA/pin long control failed");
+    drop(connected);
+    let listener = legacy.join().expect("legacy fixture");
+    let expected_key = CompactKey::from_bytes([18; 16]);
+    let wrong_key = CompactKey::from_bytes([19; 16]);
+    // Same endpoint, certificate, CA and pin that just passed Long auth.
+    let host = fake_host_with_config(
+        listener,
+        wrong_key,
+        "valid-session",
+        paired.ca_cert_der_b64.clone(),
+        config,
+    );
+    let result = RemoteClient::connect_compact(endpoint, &expected_key, Duration::from_secs(3));
+    assert!(
+        matches!(result, Err(ClientError::HostRejected(_))),
+        "legacy trust substituted for compact host proof"
+    );
+    assert!(
+        host.join().is_ok_and(|result| result.is_ok()),
+        "host-proof fixture failed"
+    );
+}
+
+#[test]
+fn signed_inner_payloads_keep_nested_leniency_but_validate_outer_shape_protocol_and_role() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    for mode in [
+        "valid-enroll",
+        "nested-extra",
+        "outer-extra",
+        "wrong-enroll-role",
+        "valid-session",
+        "wrong-session-protocol",
+        "wrong-session-role",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake bind");
+        let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().expect("address"));
+        let host = fake_host(
+            listener,
+            info.compact.clone(),
+            mode,
+            info.host.ca_cert_der_b64.clone(),
+        );
+        if mode.contains("session") {
+            let result =
+                RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3));
+            if mode == "valid-session" {
+                assert!(result.is_ok(), "valid signed RemoteAuthResult refused");
+            } else if mode == "wrong-session-protocol" {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ClientError::UnsupportedProtocol { core: 999, .. })
+                    ),
+                    "signed wrong session protocol did not fail version validation"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ClientError::Authentication(message)) if message == "the host did not authenticate this compact key as human"),
+                    "signed wrong session role did not fail role validation"
+                );
+            }
+        } else {
+            let result = serial_nexus_client::enroll_compact_ai(
+                endpoint,
+                &info.compact,
+                Duration::from_secs(3),
+            );
+            if mode == "valid-enroll" || mode == "nested-extra" {
+                assert!(result.is_ok(), "valid or nested-lenient enrollment refused");
+            } else if mode == "wrong-enroll-role" {
+                assert!(
+                    matches!(result, Err(ClientError::Authentication(message)) if message == "the host sent an invalid compact enrollment"),
+                    "wrong enrollment role did not fail semantic validation"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ClientError::Protocol(_))),
+                    "invalid outer enrollment did not fail payload parsing"
+                );
+            }
+        }
+        assert!(
+            host.join().is_ok_and(|result| result.is_ok()),
+            "signed payload fixture failed"
+        );
+    }
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
 fn a_tls12_only_client_is_refused_without_a_session() {
     let _guard = test_lock();
     let (owner, _device, info) = started();
@@ -1012,6 +1428,70 @@ fn a_malformed_error_frame_is_treated_as_a_plain_close() {
     );
     host.join().expect("host");
     owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_v9_shaped_host_observes_v2_hello_and_no_retry_or_legacy_fallback() {
+    let _guard = test_lock();
+    for enroll in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
+        let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().expect("address"));
+        let host = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("stub accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let mut tls = rustls::ServerConnection::new(server_config()).expect("stub TLS");
+            assert!(
+                server_complete_tls(&mut tls, &mut tcp).is_ok(),
+                "stub handshake failed"
+            );
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let body = read_frame(&mut stream).expect("hello frame");
+            assert!(
+                matches!(classify_remote_frame(&body), Ok(Some(CompactFrame::Hello(h))) if h.v == 2),
+                "client did not send the current hello"
+            );
+            // v9 had a version-1, role-key-shaped exchange. A v10 client must
+            // not answer it with v9 labels, a Long credential, or a redial.
+            assert!(
+                write_frame(
+                    &mut stream,
+                    br#"{"cx":"c","v":1,"ns":"VVVVVVVVVVVVVVVVVVVVVQ"}"#
+                )
+                .is_ok(),
+                "version stub write failed"
+            );
+            assert!(
+                is_terminal_close(stream.read(&mut [0])),
+                "client continued an unsupported version"
+            );
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let until = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < until {
+                assert!(
+                    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                    "client retried after a version mismatch"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let key = CompactKey::from_bytes([17; 16]);
+        if enroll {
+            assert!(
+                serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(3))
+                    .is_err(),
+                "enrollment accepted v9 challenge"
+            );
+        } else {
+            assert!(
+                RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(3)).is_err(),
+                "session accepted v9 challenge"
+            );
+        }
+        assert!(host.join().is_ok(), "version stub failed");
+    }
 }
 
 #[test]
@@ -1310,6 +1790,184 @@ fn eight_tls_connections_without_a_hello_do_not_survive_refresh() {
     drop(peers);
     wait_until(Duration::from_secs(5), || {
         owner.sharing_status().expect("status").pending_connections == 0
+    });
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn every_compact_exit_preserves_live_occupancy_and_releases_its_reservation() {
+    let _guard = test_lock();
+    let (owner, _device, mut info) = started();
+    let endpoint = RemoteEndpoint::from_socket_addr(info.bind);
+    let live = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
+        .unwrap_or_else(|_| panic!("persistent occupancy control"));
+    let idle = || {
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|s| s.pending_connections == 0 && s.remote_clients == 1)
+        });
+        assert!(
+            live.is_connected(),
+            "compact exit disconnected existing session"
+        );
+    };
+    // Human session success: precisely two authenticated reservations until
+    // the new client disconnects, then the original reservation remains.
+    let second = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
+        .unwrap_or_else(|_| panic!("session success"));
+    assert!(
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.remote_clients == 2 && s.pending_connections == 0),
+        "session success occupancy incorrect"
+    );
+    drop(second);
+    idle();
+    // Enrollment success closes without acquiring a device/session slot.
+    assert!(
+        serial_nexus_client::enroll_compact_ai(endpoint, &info.compact, Duration::from_secs(3))
+            .is_ok(),
+        "enrollment success failed"
+    );
+    idle();
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Enroll),
+        (CompactRole::Ai, CompactPurpose::Session),
+    ] {
+        let result = raw_exchange(
+            info.bind,
+            &info.compact,
+            role,
+            purpose,
+            role,
+            purpose,
+            [41; 16],
+            false,
+        );
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(e), _)) if e.code == CompactErrorCode::Refused),
+            "matrix exit failed"
+        );
+        idle();
+    }
+    // TLS failure must release a reservation that was actually observed.
+    let mut tls_failure = TcpStream::connect(info.bind).expect("TLS failure peer");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 1)
+    });
+    assert!(
+        tls_failure.write_all(b"not a TLS record").is_ok(),
+        "TLS failure stimulus failed"
+    );
+    drop(tls_failure);
+    idle();
+    // Challenge proves this is a compact reservation, not a TCP-limit failure.
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Session),
+        (CompactRole::Ai, CompactPurpose::Enroll),
+    ] {
+        let mut timeout = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("timeout peer"));
+        timeout
+            .send(&CompactHello::new([42; 16], role, purpose, None))
+            .expect("timeout Hello");
+        assert!(
+            matches!(timeout.recv(), Ok(CompactFrame::Challenge(_))),
+            "timeout did not reach compact exchange"
+        );
+        timeout
+            .stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .expect("timeout bound");
+        assert!(
+            is_terminal_close(timeout.stream.read(&mut [0])),
+            "compact timeout did not close"
+        );
+        idle();
+    }
+    let wrong = CompactKey::from_bytes([43; 16]);
+    for index in 0..5 {
+        let (role, purpose) = if index % 2 == 0 {
+            (CompactRole::Human, CompactPurpose::Session)
+        } else {
+            (CompactRole::Ai, CompactPurpose::Enroll)
+        };
+        let result = raw_exchange(
+            info.bind, &wrong, role, purpose, role, purpose, [44; 16], false,
+        );
+        let expected = if index == 4 {
+            CompactErrorCode::Paused
+        } else {
+            CompactErrorCode::Refused
+        };
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(e), _)) if e.code == expected),
+            "proof exit failed"
+        );
+        idle();
+    }
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Session),
+        (CompactRole::Ai, CompactPurpose::Enroll),
+    ] {
+        let result = raw_exchange(
+            info.bind,
+            &info.compact,
+            role,
+            purpose,
+            role,
+            purpose,
+            [45; 16],
+            false,
+        );
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(e), _)) if e.code == CompactErrorCode::Paused),
+            "pause exit failed"
+        );
+        idle();
+    }
+    info = owner.rotate_share_keys().expect("Refresh");
+    wait_until(Duration::from_secs(3), || !live.is_connected());
+    // Fill every slot after all exit kinds. Missing releases reject an early
+    // peer; double release admits a ninth or subtracts a surviving reservation.
+    let mut peers = Vec::new();
+    for index in 0..8 {
+        let mut peer = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("capacity peer"));
+        peer.send(&CompactHello::new(
+            [index; 16],
+            CompactRole::Human,
+            CompactPurpose::Session,
+            None,
+        ))
+        .expect("capacity Hello");
+        assert!(
+            matches!(peer.recv(), Ok(CompactFrame::Challenge(_))),
+            "reservation leaked before capacity"
+        );
+        peers.push(peer);
+    }
+    assert!(
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 8 && s.remote_clients == 0),
+        "capacity accounting incorrect"
+    );
+    let mut ninth = TcpStream::connect(info.bind).expect("ninth peer");
+    ninth
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("ninth timeout");
+    assert!(
+        is_terminal_close(ninth.read(&mut [0])),
+        "over-released slot admitted a ninth peer"
+    );
+    drop(peers);
+    wait_until(Duration::from_secs(3), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 0)
     });
     owner.stop_sharing().expect("stop");
 }

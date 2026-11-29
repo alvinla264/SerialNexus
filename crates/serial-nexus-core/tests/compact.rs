@@ -1159,103 +1159,88 @@ fn a_full_two_capability_session_keeps_secrets_out_of_debug_notices_and_errors()
 
 #[test]
 fn a_saved_independent_rogue_host_keeps_working_across_legitimate_cycles() {
-    use base64::Engine as _;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use serial_nexus_protocol::{Limits, PairingRole, RemoteAuth, RemoteAuthResult};
-
-    let directory = TempDir::new().expect("rogue dir");
-    let key = rcgen::KeyPair::generate().expect("key");
-    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
-    params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let cert = params.self_signed(&key).expect("cert");
-    let ca_der = cert.der().to_vec();
-    let pin = {
-        use std::fmt::Write as _;
-        let digest = ring::digest::digest(&ring::digest::SHA256, &ca_der);
-        let mut hex = String::new();
-        for byte in digest.as_ref() {
-            write!(&mut hex, "{byte:02x}").expect("hex");
-        }
-        hex
-    };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server_config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(ca_der.clone())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        )
-        .expect("server config");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("rogue bind");
-    let rogue_addr = listener.local_addr().expect("addr");
-    let server = std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        let mut conn = rustls::ServerConnection::new(Arc::new(server_config)).expect("server");
-        while conn.is_handshaking() {
-            conn.complete_io(&mut tcp).expect("handshake");
-        }
-        let mut stream = rustls::StreamOwned::new(conn, tcp);
-        let body = read_wire_frame(&mut stream).expect("auth frame");
-        let _: RemoteAuth = serde_json::from_slice(&body).expect("remote auth");
-        let result = RemoteAuthResult {
-            client_id: 77,
-            protocol: serial_nexus_protocol::SHARE_PROTOCOL_VERSION,
-            core_version: "rogue-test".into(),
-            role: PairingRole::Ai,
-            limits: Limits {
-                read_default_lines: 100,
-                read_max_lines: 1000,
-                write_default_timeout_ms: 1000,
-                write_max_timeout_ms: 5000,
-                control_idle_ms: 60_000,
-                history_max_lines: 500,
-            },
-            max_frame_bytes: serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES,
-            max_pending_writes: 8,
-        };
-        write_wire_frame(&mut stream, &serde_json::to_vec(&result).expect("json"))
-            .expect("auth result");
-        std::thread::sleep(Duration::from_millis(500));
-    });
-
-    let rogue_endpoint =
-        RemoteEndpoint::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), rogue_addr.port());
-    let paired = serial_nexus_protocol::PairedHost {
-        address: rogue_addr,
-        host_name: "127.0.0.1".into(),
-        ca_cert_der_b64: base64::engine::general_purpose::STANDARD.encode(&ca_der),
-        host_cert_fingerprint_sha256: pin,
-    };
-    let secret = serial_nexus_protocol::PairingSecret {
-        role: PairingRole::Ai,
-        credential: "cm9ndWUtY3JlZGVudGlhbA".into(),
-    };
-    let path = directory.path().join("mcp-peers.json");
-    serial_nexus_client::save_peer(&path, rogue_endpoint, paired.clone(), secret.clone(), true)
-        .expect("save rogue peer");
-    let peers = serial_nexus_client::Peers::load(&path).expect("load");
-    let saved = peers.find(&rogue_endpoint).expect("rogue entry");
-
-    // Cycle a legitimate host; the rogue entry is deliberately untouched.
-    let (_core, owner, device, _info) = started();
-    let _ = owner.rotate_share_keys().expect("legitimate refresh");
-    owner.stop_sharing().expect("legitimate stop");
-    let _ = owner.start_sharing(
-        ShareBind::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        vec![device.path.clone()],
-    );
-    let rogue = RemoteClient::connect_to(
-        rogue_endpoint,
-        &saved.paired,
-        &saved.secret,
-        Some("rogue".into()),
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = TempDir::new().expect("pairing directory");
+    let (_rogue_core, rogue_owner, _rogue_device, rogue_info) = started();
+    // The attacker knows the shared key: obtain the issued AI credential via
+    // the real enrollment exchange, then explicitly consent to persistence.
+    let enrolled = serial_nexus_client::enroll_compact_ai(
+        endpoint(&rogue_info),
+        &rogue_info.compact,
         Duration::from_secs(5),
     )
-    .expect("the saved independent rogue host still connects");
-    assert_eq!(rogue.role(), PairingRole::Ai);
-    drop(rogue);
-    server.join().expect("rogue server");
-    owner.stop_sharing().expect("stop");
+    .unwrap_or_else(|_| panic!("rogue enrollment"));
+    let path = directory.path().join("mcp-peers.json");
+    assert!(
+        serial_nexus_client::save_peer(
+            &path,
+            endpoint(&rogue_info),
+            enrolled.host.clone(),
+            enrolled.secret.clone(),
+            true
+        )
+        .is_ok(),
+        "consented save failed"
+    );
+    let original = std::fs::read(&path).expect("saved bytes");
+    let metadata = std::fs::metadata(&path).expect("saved metadata");
+    assert!(
+        metadata.permissions().mode() & 0o777 == 0o600,
+        "pairing mode is not private"
+    );
+    assert!(
+        metadata.uid()
+            == std::fs::metadata(directory.path())
+                .expect("directory metadata")
+                .uid(),
+        "pairing owner changed"
+    );
+    assert!(
+        !String::from_utf8_lossy(&original).contains(&rogue_info.compact.encode()),
+        "compact key persisted"
+    );
+
+    let (_core, owner, device, info) = started();
+    let refreshed = owner.rotate_share_keys().expect("legitimate refresh");
+    assert!(
+        connect_compact(&refreshed, &refreshed.compact).is_ok(),
+        "refreshed legitimate host failed"
+    );
+    owner.stop_sharing().expect("legitimate stop");
+    let restarted = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("legitimate restart");
+    let legitimate = connect_compact(&restarted, &restarted.compact)
+        .unwrap_or_else(|_| panic!("legitimate restarted connection"));
+    assert!(
+        legitimate.role() == PairingRole::Human,
+        "legitimate restart role changed"
+    );
+    assert!(
+        info.compact != restarted.compact,
+        "legitimate restart reused key"
+    );
+    let peers = serial_nexus_client::Peers::load(&path).expect("load saved enrollment");
+    let saved = peers
+        .find(&endpoint(&rogue_info))
+        .expect("saved rogue entry");
+    let rogue = RemoteClient::connect_to(
+        endpoint(&rogue_info),
+        &saved.paired,
+        &saved.secret,
+        Some("saved enrollment".into()),
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|_| panic!("saved independent rogue reconnect"));
+    assert!(rogue.role() == PairingRole::Ai, "saved rogue role changed");
+    assert!(
+        rogue.list_devices().is_ok(),
+        "saved rogue connection is unusable"
+    );
+    assert!(
+        std::fs::read(&path).expect("unchanged pairing file") == original,
+        "legitimate rotation changed rogue persistence"
+    );
+    owner.stop_sharing().expect("legitimate stop");
+    rogue_owner.stop_sharing().expect("rogue stop");
 }
