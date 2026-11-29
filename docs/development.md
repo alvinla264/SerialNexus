@@ -13,7 +13,7 @@ chmodded; the uid check still applies.
 LAN sharing is opt-in and off by default: no network listener exists until the
 local owner terminal starts a sharing session for one concrete address. Each
 session generates a fresh certificate authority, host certificate and two
-distinct high-entropy pairing credentials with `rustls` (ring provider) and
+distinct high-entropy Long pairing credentials with `rustls` (ring provider) and
 `rcgen`. On the **Long** path clients trust only the pairing CA, pin the
 host leaf certificate's SHA-256 and derive the role from the matched credential.
 On the default **Compact** path the client uses a private accept-any-certificate

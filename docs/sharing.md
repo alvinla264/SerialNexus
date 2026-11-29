@@ -207,8 +207,16 @@ capability. Both enforce the session's checked-device allowlist.
   queue answers `LimitExceeded` before accepting bytes, so a slow device cannot
   accumulate
   unbounded work from any client.
-- TLS handshake deadline (`share_handshake_timeout`) and pairing deadline
-  (`share_auth_timeout`).
+- TLS handshake deadline (`share_handshake_timeout`) and Long pairing deadline
+  (`share_auth_timeout`). Shared first-frame admission is bounded by the earlier
+  of that configured timeout and five seconds from TLS completion: a silent or
+  partial peer has not yet selected a format. This intentionally caps admission
+  even when the Long timeout is configured above five seconds; it does not wait
+  for a late frame to decide whether a peer was Compact. After classification,
+  Compact uses the remainder of its absolute five-second exchange window and
+  Long retains the remainder of its configured deadline. A shorter configured
+  admission timeout is an earlier refusal, never an extension of Compact's
+  five-second maximum. Credentials, TLS trust and Long frames are unchanged.
 - At most `share_max_connections` connections, counting peers still
   handshaking; beyond that, new TCP connections are closed immediately.
 - At most `share_max_pending_writes` concurrent waited writes per connection;
@@ -311,9 +319,11 @@ core and terminal. The real-hardware acceptance procedure is documented in
 ## Client adapter
 
 `serial_nexus_client::RemoteClient` is the client-facing production remote
-adapter used by both the terminal and MCP server. It performs the TLS trust and
-pin checks, authenticates, then exposes `list_devices`, `open`, `close`, `read`,
-`write_bytes`, `status` and `subscribe`; these clients do not re-implement TLS.
+adapter used by both the terminal and MCP server. On the Long path it performs
+the session-CA and pinned-leaf checks; on the Compact path it verifies the
+exporter-bound host proof without a key-borne CA/pin. After authentication it
+exposes `list_devices`, `open`, `close`, `read`, `write_bytes`, `status` and
+`subscribe`; callers do not re-implement TLS.
 
 ## Board gate
 

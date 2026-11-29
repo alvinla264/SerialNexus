@@ -211,8 +211,9 @@ keeps a non-root caller's filesystem permissions from blocking container root
 under a rootful daemon, and it is private to the daemon. Each file in it is
 created owner-only (`0600`) with a staged rename, and the client refuses a state
 file that is not a private regular file. Pairing keys are never passed on a
-command line, in an environment variable, or in a log: the host writes them to
-that volume, the client reads them, and the host deletes them on shutdown. The
+command line, in an environment variable, or in a log: the host writes the
+Long keys to that volume and deletes them on shutdown. The compact key travels
+only over a one-shot private Unix socket, never in the volume announcement. The
 orchestrator never reads the volume's contents; it waits for the host's
 non-secret log line that the session and keys exist, and it removes the volume
 at the end. All diagnostics are additionally masked for key-like and

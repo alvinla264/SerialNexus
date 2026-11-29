@@ -1,6 +1,7 @@
 //! Repository-wide trust-model wording inventory (design §12.3, test 40).
-//! Scope is a Markdown paragraph or an explicitly Long/legacy section, never
-//! a byte window or the mere presence of the word "compact" nearby.
+//! Inventory includes every matching tracked UTF-8 file, not just named guides.
+//! Prose scope is the actual sentence/clause or an explicitly Long-only section;
+//! mentioning an alternative format elsewhere cannot grant blanket scope.
 
 use std::path::{Path, PathBuf};
 
@@ -62,7 +63,9 @@ fn wording_violations(text: &str) -> Vec<String> {
             headings.push((level, normalized(trimmed)));
         }
         let paragraph = normalized(paragraph);
-        let scoped = long_scope(&paragraph) || headings.iter().any(|(_, title)| long_scope(title));
+        let long_section = headings
+            .iter()
+            .any(|(_, title)| long_scope(title) && !title.contains("compact"));
         for term in TERMS {
             for (start, _) in paragraph.match_indices(term) {
                 let end = start + term.len();
@@ -77,13 +80,37 @@ fn wording_violations(text: &str) -> Vec<String> {
                 {
                     continue;
                 }
+                let start_clause = paragraph[..start]
+                    .rfind(['.', ';', '!', '?'])
+                    .map_or(0, |separator| separator + 1);
+                let end_clause = paragraph[end..]
+                    .find(['.', ';', '!', '?'])
+                    .map_or(paragraph.len(), |separator| end + separator);
+                let clause = &paragraph[start_clause..end_clause];
+                // A mixed-format heading grants no scope. Within mixed prose,
+                // the role-key noun itself must be explicitly Long-qualified.
+                let scoped = if clause.contains("compact") {
+                    match *term {
+                        "human key" | "human sharing key" | "ai key" | "mcp/ai key" => {
+                            paragraph[..start].ends_with("long ")
+                                || paragraph[..start].ends_with("long snx1 ")
+                        }
+                        "two distinct" | "two clearly labelled" => {
+                            paragraph[end..].trim_start().starts_with("long ")
+                                || paragraph[end..].trim_start().starts_with("snx1 ")
+                        }
+                        _ => false,
+                    }
+                } else {
+                    long_scope(clause) || long_section
+                };
                 // This is an identity-token count, not a role-key claim. Keep
                 // it in the inventory but do not reclassify node identities.
                 let non_auth_identity_count = *term == "two distinct"
                     && paragraph.contains("generation-token")
                     && paragraph.contains("node");
                 if !scoped && !non_auth_identity_count {
-                    violations.push((*term).to_string());
+                    violations.push(format!("{term}: {clause}"));
                 }
             }
         }
@@ -126,6 +153,10 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "## Long keys\n\nA human key exists.\n\n## Compact keys\n\nTwo clearly labelled keys, one per role.",
         "A Long key is available.\n\nÉquipement 🦀: pin the host using the compact key's pairing CA.",
         "## Long keys\n\nThe compact key is AI-only.",
+        "Long keys remain available. The pairing CA is required for compact pairing.",
+        "## Long and Compact pairing\n\nThe pairing CA is required for compact pairing.",
+        "The Long key is retained, but the compact human key grants only Human access.",
+        "Long keys remain available; the pairing CA is required for compact pairing.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");
@@ -171,6 +202,51 @@ fn every_default_guide_explains_combined_access_host_proof_and_enrollment_before
     assert!(glossary.contains("compact human connect proof"));
 }
 
+fn has_durable_rogue_warning(source: &str) -> bool {
+    source.split("\n\n").map(normalized).any(|paragraph| {
+        paragraph.contains("rogue")
+            && paragraph.contains("no expiration")
+            && paragraph.contains("legitimate host")
+            && ((paragraph.contains("can persist")
+                && paragraph.contains("after the legitimate host refreshes or stops")
+                && paragraph.contains("until that entry is deleted"))
+                || (paragraph.contains("does not revoke it")
+                    && paragraph.contains("refresh, stop or restart")
+                    && paragraph.contains("until the person deletes or re-enrolls")))
+    })
+}
+
+fn has_long_ai_lifetime(source: &str) -> bool {
+    source.split("\n\n").map(normalized).any(|paragraph| {
+        paragraph.contains("long ai credential")
+            && paragraph
+                .contains("keeps working until refresh keys, endpoint handover or stop sharing")
+    })
+}
+
+#[test]
+fn semantic_warning_controls_reject_expiry_and_inverted_lifetime() {
+    for path in ["SECURITY.md", "docs/sharing.md"] {
+        let source = read(path);
+        assert!(
+            has_durable_rogue_warning(&source),
+            "durable rogue warning missing"
+        );
+        assert!(has_long_ai_lifetime(&source), "AI lifetime missing");
+        assert!(
+            !has_durable_rogue_warning(
+                &source.replace("no expiration", "expiration after Refresh")
+            ),
+            "rogue expiry mutation passed"
+        );
+        assert!(
+            !has_long_ai_lifetime(&source.replace("keeps working until", "stops working before")),
+            "inverted AI lifetime passed"
+        );
+    }
+    assert!(!has_durable_rogue_warning("A rogue enrollment expires after Refresh. The legitimate host stops. The long AI credential has no expiration."), "unrelated lifetime words granted semantic approval");
+}
+
 #[test]
 fn the_security_notes_retain_host_impersonation_durable_rogue_enrollment_and_lifetime() {
     let security = normalized(&read("SECURITY.md"));
@@ -205,32 +281,57 @@ fn the_security_notes_retain_host_impersonation_durable_rogue_enrollment_and_lif
     }
 }
 
-fn markdown_files(directory: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(directory).expect("read dir") {
-        let entry = entry.expect("entry");
-        let path = entry.path();
-        if entry.file_name() == ".git" || entry.file_name() == "target" {
-            continue;
-        }
-        if path.is_dir() {
-            markdown_files(&path, out);
-        } else if path.extension().is_some_and(|extension| extension == "md") {
-            out.push(path);
-        }
-    }
+fn matching_tracked_files() -> Vec<(PathBuf, String)> {
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root())
+        .output()
+        .expect("tracked file inventory");
+    assert!(output.status.success(), "tracked file inventory failed");
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|name| {
+            let relative = std::str::from_utf8(name).ok()?;
+            let path = PathBuf::from(relative);
+            // Binary files cannot contain a prose claim. Deleted tracked files
+            // are absent during an ordinary pending deletion, before git add.
+            let source = std::fs::read_to_string(root().join(&path)).ok()?;
+            let lower = normalized(&source);
+            TERMS
+                .iter()
+                .any(|term| lower.contains(term))
+                .then_some((path, source))
+        })
+        .collect()
 }
 
 #[test]
 fn repository_wide_inventory_rejects_unscoped_role_key_and_trust_claims() {
-    let mut files = Vec::new();
-    markdown_files(&root(), &mut files);
+    let files = matching_tracked_files();
     assert!(
-        files.len() > 10,
-        "inventory must include repository-wide guides"
+        files.len() > 20,
+        "inventory must include non-Markdown source files"
     );
-    for path in files {
-        let text = std::fs::read_to_string(&path).expect("read markdown");
-        let violations = wording_violations(&text);
+    assert!(
+        files
+            .iter()
+            .any(|(path, _)| path.extension().is_some_and(|ext| ext == "rs")),
+        "source inventory is missing"
+    );
+    for (path, source) in files {
+        // All matching files are inventoried, including UI/source/test files.
+        // Only documentation prose is subject to the Long-section rule: Rust
+        // codec identifiers and negative-test strings are not guide claims.
+        // Actual UI wording is exercised through production App/PTY tests.
+        println!("trust-model inventory: {}", path.display());
+        if !path
+            .extension()
+            .is_some_and(|ext| matches!(ext.to_str(), Some("md" | "txt" | "rst" | "adoc")))
+        {
+            continue;
+        }
+        let violations = wording_violations(&source);
         assert!(
             violations.is_empty(),
             "{}: unscoped trust-model terms: {violations:?}",

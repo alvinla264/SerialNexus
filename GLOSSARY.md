@@ -176,6 +176,9 @@ LAN sharing and remote-client terms (the core contract is in
   pairing form. Possession is the grant; the key never separates Human from AI.
   The Share page shows one key with a mandatory combined-access warning; it
   appears only there and in the two pairing forms, never in notices or logs.
+- **Capability**: one permitted compact pairing action: Human Connect or AI
+  enrollment. A compact sharing key grants both; choosing a capability selects
+  the action, not a separate authority or a different kind of key.
 - **Human Connect**: the compact capability `(human, session)`, which
   authorises a normal remote Human session directly. It is selected by using
   the key in the Connect form.
@@ -214,8 +217,8 @@ LAN sharing and remote-client terms (the core contract is in
 - **Connect form**: the remote terminal's memory-only page for a host address,
   port and one sharing key (the default Compact form opens a Human session; the
   Long view has a distinct Human key), with explicit Connect and Clear key buttons;
-  Clear removes the complete key and keeps the endpoint. Opening the page never
-  connects. `Ctrl+A` switches it to the older host fields
+  Clear removes the complete key and keeps the endpoint. Opening the page does
+  not dial a host. `Ctrl+A` switches it to the older host fields
   (address, port, CA certificate, fingerprint and human credential) for a host
   that predates keys. A wrong certificate or key is refused rather than
   trusted.
