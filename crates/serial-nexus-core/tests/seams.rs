@@ -1417,7 +1417,7 @@ fn expiry_work_cannot_be_drained_by_an_unrelated_connection_before_guard_release
 
 #[test]
 fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
-    use serial_nexus_core::device::activation_attempts_for_test;
+    use serial_nexus_core::device::{activation_attempts_for_test, observe_real_serial_for_test};
     use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
     use serial_nexus_protocol::Role;
     let _guard = seam_lock().lock().expect("seam lock");
@@ -1425,8 +1425,15 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
         let core = core();
         let owner = connect(&core.socket, ClientInfo::human("owner"));
         let mut a = SimulatedDevice::new();
-        let b = SimulatedDevice::new();
+        let mut b = SimulatedDevice::new();
         discover(&b.path);
+        // An independent descriptor observes actual PTY settings and retained input.
+        let mut probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&b.path)
+            .expect("PTY observer");
+        let before = nix::sys::termios::tcgetattr(&probe).expect("original termios");
         let local_a = owner.open(&a.path, None, false).expect("local A");
         let info = owner
             .start_sharing(bind(), vec![a.path.clone(), b.path.clone()])
@@ -1440,11 +1447,8 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
         );
 
         let events = owner.subscribe();
-        let state = watched_serial();
-        let factory_state = Arc::clone(&state);
-        install_serial_factory(Some(Arc::new(move |_, _| {
-            Ok(FakePort::boxed(Arc::clone(&factory_state)))
-        })));
+        install_serial_factory(None);
+        let state = observe_real_serial_for_test(b.path.clone());
         let activations = activation_attempts_for_test();
         let (prep_tx, prep_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -1521,13 +1525,32 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
             activation_attempts_for_test() == activations,
             "preparation activated workers before commit"
         );
+        let configured = nix::sys::termios::tcgetattr(&probe).expect("configured termios");
+        assert!(configured != before, "real PTY termios was not configured");
         assert!(
-            state.live_ports.load(Ordering::SeqCst) == 2,
-            "preparation did not retain both serial descriptors"
+            !configured
+                .local_flags
+                .contains(nix::sys::termios::LocalFlags::ICANON)
+                && !configured
+                    .local_flags
+                    .contains(nix::sys::termios::LocalFlags::ECHO),
+            "real PTY was not made raw"
+        );
+        use std::os::fd::AsRawFd;
+        // SAFETY: ioctl writes one integer for this live independent PTY fd.
+        let mut exclusive: libc::c_int = 0;
+        assert!(
+            unsafe { libc::ioctl(probe.as_raw_fd(), libc::TIOCGEXCL, &mut exclusive) } == 0
+                && exclusive == 1,
+            "real PTY exclusivity missing"
         );
         assert!(
-            state.reads.load(Ordering::SeqCst) == 0
-                && state.writes_started.load(Ordering::SeqCst) == 0,
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0,
+            "real preparation did not retain flock"
+        );
+        b.write(b"unread marker\n");
+        assert!(
+            state.reads.load(Ordering::SeqCst) == 0 && state.writes.load(Ordering::SeqCst) == 0,
             "quiescent preparation performed serial I/O"
         );
         assert!(
@@ -1552,12 +1575,33 @@ fn refresh_or_uncheck_during_serial_preparation_leaves_no_read_or_attachment() {
             "stale preparation read serial bytes"
         );
         assert!(
-            state.live_ports.load(Ordering::SeqCst) == 0,
-            "stale prepare leaked workers"
+            state.writes.load(Ordering::SeqCst) == 0,
+            "stale preparation wrote serial bytes"
+        );
+        // The actual queued input survives abort, not merely a fake queue.
+        let mut retained = [0u8; 14];
+        nix::fcntl::fcntl(
+            probe.as_raw_fd(),
+            nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+        )
+        .expect("nonblocking probe");
+        let count = probe.read(&mut retained).expect("retained PTY input");
+        assert!(
+            count == 14 && &retained == b"unread marker\n",
+            "prepared input was consumed"
         );
         assert!(
-            state.incoming.lock().expect("incoming").len() == b"unread marker\n".len(),
-            "prepared input was consumed"
+            unsafe { libc::ioctl(probe.as_raw_fd(), libc::TIOCGEXCL, &mut exclusive) } == 0
+                && exclusive == 0,
+            "aborted preparation retained exclusivity"
+        );
+        assert!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "aborted preparation retained flock"
+        );
+        assert!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) } == 0,
+            "unlock probe"
         );
         assert!(
             !owner

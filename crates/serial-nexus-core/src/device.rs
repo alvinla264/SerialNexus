@@ -104,6 +104,8 @@ impl PosixSerial {
 
 impl io::Read for PosixSerial {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(feature = "test-hooks")]
+        observe_real_io(&self.file, false);
         self.wait(nix::poll::PollFlags::POLLIN, self.timeout)?;
         let mut file = &*self.file;
         match file.read(buffer) {
@@ -118,6 +120,8 @@ impl io::Read for PosixSerial {
 
 impl io::Write for PosixSerial {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        #[cfg(feature = "test-hooks")]
+        observe_real_io(&self.file, true);
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         // The writer thread owns this call: wait for room instead of failing a
         // slow device, matching the previous blocking serial behaviour.
@@ -704,6 +708,38 @@ pub type SerialFactory =
 
 #[cfg(feature = "test-hooks")]
 static SERIAL_FACTORY: Mutex<Option<Arc<SerialFactory>>> = Mutex::new(None);
+
+/// Counts entry to the real serial implementation, without replacing any I/O.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+#[doc(hidden)]
+pub struct RealIoCounts {
+    pub reads: AtomicUsize,
+    pub writes: AtomicUsize,
+}
+
+#[cfg(feature = "test-hooks")]
+static REAL_IO_OBSERVER: Mutex<Option<(String, Arc<RealIoCounts>)>> = Mutex::new(None);
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn observe_real_serial_for_test(path: String) -> Arc<RealIoCounts> {
+    let counts = Arc::new(RealIoCounts::default());
+    *REAL_IO_OBSERVER.lock().expect("real I/O observer") = Some((path, Arc::clone(&counts)));
+    counts
+}
+
+#[cfg(feature = "test-hooks")]
+fn observe_real_io(file: &File, write: bool) {
+    let observer = REAL_IO_OBSERVER.lock().expect("real I/O observer");
+    if let Some((path, counts)) = observer.as_ref() {
+        if std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .is_ok_and(|target| target == std::path::Path::new(path))
+        {
+            if write { &counts.writes } else { &counts.reads }.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Install or clear the process-wide test serial factory.
 #[cfg(feature = "test-hooks")]
