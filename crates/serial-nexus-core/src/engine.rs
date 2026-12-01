@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -736,7 +736,7 @@ pub struct Engine {
     prepared_rebind: Mutex<Option<PreparedRebind>>,
     /// One preparation lock per canonical device path, so a local and a remote
     /// open of one path cannot both create an instance.
-    open_prepare: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    open_prepare: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Device cleanup that could not be scheduled without blocking; joined
     /// outside the gate by [`Engine::flush_pending_cleanup`].
     pending_cleanup: Mutex<Vec<Deferred<Device>>>,
@@ -1253,13 +1253,16 @@ impl Engine {
     }
 
     fn path_prepare_lock(&self, port: &str) -> Arc<Mutex<()>> {
-        Arc::clone(
-            self.open_prepare
-                .lock()
-                .expect("open prepare lock")
-                .entry(port.to_string())
-                .or_default(),
-        )
+        let mut locks = self.open_prepare.lock().expect("open prepare lock");
+        // Upgrade and insert under the same lock: concurrent canonical/alias
+        // preparations must retain exactly one mutex while either holds it.
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(port).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(port.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Open or join a device: blocking preparation outside every shared lock,
@@ -1297,6 +1300,7 @@ impl Engine {
             .values()
             .any(|device| device.path == port);
         if existing {
+            let identity_valid = expected.is_none_or(DeviceIdentity::still_valid);
             let joined = self.commit_join(
                 client_id,
                 &port,
@@ -1304,6 +1308,7 @@ impl Engine {
                 expected,
                 session.as_ref(),
                 remote,
+                identity_valid,
                 kind,
                 name,
             )?;
@@ -1394,10 +1399,7 @@ impl Engine {
         // Re-observe the pinned node after blocking preparation, outside the
         // gate. A replacement/unlink while workers were quiescent must never
         // activate them against an obsolete checked identity.
-        if remote && !device.identity.still_valid() {
-            abort_prepared_open(device, quiescent);
-            return Err(Self::remote_denied());
-        }
+        let identity_valid = !remote || device.identity.still_valid();
         match self.commit_fresh(
             client_id,
             device,
@@ -1405,6 +1407,7 @@ impl Engine {
             expected,
             session.as_ref(),
             remote,
+            identity_valid,
             kind,
             name,
             params.request_control,
@@ -1429,6 +1432,7 @@ impl Engine {
         expected: Option<&DeviceIdentity>,
         session: Option<&Arc<SharingSession>>,
         remote: bool,
+        identity_valid: bool,
         kind: ClientKind,
         name: Option<String>,
     ) -> Result<Option<(ResponseData, Vec<Event>)>, ErrorBody> {
@@ -1444,7 +1448,9 @@ impl Engine {
             let Some(session) = session else {
                 return Err(Self::remote_denied());
             };
-            if !self.remote_session_ok(client_id, session) {
+            if !self.remote_session_ok(client_id, session)
+                || !self.check_open_observation_under_gate(session, expected, identity_valid)
+            {
                 return Err(Self::remote_denied());
             }
         }
@@ -1521,6 +1527,7 @@ impl Engine {
         expected: Option<&DeviceIdentity>,
         session: Option<&Arc<SharingSession>>,
         remote: bool,
+        identity_valid: bool,
         kind: ClientKind,
         name: Option<String>,
         request_control: bool,
@@ -1542,7 +1549,9 @@ impl Engine {
                 abort_prepared_open(device, quiescent);
                 return CommitOpen::Failed(Self::remote_denied());
             };
-            if !self.remote_session_ok(client_id, session) {
+            if !self.remote_session_ok(client_id, session)
+                || !self.check_open_observation_under_gate(session, expected, identity_valid)
+            {
                 // Joins happen outside the gate.
                 drop(gate);
                 abort_prepared_open(device, quiescent);
@@ -3613,12 +3622,21 @@ impl Engine {
             };
             // Non-authoritative preparation only. Authorization and epoch/
             // active-session checks happen together in the one chosen commit.
-            let allowed = session.allowed_identity(&requested);
-            let identity = match freshness.matches_checked(allowed.as_ref()) {
-                Some(true) => allowed.expect("verified checked identity"),
-                _ => return Err(Self::remote_denied()),
+            let allowed = checked_before.get(&requested);
+            let identity = match freshness.matches_checked(allowed) {
+                Some(true) => allowed.expect("verified checked identity").clone(),
+                _ => {
+                    let gate = self.share_gate.read().expect("share gate");
+                    if self.remote_session_ok(client_id, &session) {
+                        self.check_open_observation_under_gate(&session, allowed, false);
+                    }
+                    drop(gate);
+                    self.flush_pending_events();
+                    self.flush_pending_cleanup();
+                    return Err(Self::remote_denied());
+                }
             };
-            return self.open_with_identity(
+            let result = self.open_with_identity(
                 client_id,
                 OpenParams {
                     port: identity.canonical.clone(),
@@ -3628,6 +3646,9 @@ impl Engine {
                 Some(&session),
                 true,
             );
+            self.flush_pending_events();
+            self.flush_pending_cleanup();
+            return result;
         }
 
         // Device discovery is preparation: do it before taking the gate, so a
@@ -3899,6 +3920,30 @@ impl Engine {
             }
         }
         ids
+    }
+
+    /// Memory-only Open authorization. The caller checks active session and
+    /// epoch first. A stale observation cannot expire an owner's newer pin.
+    fn check_open_observation_under_gate(
+        &self,
+        session: &SharingSession,
+        expected: Option<&DeviceIdentity>,
+        identity_valid: bool,
+    ) -> bool {
+        let Some(expected) = expected else {
+            return false;
+        };
+        let allowed = session.allowed_identity(&expected.canonical);
+        if allowed.as_ref().map(DeviceIdentity::token) != Some(expected.token()) {
+            return false;
+        }
+        if !identity_valid {
+            for path in session.expire_observed(std::slice::from_ref(expected)) {
+                self.revoke_path_everywhere_under_gate(&path, session, true);
+            }
+            return false;
+        }
+        true
     }
 
     fn remote_denied() -> ErrorBody {

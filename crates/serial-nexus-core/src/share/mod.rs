@@ -984,7 +984,7 @@ impl SharingSession {
     /// caller's later guess. A connection already drained by a revocation is a
     /// no-op. This keeps a failed result write after `mark_authenticated` from
     /// decrementing the wrong counter.
-    pub fn connection_closed(&self, connection_id: u64, _authenticated: bool) {
+    pub fn connection_closed(&self, connection_id: u64) {
         let mut connections = self.connections.lock().expect("connections lock");
         let removed = connections.remove(&connection_id);
         if let Some(entry) = removed {
@@ -1063,7 +1063,7 @@ fn accept_loop(engine: Arc<Engine>, session: Arc<SharingSession>) {
                         )
                     });
                 if spawned.is_err() {
-                    session.connection_closed(connection_id, false);
+                    session.connection_closed(connection_id);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1089,16 +1089,14 @@ fn serve_connection(
     // Close the transport before any blocking device cleanup, so stop can
     // always tear this peer down even if unregistering drains a writer.
     let _ = tcp.shutdown(Shutdown::Both);
-    let authenticated = client_id.is_some();
     // Release the connection slot before unregistering: unregistering the last
     // attachment may drain a stalled serial writer.
-    session.connection_closed(connection_id, authenticated);
+    session.connection_closed(connection_id);
     #[cfg(feature = "test-hooks")]
     crate::engine::lifecycle_test_hooks::pause_after_connection_decrement();
     if let Some(client_id) = client_id {
         engine.unregister_client(client_id);
     }
-    let _ = tcp.shutdown(Shutdown::Both);
     #[cfg(feature = "test-hooks")]
     crate::engine::lifecycle_test_hooks::pause_connection_done();
 }
