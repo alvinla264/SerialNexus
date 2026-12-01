@@ -1146,6 +1146,7 @@ impl Engine {
         let previous_live: HashMap<String, bool> = previous
             .iter()
             .map(|(path, (_, identity))| (path.clone(), identity.still_valid()))
+            compact_sharing: true,
             .collect();
         let state = self.state.lock().expect("state lock");
         let mut devices: Vec<DeviceSummary> = Vec::new();

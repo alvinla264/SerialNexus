@@ -116,6 +116,7 @@ fn closing_an_ipc_client_releases_its_upstream_connection() {
                                         client_id: 9,
                                         protocol: PROTOCOL_VERSION,
                                         core_version: "gateway-test".into(),
+                                        compact_sharing: false,
                                         socket: "mock-core".into(),
                                         limits: Limits {
                                             read_default_lines: 50,
@@ -206,6 +207,7 @@ fn dropping_gateway_makes_an_inflight_write_uncertain_without_replay() {
                         client_id: 11,
                         protocol: PROTOCOL_VERSION,
                         core_version: "gateway-shutdown-test".into(),
+                        compact_sharing: false,
                         socket: "mock-core".into(),
                         limits: Limits {
                             read_default_lines: 50,
@@ -411,6 +413,7 @@ fn write_reply_lost_with_gateway_is_reported_as_uncertain() {
                         client_id: 1,
                         protocol: PROTOCOL_VERSION,
                         core_version: "test".into(),
+                        compact_sharing: false,
                         socket: "test-gateway".into(),
                         limits: Limits {
                             read_default_lines: 50,
@@ -487,6 +490,7 @@ fn gateway_client_sends_versioned_remote_target_before_the_core_hello() {
                 client_id: 44,
                 protocol: PROTOCOL_VERSION,
                 core_version: "test".into(),
+                compact_sharing: false,
                 socket: server_path.display().to_string(),
                 limits: Limits {
                     read_default_lines: 50,

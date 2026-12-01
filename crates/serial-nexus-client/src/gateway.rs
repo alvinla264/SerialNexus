@@ -283,6 +283,7 @@ impl Backend {
                 client_id: client.auth().client_id,
                 protocol: PROTOCOL_VERSION,
                 core_version: client.auth().core_version.clone(),
+                compact_sharing: false,
                 socket: match target {
                     GatewayTarget::Remote { address, port, .. } => format!("{address}:{port}"),
                     GatewayTarget::Local => unreachable!(),

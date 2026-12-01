@@ -44,9 +44,18 @@ to the prepared listener and revokes the old session.
 owner-response flow is the only one that returns the compact key and both Long
 credentials together to the local owner. The separate intentional compact
 AI-enrollment flow returns the existing session AI credential in an authenticated remote payload
-after the exporter-bound proof, never a new credential. A remote then
-authenticates either with a long credential in a `RemoteAuth` frame or with the
-one-key compact exchange, inside TLS:
+after the exporter-bound proof, never a new credential.
+
+The local `Hello` reply advertises `compact_sharing: true`. An older core omits
+that additive capability (equivalent to `false`); a new client keeps ordinary
+local operations usable but refuses key-bearing Start, Refresh and handover
+requests **before sending them**. It asks for a matching core version rather
+than starting a listener whose old owner reply lacks the required compact key.
+Older clients can ignore the added Hello field. This local owner-capability
+check does not change Long LAN authentication.
+
+A remote authenticates either with a Long credential in a `RemoteAuth` frame or
+with the one-key compact exchange, inside TLS:
 
 - `session_id` (random, 128-bit);
 - `bind` (the actual bound `SocketAddr`, including the port when 0 was asked);

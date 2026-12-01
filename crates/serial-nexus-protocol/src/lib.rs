@@ -290,6 +290,11 @@ pub struct HelloResult {
     pub core_version: String,
     pub socket: String,
     pub limits: Limits,
+    /// Local owner operations return a real compact sharing key. Older cores
+    /// omit this capability; clients must not request key-bearing owner replies
+    /// from them. This does not negotiate or restrict Long remote TLS access.
+    #[serde(default)]
+    pub compact_sharing: bool,
 }
 
 /// Bounded defaults the core applies, reported so clients can document them.
