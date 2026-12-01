@@ -929,8 +929,8 @@ fn both_terminal_forms_full_session_forbidden_output_channels() {
         .expect("private in-memory values");
     let secrets: Vec<String> = serde_json::from_slice(&bytes).expect("scan values");
     assert!(
-        secrets.len() == 5,
-        "compact, both credentials, raw and encoded enrollment payload required"
+        secrets.len() == 6,
+        "compact, both credentials, raw and wire enrollment payload, and rejected input required"
     );
     let output = child.wait_with_output().expect("session output");
     assert!(
@@ -1045,13 +1045,24 @@ fn full_session_output_worker() {
         .expect("verified form candidate")
         .clone();
     let payload = serde_json::to_vec(&enrolled).expect("verified payload encoding");
+    let wrong = serial_nexus_protocol::CompactKey::generate()
+        .expect("wrong key")
+        .encode();
+    let wire_payload = serial_nexus_protocol::CompactResult::new([0; 32], Some(&payload))
+        .payload_b64
+        .expect("enrollment wire payload");
     let secrets = vec![
         compact.clone(),
         host.info.human.credential.clone(),
         host.info.ai.credential.clone(),
         String::from_utf8(payload.clone()).expect("JSON payload"),
-        serial_nexus_protocol::encode_bytes(&payload),
+        wire_payload.clone(),
+        wrong.clone(),
     ];
+    assert!(
+        secrets.contains(&wire_payload) && secrets.contains(&wrong),
+        "channel scan must cover the actual wire payload and rejected input key"
+    );
     stream
         .write_all(&serde_json::to_vec(&secrets).expect("scan values"))
         .expect("private scan values");
@@ -1159,9 +1170,6 @@ fn full_session_output_worker() {
     tui.send(KEY_TAB);
     tui.send_text(&port.to_string());
     tui.send(KEY_TAB);
-    let wrong = serial_nexus_protocol::CompactKey::generate()
-        .expect("wrong key")
-        .encode();
     tui.send(format!("\x1b[200~{wrong}\x1b[201~").as_bytes());
     tui.send(KEY_ENTER);
     tui.wait_for_text("not paired");
@@ -1629,14 +1637,8 @@ fn compact_replace_edit_cancel_and_cached_consent_preserve_files_without_redial(
     let mut paired = host.info.host.clone();
     paired.address = other.socket_addr();
     paired.host_name = "127.0.0.2".into();
-    serial_nexus_client::save_peer(
-        &terminal.peers,
-        other,
-        paired,
-        host.info.ai.clone(),
-        false,
-    )
-    .expect("seed other");
+    serial_nexus_client::save_peer(&terminal.peers, other, paired, host.info.ai.clone(), false)
+        .expect("seed other");
     let before = std::fs::read(&terminal.peers).expect("before");
     terminal.fill_mcp(
         "127.0.0.1",

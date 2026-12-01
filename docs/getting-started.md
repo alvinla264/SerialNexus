@@ -215,7 +215,7 @@ not a key-borne CA or pin.
   consent on a wrapped Add/Replace endpoint confirmation. Ctrl+S approves the
   owner-only `mcp-peers.json` save; repeated Enter never saves. Only the long AI
   credential is saved, never the compact key.
-- The **Long format** shows the two distinct `snx1` keys, one per role, whose CA
+- The **Long format** shows one Long `snx1` key per role. Its CA
   and pinned leaf independently authenticate the host. The compact and long
   formats never cross-parse.
 

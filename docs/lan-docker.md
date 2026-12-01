@@ -145,7 +145,9 @@ Timeouts, all overridable by environment variable:
 | `SNX_LAN_DOCKER_TIMEOUT` | 60 s | one ordinary Docker CLI call |
 
 A cached build takes about half a minute; a cold build (pulling the pinned
-images) a few minutes. A passing run normally takes under a minute.
+images) a few minutes. The assertion phase necessarily takes over a minute:
+it exercises the real 60-second compact cooldown and expiry before completing
+the remaining steps. Allow several minutes for a passing run after the build.
 
 ## CI
 

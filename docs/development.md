@@ -36,8 +36,9 @@ disconnects every remote client and revokes credentials. See
 ```sh
 nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#rustfmt nixpkgs#clippy -c sh -c '
   cargo fmt --all --check &&
-  cargo clippy --workspace --all-targets -- -D warnings &&
-  cargo test --workspace
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings &&
+  cargo test --workspace --locked &&
+  cargo test --workspace --all-features --locked
 '
 ```
 
@@ -51,12 +52,14 @@ silently updated, and with every action pinned to a release commit. Each check
 is its own job, named after the command it runs, so a pull request shows:
 
 - `cargo fmt --all --check` (stable)
-- `cargo clippy --workspace --all-targets -- -D warnings` (stable)
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` (stable)
 - `cargo test --workspace (stable)` and `cargo test --workspace (1.85.0)`
 - `cargo build --workspace --release (stable)` and `cargo build --workspace --release (1.85.0)`
 
-The tests and the release build run on both, so the declared minimum is checked
-rather than assumed.
+Each test job runs both default-feature and `--all-features` workspace suites,
+including the nondefault lifecycle and seam instrumentation. Release builds
+remain featureless. Tests and release builds run on both toolchains, so the
+declared minimum is checked rather than assumed.
 
 A separate workflow, [`.github/workflows/lan-docker.yml`](../.github/workflows/lan-docker.yml),
 runs the [Docker LAN gate](lan-docker.md) as the visible check

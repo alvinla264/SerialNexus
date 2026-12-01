@@ -46,8 +46,9 @@ pub enum View {
     Share,
     /// The form that asks for a remote host's address, port and sharing key.
     Connect,
-    /// The form that writes one endpoint's MCP/AI pairing into the private
-    /// pairing file. It never connects or changes sharing.
+    /// The form that reviews and saves one endpoint's MCP/AI pairing into the
+    /// private file. Compact enrollment dials the host; Long pairing only saves.
+    /// Neither changes sharing.
     McpPair,
 }
 
@@ -403,7 +404,7 @@ pub enum ConnectField {
 }
 
 impl ConnectField {
-    /// The fields of the normal form: address, port and the human key.
+    /// The fields of the normal form: address, port and the sharing key.
     pub const NORMAL: [Self; 3] = [Self::Address, Self::Port, Self::Key];
     /// The fields of the older-host form.
     pub const ADVANCED: [Self; 5] = [
@@ -561,7 +562,7 @@ impl ConnectForm {
         self.error = None;
     }
 
-    /// Clear the complete human sharing key without touching the address or
+    /// Clear the complete sharing key without touching the address or
     /// port. The next submission is refused until a whole key is pasted.
     pub fn clear_key(&mut self) {
         self.key.clear();
@@ -672,7 +673,7 @@ impl McpField {
 }
 
 /// The form that saves one endpoint's MCP/AI pairing to the private pairing
-/// file. A long key only saves; a compact AI key performs the explicit,
+/// file. A Long key only saves; the compact sharing key performs the explicit,
 /// user-initiated enrollment exchange first. It never requests control or
 /// enables sharing, and the key stays in memory only.
 pub struct McpPairForm {
@@ -687,7 +688,7 @@ pub struct McpPairForm {
     /// Whether the prompt the person approved was for replacing an existing
     /// entry. A raced add must not inherit replacement authority.
     pub pending_replace: bool,
-    /// Set when a typed character or paste into the AI key was invalid; saving
+    /// Set when a typed character or paste into the sharing key was invalid; saving
     /// is refused until the key is started again.
     pub key_invalid: bool,
     /// A verified compact enrollment awaiting explicit save consent. Any edit
@@ -724,7 +725,7 @@ impl McpPairForm {
         }
     }
 
-    /// Type one character, strict for the MCP/AI key: an invalid character is
+    /// Type one character, strict for the sharing key: an invalid character is
     /// reported and blocks saving instead of being trimmed away.
     pub fn push(&mut self, ch: char) {
         let strict = self.field == McpField::Key;
@@ -739,7 +740,7 @@ impl McpPairForm {
         self.enrollment_key = None;
     }
 
-    /// Insert text as one action, strict for the AI key: a key is inserted
+    /// Insert text as one action, strict for the sharing key: a key is inserted
     /// whole or refused, never silently repaired or truncated.
     pub fn push_str(&mut self, text: &str) {
         let strict = self.field == McpField::Key;

@@ -2103,7 +2103,7 @@ impl App {
         }
     }
 
-    /// Clear the complete human sharing key while keeping the endpoint.
+    /// Clear the complete sharing key in the Human Connect form, keeping the endpoint.
     pub fn connect_clear_key(&mut self) {
         if let Some(form) = &mut self.state.connect {
             form.clear_key();

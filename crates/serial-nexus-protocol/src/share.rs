@@ -299,9 +299,9 @@ pub struct PairedHost {
     pub host_cert_fingerprint_sha256: String,
 }
 
-/// Everything the local owner needs to pair remote clients. Returned once, in
-/// the answer to [`Request::ShareStart`](crate::Request::ShareStart), and
-/// never again or to anyone else.
+/// Everything the local owner needs to pair remote clients. Returned only to
+/// that owner on Start, Refresh and successful endpoint handover. A separate
+/// compact AI enrollment returns only the current AI credential and host trust.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareSessionInfo {
     pub session_id: String,
@@ -314,13 +314,13 @@ pub struct ShareSessionInfo {
     pub compact: crate::compact::CompactKey,
 }
 
-/// Version of the single-string sharing key.
+/// Version of the Long single-string sharing key.
 ///
-/// A sharing key bundles what a remote client needs to authenticate one host:
-/// the host's TLS name, the session certificate authority and pinned host
-/// certificate, plus exactly one pairing credential. It is the normal way to
-/// pair a human terminal or an MCP client; the individual fields remain
-/// available for older clients.
+/// A Long sharing key bundles independently authenticated host trust: the TLS
+/// name, session certificate authority, pinned leaf and exactly one role
+/// credential. The default Compact sharing key instead proves both peers know
+/// the same key using an exporter-bound proof; it carries no CA or pin.
+/// Individual Long fields remain available for older clients.
 pub const SHARING_KEY_VERSION: u32 = 1;
 
 /// Most a sharing key may be, in bytes. The certificate authority dominates
@@ -536,8 +536,8 @@ impl SharingKey {
         Ok(key)
     }
 
-    /// Read a key and require it to pair as `expected`, so a human key can
-    /// never be used where an AI key belongs (or the reverse).
+    /// Read a Long key and require its role to match `expected`, so a Long Human
+    /// key can never be used where a Long AI key belongs (or the reverse).
     pub fn parse_for(text: &str, expected: PairingRole) -> Result<Self, SharingKeyError> {
         let key = Self::parse(text)?;
         if key.secret.role != expected {

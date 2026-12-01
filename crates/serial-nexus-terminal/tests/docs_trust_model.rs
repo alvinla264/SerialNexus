@@ -50,6 +50,33 @@ fn long_scope(text: &str) -> bool {
         .any(|word| matches!(word, "long" | "legacy" | "snx1"))
 }
 
+fn long_claim_scope(text: &str) -> bool {
+    // A format must qualify the subject or introduce the governing path,
+    // rather than merely occur somewhere in the same clause.
+    [
+        "long key",
+        "long sharing key",
+        "long credential",
+        "long pairing credential",
+        "long human",
+        "long ai",
+        "long mcp/ai",
+        "long snx1",
+        "long format",
+        "long view",
+        "long authentication",
+        "legacy key",
+        "legacy path",
+        "legacy pairing",
+        "snx1 key",
+        "on the long path",
+        "in the long view",
+        "for long pairing",
+    ]
+    .iter()
+    .any(|qualifier| text.contains(qualifier))
+}
+
 /// Every occurrence is inventoried, including those in lists and code samples.
 /// Headings carry scope only to their own descendants, not adjacent sections.
 fn wording_violations(text: &str) -> Vec<String> {
@@ -80,13 +107,34 @@ fn wording_violations(text: &str) -> Vec<String> {
                 {
                     continue;
                 }
-                let start_clause = paragraph[..start]
-                    .rfind(['.', ';', '!', '?'])
-                    .map_or(0, |separator| separator + 1);
-                let end_clause = paragraph[end..]
-                    .find(['.', ';', '!', '?'])
-                    .map_or(paragraph.len(), |separator| end + separator);
+                // Punctuation and coordinating conjunctions end local scope:
+                // an optional Long alternative cannot qualify a later claim.
+                let separators = [".", ";", "!", "?", ",", " but ", " and ", " while "];
+                let start_clause = separators
+                    .iter()
+                    .filter_map(|separator| {
+                        paragraph[..start]
+                            .rfind(separator)
+                            .map(|at| at + separator.len())
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let end_clause = separators
+                    .iter()
+                    .filter_map(|separator| paragraph[end..].find(separator).map(|at| end + at))
+                    .min()
+                    .unwrap_or(paragraph.len());
                 let clause = &paragraph[start_clause..end_clause];
+                let sentence_start = paragraph[..start]
+                    .rfind(['.', ';', '!', '?'])
+                    .map_or(0, |at| at + 1);
+                let sentence_end = paragraph[end..]
+                    .find(['.', ';', '!', '?'])
+                    .map_or(paragraph.len(), |at| end + at);
+                let sentence = &paragraph[sentence_start..sentence_end];
+                let both_formats = sentence.contains("both formats")
+                    || sentence.contains("all formats")
+                    || sentence.contains("either format");
                 // A mixed-format heading grants no scope. Within mixed prose,
                 // the role-key noun itself must be explicitly Long-qualified.
                 let scoped = if clause.contains("compact") {
@@ -102,14 +150,17 @@ fn wording_violations(text: &str) -> Vec<String> {
                         _ => false,
                     }
                 } else {
-                    long_scope(clause) || long_section
+                    long_claim_scope(clause)
+                        || (sentence.trim_start().starts_with("on the long path ")
+                            && !sentence.contains("compact"))
+                        || long_section
                 };
                 // This is an identity-token count, not a role-key claim. Keep
                 // it in the inventory but do not reclassify node identities.
                 let non_auth_identity_count = *term == "two distinct"
                     && paragraph.contains("generation-token")
                     && paragraph.contains("node");
-                if !scoped && !non_auth_identity_count {
+                if (!scoped || both_formats) && !non_auth_identity_count {
                     violations.push(format!("{term}: {clause}"));
                 }
             }
@@ -157,6 +208,10 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "## Long and Compact pairing\n\nThe pairing CA is required for compact pairing.",
         "The Long key is retained, but the compact human key grants only Human access.",
         "Long keys remain available; the pairing CA is required for compact pairing.",
+        "Long is optional, but the pairing CA is required for both formats.",
+        "Long is optional and the pairing CA is required for both formats.",
+        "Long is optional, the pairing CA is required.",
+        "## Long keys\n\nThe pairing CA is required for both formats.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");
@@ -281,6 +336,146 @@ fn the_security_notes_retain_host_impersonation_durable_rogue_enrollment_and_lif
     }
 }
 
+fn rust_documentation(source: &str) -> String {
+    // Scan lexical comments, not lines: a negative Rust-source fixture can
+    // itself contain doc-looking lines inside a raw or ordinary string.
+    let bytes = source.as_bytes();
+    let mut prose = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if source[i..].starts_with("//") {
+            let end = source[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            if source[i..].starts_with("//!")
+                || (source[i..].starts_with("///") && !source[i..].starts_with("////"))
+            {
+                prose.push_str(&source[i + 3..end]);
+                prose.push('\n');
+            } else {
+                prose.push_str("\n\n");
+            }
+            i = end;
+            continue;
+        }
+        if source[i..].starts_with("/*") {
+            let is_doc = source[i..].starts_with("/*!")
+                || (source[i..].starts_with("/**") && !source[i..].starts_with("/***"));
+            let start = i + 3;
+            let mut depth = 1;
+            i += 2;
+            while i + 1 < bytes.len() && depth != 0 {
+                if &bytes[i..i + 2] == b"/*" {
+                    depth += 1;
+                    i += 2;
+                } else if &bytes[i..i + 2] == b"*/" {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if is_doc && depth == 0 && start <= i - 2 {
+                for line in source[start..i - 2].lines() {
+                    prose.push_str(line.trim_start().trim_start_matches('*'));
+                    prose.push('\n');
+                }
+            }
+            prose.push_str("\n\n");
+            continue;
+        }
+        // Code ends any Markdown heading scope from the previous item.
+        if !prose.ends_with("\n\n") {
+            prose.push_str("\n\n");
+        }
+        if bytes[i] == b'r' {
+            let mut quote = i + 1;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if bytes.get(quote) == Some(&b'"') {
+                let ending = format!("\"{}", "#".repeat(quote - i - 1));
+                i = source[quote + 1..]
+                    .find(&ending)
+                    .map_or(bytes.len(), |n| quote + 1 + n + ending.len());
+                continue;
+            }
+        }
+        // Ignore a character literal (but not a lifetime) before looking for
+        // ordinary string literals, including escaped quotes and newlines.
+        if bytes[i] == b'\'' {
+            let next = source[i + 1..].chars().next();
+            let end = next.map(|ch| i + 1 + ch.len_utf8());
+            if end.is_some_and(|end| bytes.get(end) == Some(&b'\'')) {
+                i = end.expect("character end") + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'"' || (bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\\')) {
+            let delimiter = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == delimiter {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Advance by a character so every source slice remains UTF-8 aligned.
+        i += source[i..]
+            .chars()
+            .next()
+            .expect("source character")
+            .len_utf8();
+    }
+    prose.trim().to_string()
+}
+
+#[test]
+fn rust_prose_is_checked_but_negative_fixture_strings_are_not_claims() {
+    let source = r#"
+//! The pairing CA is required for both formats.
+const NEGATIVE_FIXTURE: &str = "The human key is the default.";
+/// The compact key is human-only.
+pub struct Example;
+/** The AI key never connects. */
+fn example() {}
+"#;
+    let prose = rust_documentation(source);
+    let violations = wording_violations(&prose);
+    assert!(
+        violations.len() == 4,
+        "Rust documentation claims must be checked, not negative fixture strings: {violations:?}"
+    );
+    for fixture in [
+        "const NEGATIVE: &str = \"The pairing CA is required.\";",
+        r##"const NEGATIVE: &str = r#"
+/// The pairing CA is required for both formats.
+/** The compact key is human-only. */
+"#;"##,
+        "/* outer /* nested */\n/// The pairing CA is required.\n*/",
+        "const NEGATIVE: &str = \"first line\n/// The pairing CA is required.\";",
+    ] {
+        assert!(
+            rust_documentation(fixture).is_empty(),
+            "Rust literal fixtures and ordinary comments are not documentation claims"
+        );
+    }
+    assert!(
+        wording_violations(&rust_documentation(
+            "const QUOTE: char = '\"'; const CRAB: char = '🦀';\n/// The compact key is human-only."
+        )).len() == 1,
+        "a character literal must not hide subsequent Rust documentation"
+    );
+}
+
 fn matching_tracked_files() -> Vec<(PathBuf, String)> {
     let output = std::process::Command::new("git")
         .args(["ls-files", "-z"])
@@ -321,17 +516,15 @@ fn repository_wide_inventory_rejects_unscoped_role_key_and_trust_claims() {
     );
     for (path, source) in files {
         // All matching files are inventoried, including UI/source/test files.
-        // Only documentation prose is subject to the Long-section rule: Rust
-        // codec identifiers and negative-test strings are not guide claims.
-        // Actual UI wording is exercised through production App/PTY tests.
+        // Check Rust documentation prose too, but not codec identifiers or
+        // negative-test strings. Actual UI wording uses App/PTY tests.
         println!("trust-model inventory: {}", path.display());
-        if !path
-            .extension()
-            .is_some_and(|ext| matches!(ext.to_str(), Some("md" | "txt" | "rst" | "adoc")))
-        {
-            continue;
-        }
-        let violations = wording_violations(&source);
+        let prose = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("md" | "txt" | "rst" | "adoc") => source,
+            Some("rs") => rust_documentation(&source),
+            _ => continue,
+        };
+        let violations = wording_violations(&prose);
         assert!(
             violations.is_empty(),
             "{}: unscoped trust-model terms: {violations:?}",

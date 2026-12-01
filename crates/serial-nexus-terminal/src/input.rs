@@ -109,13 +109,13 @@ pub enum Action {
     McpCancel,
     /// Show or hide the older host fields on the Share page.
     PairingToggleAdvanced,
-    /// Ask the terminal to copy the complete human key to its clipboard.
+    /// Ask the terminal to copy the complete Long Human key to its clipboard.
     CopyHumanKey,
-    /// Ask the terminal to copy the complete MCP/AI key to its clipboard.
+    /// Ask the terminal to copy the complete Long MCP/AI key to its clipboard.
     CopyAiKey,
-    /// Show the complete human key as one soft-wrapped line for manual copy.
+    /// Show the complete Long Human key as one soft-wrapped line for manual copy.
     ShowHumanKey,
-    /// Show the complete MCP/AI key as one soft-wrapped line for manual copy.
+    /// Show the complete Long MCP/AI key as one soft-wrapped line for manual copy.
     ShowAiKey,
     /// Scroll the pairing information back (`> 0`) or forward by lines.
     PairingScroll(i32),

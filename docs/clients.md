@@ -477,7 +477,7 @@ list is authoritative, never the UI's idea of it.
 
 Stopping sharing (`[ Stop sharing ]` on the Share page, which asks for a second
 confirmation, or leaving the terminal) closes the listener, disconnects every
-remote client and revokes both credentials. A
+remote client and revokes the compact key and both Long credentials. A
 crashed terminal is noticed by the core when its owner connection closes, with
 the same effect. Restarting is off and creates fresh credentials.
 

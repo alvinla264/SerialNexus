@@ -8,7 +8,7 @@ use serial_nexus_client::{Peers, RemoteEndpoint};
 use serial_nexus_protocol::SharingKey;
 
 use crate::exchange::read_private;
-use crate::pty::{Tui, KEY_CTRL_S};
+use crate::pty::{Tui, KEY_CTRL_BRACKET, KEY_CTRL_S};
 
 const STEP: Duration = Duration::from_secs(20);
 
@@ -72,9 +72,17 @@ pub fn enroll(
     require_absent(path)?;
     // Exercise redraw of that pending consent, including the refusal when the
     // action cannot be displayed. Do not use a delay as a consent boundary.
-    tui.resize(5, 25)?;
+    tui.resize(5, 100)?;
     tui.wait_for_text("Enlarge this pane", STEP)?;
+    // A subsequent focus toggle is an input-order acknowledgement, not a
+    // timing heuristic or a match against the already-visible resize warning.
+    // It proves Ctrl+S was consumed while the pane was still too short.
+    tui.send(KEY_CTRL_S)?;
+    tui.send(KEY_CTRL_BRACKET)?;
+    tui.wait_for_text("focus: sidebar", STEP)?;
     require_absent(path)?;
+    tui.send(KEY_CTRL_BRACKET)?;
+    tui.wait_for_text("focus: MCP pairing", STEP)?;
     tui.resize(30, 100)?;
     tui.wait_for_text("Ctrl+S saves this pairing", STEP)?;
     require_absent(path)?;

@@ -411,15 +411,12 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
             let error = match RemoteClient::connect_compact(endpoint, &wrong, STEP) {
                 Ok(_) => return Err("a wrong compact key was accepted".to_string()),
-                Err(error) => error.to_string(),
+                Err(error) => error,
             };
-            if !error.contains("authentication failed") {
-                return Err(format!("a wrong compact key failed differently: {error}"));
-            }
-            if error.contains(&wrong.encode()) {
+            if error.to_string().contains(&wrong.encode()) {
                 return Err("the error echoed the compact key".to_string());
             }
-            Ok(())
+            require_compact_refusal(Err(error))
         })(),
     )?;
 
@@ -628,9 +625,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if second_compact.encode() == compact_key.encode() {
                 return Err("Refresh did not rotate the compact sharing key".to_string());
             }
-            if RemoteClient::connect_compact(second_endpoint, &compact_key, STEP).is_ok() {
-                return Err("the old compact key still paired after Refresh".to_string());
-            }
+            require_compact_refusal(RemoteClient::connect_compact(second_endpoint, &compact_key, STEP))?;
             let new_compact_human =
                 RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
                     .map_err(|error| format!("new compact Human connect: {error}"))?;
@@ -802,11 +797,10 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if TcpStream::connect_timeout(&rotated.endpoint.socket_addr(), Duration::from_secs(2))
-                .is_ok()
-            {
-                return Err("the listener survived the owner terminal".to_string());
-            }
+            require_listener_refusal(TcpStream::connect_timeout(
+                &rotated.endpoint.socket_addr(),
+                Duration::from_secs(2),
+            ))?;
             require_disconnected(
                 "the human session",
                 rotated.human.read(rotated.device_id, Some(10)),
@@ -850,7 +844,7 @@ struct Rotated {
     /// The rotated MCP session's device id, attached before shutdown so the
     /// post-shutdown failure is a lost connection, not an unopened device.
     ai_device_id: u64,
-    /// The rotated device path, a line already in its history, and the AI
+    /// The rotated device path, a line already in its history, and the Long AI
     /// key, for the independent typed probe.
     device_path: String,
     rotated_marker: String,
@@ -935,6 +929,26 @@ fn connect_error(
     }
 }
 
+/// A live compact proof rejection, not TLS failure, EOF or a caller timeout.
+fn require_compact_refusal(result: Result<RemoteClient, ClientError>) -> Result<(), String> {
+    match result {
+        Err(ClientError::Authentication(message))
+            if message == "the host refused the compact key; check the key and address" =>
+        {
+            Ok(())
+        }
+        _ => Err("the live host did not return the compact Refused outcome".into()),
+    }
+}
+
+/// A timeout or reset is not evidence that the listening socket was closed.
+fn require_listener_refusal(result: std::io::Result<TcpStream>) -> Result<(), String> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Ok(()),
+        _ => Err("the retired listener did not produce ConnectionRefused".into()),
+    }
+}
+
 fn require_rejected_secret(
     endpoint: RemoteEndpoint,
     trust: &SharingKey,
@@ -998,10 +1012,13 @@ fn steps_handover(
         return Err("endpoint handover changed the compact key".into());
     }
     let new = endpoint_of(&replacement)?;
-    if new == old || TcpStream::connect_timeout(&old.socket_addr(), Duration::from_secs(2)).is_ok()
-    {
+    if new == old {
         return Err("endpoint handover did not replace the listener".into());
     }
+    require_listener_refusal(TcpStream::connect_timeout(
+        &old.socket_addr(),
+        Duration::from_secs(2),
+    ))?;
     let deadline = Instant::now() + STEP;
     while [old_human, old_compact_human, &old_ai]
         .iter()
@@ -1463,6 +1480,36 @@ mod tests {
             })
         )
         .is_err());
+    }
+
+    #[test]
+    fn compact_refusal_excludes_timeouts_transport_failure_and_plain_closure() {
+        assert!(require_compact_refusal(Err(ClientError::Authentication(
+            "the host refused the compact key; check the key and address".into(),
+        )))
+        .is_ok());
+        for error in [
+            ClientError::Authentication("compact exchange timed out".into()),
+            ClientError::Authentication("compact connection closed".into()),
+            ClientError::Timeout("deadline".into()),
+            ClientError::Disconnected("EOF".into()),
+        ] {
+            assert!(require_compact_refusal(Err(error)).is_err());
+        }
+    }
+
+    #[test]
+    fn listener_refusal_excludes_timeout_reset_and_unreachable_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(require_listener_refusal(Err(Error::from(ErrorKind::ConnectionRefused))).is_ok());
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::ConnectionReset,
+            ErrorKind::AddrNotAvailable,
+        ] {
+            assert!(require_listener_refusal(Err(Error::from(kind))).is_err());
+        }
     }
 
     #[test]

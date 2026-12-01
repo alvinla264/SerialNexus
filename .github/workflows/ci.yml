@@ -33,7 +33,7 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    name: cargo clippy --workspace --all-targets -- -D warnings
+    name: cargo clippy --workspace --all-targets --all-features -- -D warnings
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -42,7 +42,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: cargo test --workspace (${{ matrix.toolchain }})
@@ -58,6 +58,9 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
+      # Nondefault test instrumentation is never enabled in release artifacts,
+      # but its real lifecycle/seam regressions must run on both toolchains.
+      - run: cargo test --workspace --all-features --locked
 
   release:
     name: cargo build --workspace --release (${{ matrix.toolchain }})

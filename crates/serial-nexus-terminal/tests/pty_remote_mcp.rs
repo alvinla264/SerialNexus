@@ -1077,7 +1077,7 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     );
 }
 
-/// A compact AI key performs the enrollment exchange in the MCP pairing form,
+/// The compact sharing key performs the enrollment exchange in the MCP pairing form,
 /// asks for explicit save consent for a new entry, and stores only the normal
 /// long AI credential in the owner-only file (never the compact key).
 #[test]

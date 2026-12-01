@@ -15,8 +15,9 @@ and there is no network listener unless a local owner starts one.
    error and leaves sharing off; no session, credentials or listener exist.
 3. The session lives only while that owner connection lives. Closing it,
    `ShareStop`, a core shutdown or a crash closes the listener, disconnects
-   every remote connection and revokes both credentials. Sharing is off until
-   started again, with a fresh session id, CA, leaf certificate and credentials.
+   every remote connection and revokes the compact key and both Long credentials.
+   Sharing is off until started again, with a fresh session id, compact key, CA,
+   leaf certificate and Long credentials.
    The listener is bound with `SO_REUSEADDR`, so stopping and starting again
    with the same address and port is not blocked by a previous session's
    closing sockets.
@@ -38,10 +39,11 @@ to the prepared listener and revokes the old session.
 
 ## Pairing and roles
 
-`ShareStart` and the owner-only `ShareRotateKeys` answer with
-`ShareSessionInfo`; that owner-response flow is the only one that issues the
-session's pairing secrets. The separate intentional compact AI-enrollment flow
-returns the existing session AI credential in an authenticated remote payload
+`ShareStart`, the owner-only `ShareRotateKeys`, and a successful
+`ShareRebindCommit` endpoint handover answer with `ShareSessionInfo`; that
+owner-response flow is the only one that returns the compact key and both Long
+credentials together to the local owner. The separate intentional compact
+AI-enrollment flow returns the existing session AI credential in an authenticated remote payload
 after the exporter-bound proof, never a new credential. A remote then
 authenticates either with a long credential in a `RemoteAuth` frame or with the
 one-key compact exchange, inside TLS:
@@ -50,7 +52,7 @@ one-key compact exchange, inside TLS:
 - `bind` (the actual bound `SocketAddr`, including the port when 0 was asked);
 - `host`: `address`, `host_name` (the bind IP as text), `ca_cert_der_b64`, and
   `host_cert_fingerprint_sha256`;
-- `human` and `ai`: two distinct random 256-bit credentials, each with its
+- `human` and `ai`: two distinct random 256-bit Long credentials, each with its
   `PairingRole` (the Long path);
 - `compact`: the one 128-bit compact sharing key, which grants both the
   `(human, session)` and `(ai, enroll)` capabilities.
