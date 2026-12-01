@@ -264,6 +264,91 @@ fn failed_prepare_preserves_a_nonempty_failure_budget_and_live_clients() {
 }
 
 #[test]
+fn definite_handover_failures_preserve_all_original_pairing_authority() {
+    let _serial = SERIAL.lock().expect("serial");
+    for fail_commit in [false, true] {
+        let core = Core::new();
+        let owner = core.owner();
+        let device = SimulatedDevice::new();
+        let _anchor = owner
+            .open(&device.path, None, false)
+            .expect("local device anchor");
+        let info = owner
+            .start_sharing(bind(), vec![device.path.clone()])
+            .expect("original share");
+        let original = owner.sharing_status().expect("original snapshot");
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupied bind");
+        let prepared = if fail_commit {
+            let prepared = owner
+                .prepare_share_rebind_expected(bind(), vec![], Default::default())
+                .expect("prepared handover");
+            assert!(
+                matches!(owner.commit_share_rebind("invalid-prepared-token".into()),
+                    Err(serial_nexus_client::ClientError::Server(error))
+                        if error.code == ErrorCode::BadRequest),
+                "invalid commit token did not yield a definite transaction refusal"
+            );
+            Some(prepared)
+        } else {
+            let address = occupied.local_addr().expect("occupied address");
+            assert!(
+                matches!(
+                    owner.prepare_share_rebind_expected(
+                        ShareBind::new(address.ip(), address.port()),
+                        vec![],
+                        Default::default()
+                    ),
+                    Err(serial_nexus_client::ClientError::Server(_))
+                ),
+                "occupied listener did not yield a definite preparation refusal"
+            );
+            None
+        };
+        let current = owner.sharing_status().expect("surviving share");
+        assert!(
+            current.active
+                && current.session_id == original.session_id
+                && current.bind == original.bind
+                && current.checked == original.checked,
+            "definite failure changed the original session or checked devices"
+        );
+        let compact = human(&info, &info.compact).unwrap_or_else(|_| {
+            panic!("original compact Human proof failed after definite refusal")
+        });
+        assert!(
+            compact.list_devices().is_ok(),
+            "original compact Human session is unusable"
+        );
+        let enrolled = serial_nexus_client::enroll_compact_ai(
+            endpoint(&info),
+            &info.compact,
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|_| panic!("original compact AI enrollment failed after definite refusal"));
+        assert!(
+            enrolled.host == info.host && enrolled.secret == info.ai,
+            "definite failure changed enrollment authority"
+        );
+        for secret in [&info.human, &info.ai] {
+            let long = RemoteClient::connect(&info.host, secret, None, Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!("original Long authentication failed after definite refusal")
+                });
+            assert!(
+                long.list_devices().is_ok(),
+                "original Long session is unusable"
+            );
+        }
+        if let Some(prepared) = prepared {
+            owner
+                .cancel_share_rebind(prepared.token)
+                .expect("cancel unchanged preparation");
+        }
+        owner.stop_sharing().expect("stop original share");
+    }
+}
+
+#[test]
 fn every_material_failure_rolls_back_with_old_compact_and_long_clients_working() {
     use serial_nexus_core::share::refresh_test_hooks::{self, Material};
     let _serial = SERIAL.lock().expect("serial");
