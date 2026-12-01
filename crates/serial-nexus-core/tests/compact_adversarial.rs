@@ -1545,8 +1545,42 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
     use serde_json::json;
     let _guard = test_lock();
     let challenge = serde_json::to_value(CompactChallenge::new([5; 16])).unwrap();
-    let result = serde_json::to_value(CompactResult::new([6; 32], Some(b"{}"))).unwrap();
+    let (owner, _device, info) = started();
+    let enrolled = serial_nexus_protocol::CompactEnrolled {
+        host: info.host.clone(),
+        secret: info.ai.clone(),
+    };
+    assert!(
+        enrolled.validate().is_ok(),
+        "valid enrollment fixture required"
+    );
+    let enrollment_payload = serde_json::to_vec(&enrolled).expect("enrollment fixture");
+    let session_payload = serde_json::to_vec(&json!({
+        "client_id":77, "protocol":serial_nexus_protocol::SHARE_PROTOCOL_VERSION,
+        "core_version":"test", "role":"human",
+        "limits":{"read_default_lines":100,"read_max_lines":1000,
+            "write_default_timeout_ms":1000,"write_max_timeout_ms":5000,
+            "control_idle_ms":60000,"history_max_lines":500},
+        "max_frame_bytes":serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES,
+        "max_pending_writes":8
+    }))
+    .expect("session fixture");
+    let result =
+        serde_json::to_value(CompactResult::new([6; 32], Some(&enrollment_payload))).unwrap();
     let error = json!({"cx":"e","v":2,"code":"paused","retry_after_seconds":60});
+    // The generator emits six leading cases, then duplicate/type/missing
+    // for each field. A missing cx follows the explicitly specified legacy
+    // discriminator; every other malformed envelope is a plain close.
+    let missing_cx_index = |value: &serde_json::Value| {
+        6 + 3 * value
+            .as_object()
+            .unwrap()
+            .keys()
+            .position(|field| field == "cx")
+            .unwrap()
+            + 2
+    };
+    let error_missing_cx = missing_cx_index(&error);
     let mut errors = envelope_mutations(error.clone(), &[], 256);
     for (field, replacement) in [
         ("code", json!("unknown")),
@@ -1562,27 +1596,80 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
     }
     for enroll in [false, true] {
         for after_confirm in [false, true] {
-            let mut cases = if after_confirm {
+            // Indices select the same single-field mutation after the host has
+            // signed the REAL payload using this TLS connection's exporter.
+            // No production classifier determines any expected outcome.
+            let primary = if after_confirm {
                 envelope_mutations(result.clone(), &[("tag", 32)], 8192)
             } else {
                 envelope_mutations(challenge.clone(), &[("ns", 16)], 256)
             };
+            let plain_close = "the host closed the connection during the compact exchange";
+            let mut cases: Vec<(Option<usize>, Vec<u8>, &str)> = primary
+                .into_iter()
+                .enumerate()
+                .map(|(index, body)| {
+                    (
+                        Some(index),
+                        body,
+                        if index
+                            == missing_cx_index(if after_confirm { &result } else { &challenge })
+                        {
+                            "the host did not answer with a compact frame"
+                        } else {
+                            plain_close
+                        },
+                    )
+                })
+                .collect();
             if after_confirm {
                 for payload in [json!(null), json!("AB"), json!("AA=")] {
                     let mut changed = result.clone();
                     changed["payload_b64"] = payload;
-                    cases.push(serde_json::to_vec(&changed).unwrap());
+                    cases.push((None, serde_json::to_vec(&changed).unwrap(), plain_close));
                 }
             }
-            cases.extend(errors.clone());
+            cases.extend(errors.iter().cloned().enumerate().map(|(index, body)| {
+                (
+                    None,
+                    body,
+                    if index == error_missing_cx {
+                        "the host did not answer with a compact frame"
+                    } else {
+                        plain_close
+                    },
+                )
+            }));
             // Valid unauthenticated errors may select ONLY their bounded UX.
-            cases.push(br#"{"cx":"e","v":2,"code":"paused","retry_after_seconds":12}"#.to_vec());
-            cases.push(br#"{"cx":"e","v":2,"code":"refused"}"#.to_vec());
-            cases.push(br#"{"cx":"e","v":2,"code":"unsupported"}"#.to_vec());
+            for (body, message) in [
+                (
+                    br#"{"cx":"e","v":2,"code":"paused","retry_after_seconds":12}"#.as_slice(),
+                    "compact pairing is paused; try again in 12 s",
+                ),
+                (
+                    br#"{"cx":"e","v":2,"code":"refused"}"#.as_slice(),
+                    "the host refused the compact key; check the key and address",
+                ),
+                (
+                    br#"{"cx":"e","v":2,"code":"unsupported"}"#.as_slice(),
+                    "the host does not support compact pairing",
+                ),
+            ] {
+                cases.push((None, body.to_vec(), message));
+            }
             // Bare legacy auth in EACH client-received compact step.
-            cases.push(br#"{"credential":"not-a-secret","protocol":1}"#.to_vec());
+            cases.push((
+                None,
+                br#"{"credential":"not-a-secret","protocol":1}"#.to_vec(),
+                "the host did not answer with a compact frame",
+            ));
             // Valid envelopes in the wrong direction/order are also fatal.
-            cases.push(
+            let wrong_order = if after_confirm {
+                "the host did not send a compact result"
+            } else {
+                "the host did not send a compact challenge"
+            };
+            for body in [
                 serde_json::to_vec(&CompactHello::new(
                     [1; 16],
                     CompactRole::Human,
@@ -1590,23 +1677,18 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
                     None,
                 ))
                 .unwrap(),
-            );
-            cases.push(serde_json::to_vec(&CompactConfirm::new([2; 32])).unwrap());
-            cases.push(
+                serde_json::to_vec(&CompactConfirm::new([2; 32])).unwrap(),
                 serde_json::to_vec(if after_confirm { &challenge } else { &result }).unwrap(),
-            );
-            for body in cases {
-                let expected_message = match classify_remote_frame(&body) {
-                    Ok(Some(CompactFrame::Error(error))) => Some(match error.code {
-                        CompactErrorCode::Paused => "compact pairing is paused; try again in 12 s",
-                        CompactErrorCode::Refused => {
-                            "the host refused the compact key; check the key and address"
-                        }
-                        CompactErrorCode::Unsupported => {
-                            "the host does not support compact pairing"
-                        }
-                    }),
-                    _ => None,
+            ] {
+                cases.push((None, body, wrong_order));
+            }
+            for (mutation, body, expected_message) in cases {
+                let key = info.compact.clone();
+                let host_key = key.clone();
+                let payload = if enroll {
+                    enrollment_payload.clone()
+                } else {
+                    session_payload.clone()
                 };
                 let listener = TcpListener::bind("127.0.0.1:0").expect("mutation bind");
                 let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().unwrap());
@@ -1618,15 +1700,14 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
                         server_complete_tls(&mut tls, &mut tcp).is_ok(),
                         "mutation TLS failed"
                     );
+                    let ekm = tls
+                        .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
+                        .expect("mutation exporter");
                     let mut stream = rustls::StreamOwned::new(tls, tcp);
-                    let hello = read_frame(&mut stream).expect("mutation Hello");
-                    assert!(
-                        matches!(
-                            classify_remote_frame(&hello),
-                            Ok(Some(CompactFrame::Hello(_)))
-                        ),
-                        "mutation Hello missing"
-                    );
+                    let hello_body = read_frame(&mut stream).expect("mutation Hello");
+                    let hello: CompactHello = serde_json::from_slice(&hello_body)
+                        .unwrap_or_else(|_| panic!("mutation Hello missing"));
+                    let mut body = body;
                     if after_confirm {
                         let challenge =
                             serde_json::to_vec(&CompactChallenge::new([5; 16])).unwrap();
@@ -1634,14 +1715,37 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
                             write_frame(&mut stream, &challenge).is_ok(),
                             "mutation Challenge failed"
                         );
-                        let confirm = read_frame(&mut stream).expect("mutation Confirm");
-                        assert!(
-                            matches!(
-                                classify_remote_frame(&confirm),
-                                Ok(Some(CompactFrame::Confirm(_)))
-                            ),
-                            "mutation did not reach second inbound step"
+                        let confirm_body = read_frame(&mut stream).expect("mutation Confirm");
+                        let confirm: CompactConfirm = serde_json::from_slice(&confirm_body)
+                            .unwrap_or_else(|_| panic!("mutation Confirm missing"));
+                        let transcript = compact_transcript(
+                            hello.role,
+                            hello.purpose,
+                            &hello.nonce().expect("client nonce"),
+                            &[5; 16],
+                            &ekm,
                         );
+                        let client_tag =
+                            compact_client_tag(&host_key, hello.role, hello.purpose, &transcript);
+                        assert!(
+                            confirm.tag() == Some(client_tag),
+                            "client proof must bind actual TLS exporter"
+                        );
+                        let host_tag = compact_host_tag(
+                            &host_key,
+                            hello.role,
+                            hello.purpose,
+                            &transcript,
+                            &client_tag,
+                            &payload,
+                        );
+                        if let Some(index) = mutation {
+                            let signed =
+                                serde_json::to_value(CompactResult::new(host_tag, Some(&payload)))
+                                    .expect("signed Result fixture");
+                            body =
+                                envelope_mutations(signed, &[("tag", 32)], 8192).swap_remove(index);
+                        }
                     }
                     assert!(
                         write_frame(&mut stream, &body).is_ok(),
@@ -1657,7 +1761,6 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
                         "client redialed after malformed exchange"
                     );
                 });
-                let key = CompactKey::from_bytes([17; 16]);
                 let error = if enroll {
                     serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(2))
                         .err()
@@ -1665,16 +1768,15 @@ fn each_client_received_envelope_is_independently_rejected_at_both_compact_steps
                     RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(2)).err()
                 }
                 .expect("client trusted malformed or wrong-order envelope");
-                if let Some(message) = expected_message {
-                    assert!(
-                        matches!(error, ClientError::Authentication(ref actual) if actual == message),
-                        "valid error selected unexpected UX"
-                    );
-                }
+                assert!(
+                    matches!(error, ClientError::Authentication(ref actual) if actual == expected_message),
+                    "incoming mutation must fail at its specified frame/state layer"
+                );
                 assert!(host.join().is_ok(), "client mutation observation failed");
             }
         }
     }
+    owner.stop_sharing().expect("stop");
 }
 
 #[test]
@@ -1940,6 +2042,128 @@ fn one_absolute_deadline_covers_the_whole_exchange() {
         "client did not report the absolute deadline"
     );
     host.join().expect("host");
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn thirty_second_callers_still_share_five_seconds_across_challenge_and_result() {
+    let _guard = test_lock();
+    for enroll in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("deadline bind");
+        let endpoint = RemoteEndpoint::from_socket_addr(listener.local_addr().expect("address"));
+        let host = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("deadline accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(7)))
+                .expect("read bound");
+            let mut tls = rustls::ServerConnection::new(server_config()).expect("TLS server");
+            assert!(
+                server_complete_tls(&mut tls, &mut tcp).is_ok(),
+                "deadline TLS"
+            );
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let hello = read_frame(&mut stream).expect("deadline Hello");
+            assert!(
+                serde_json::from_slice::<CompactHello>(&hello).is_ok(),
+                "valid Hello required"
+            );
+            let began = std::time::Instant::now();
+            std::thread::sleep(Duration::from_secs(3));
+            let challenge = serde_json::to_vec(&CompactChallenge::new([4; 16])).expect("Challenge");
+            assert!(
+                write_frame(&mut stream, &challenge).is_ok(),
+                "late Challenge write"
+            );
+            let confirm =
+                read_frame(&mut stream).expect("Confirm must arrive before Result stalls");
+            assert!(
+                serde_json::from_slice::<CompactConfirm>(&confirm).is_ok(),
+                "must hold Result only AFTER receiving Confirm"
+            );
+            let confirmed = std::time::Instant::now();
+            assert!(
+                is_terminal_close(stream.read(&mut [0])),
+                "client must close stalled Result"
+            );
+            assert!(
+                began.elapsed() >= Duration::from_millis(4500)
+                    && began.elapsed() < Duration::from_millis(5800),
+                "client must close near total five-second cap"
+            );
+            assert!(
+                confirmed.elapsed() < Duration::from_millis(2800),
+                "Challenge must not restart Result deadline"
+            );
+        });
+        let key = CompactKey::from_bytes([17; 16]);
+        let began = std::time::Instant::now();
+        let outcome = if enroll {
+            serial_nexus_client::enroll_compact_ai(endpoint, &key, Duration::from_secs(30))
+                .map(|_| ())
+        } else {
+            RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(30)).map(|_| ())
+        };
+        assert!(
+            matches!(outcome, Err(ClientError::Authentication(ref message))
+            if message == "the host did not answer the compact exchange in time"),
+            "stalled Result must report absolute exchange timeout"
+        );
+        assert!(
+            began.elapsed() >= Duration::from_millis(4500)
+                && began.elapsed() < Duration::from_millis(5800),
+            "caller thirty-second budget cannot extend compact five seconds"
+        );
+        assert!(host.join().is_ok(), "deadline peer observation");
+    }
+}
+
+#[test]
+fn late_valid_hello_leaves_only_the_host_absolute_confirm_remainder() {
+    let _guard = test_lock();
+    let core = shared_core_with_auth_timeout(Duration::from_secs(30));
+    let owner = local_owner(&core);
+    let device = SimulatedDevice::new();
+    owner.open(&device.path, None, false).expect("local open");
+    let info = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("share");
+    for (role, purpose) in [
+        (CompactRole::Human, CompactPurpose::Session),
+        (CompactRole::Ai, CompactPurpose::Enroll),
+    ] {
+        let mut peer = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("deadline TLS"));
+        peer.stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .expect("read bound");
+        let began = std::time::Instant::now();
+        std::thread::sleep(Duration::from_secs(3));
+        peer.send(&CompactHello::new([9; 16], role, purpose, None))
+            .expect("late valid Hello");
+        assert!(
+            matches!(peer.recv(), Ok(CompactFrame::Challenge(_))),
+            "valid Hello must arrive within initial deadline"
+        );
+        let challenged = std::time::Instant::now();
+        assert!(
+            is_terminal_close(peer.stream.read(&mut [0])),
+            "host must close while waiting for Confirm, not send a proof refusal"
+        );
+        assert!(
+            began.elapsed() >= Duration::from_millis(4500)
+                && began.elapsed() < Duration::from_millis(5800),
+            "valid Hello must not restart host five seconds"
+        );
+        assert!(
+            challenged.elapsed() >= Duration::from_millis(1400)
+                && challenged.elapsed() < Duration::from_millis(2800),
+            "late Hello must leave approximately two seconds for Confirm"
+        );
+        wait_until(Duration::from_secs(1), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|status| status.pending_connections == 0 && status.remote_clients == 0)
+        });
+    }
     owner.stop_sharing().expect("stop");
 }
 
