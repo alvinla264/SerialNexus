@@ -1077,6 +1077,266 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     );
 }
 
+/// Count every TCP dial, including any forbidden alternate-format retry. Bytes
+/// are forwarded unchanged to the real host; no UI or protocol reply is faked.
+#[cfg(feature = "test-hooks")]
+struct PairingDialCounter {
+    address: std::net::SocketAddr,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl PairingDialCounter {
+    fn new(host: std::net::SocketAddr) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind pairing dial counter");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("counter address");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, done) = (Arc::clone(&attempts), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let (mut downstream, _) = match listener.accept() {
+                    Ok(peer) => peer,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut upstream = std::net::TcpStream::connect(host).expect("forward to host");
+                let mut client_read = downstream.try_clone().expect("clone client");
+                let mut host_write = upstream.try_clone().expect("clone host");
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut client_read, &mut host_write);
+                    let _ = host_write.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut upstream, &mut downstream);
+                    let _ = downstream.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        Self {
+            address,
+            attempts,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for PairingDialCounter {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.worker
+            .take()
+            .expect("counter worker")
+            .join()
+            .expect("counter joins");
+    }
+}
+
+/// A real keyboard submission must surface the host's shared five-failure
+/// cooldown as a final error in both receiving forms, never as save consent.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn paused_host_is_final_for_keyboard_connect_and_mcp_pairing() {
+    use serial_nexus_client::{enroll_compact_ai, ClientError, RemoteEndpoint};
+    use serial_nexus_core::engine::lifecycle_test_hooks::observe_next_auth_registration;
+    use serial_nexus_core::share::refresh_test_hooks::{
+        compact_attempts, observe_compact_attempts,
+    };
+    use serial_nexus_protocol::CompactKey;
+    use std::os::unix::fs::MetadataExt;
+    use support::tui::{KEY_CTRL_S, KEY_ENTER, KEY_TAB};
+
+    let _guard = serial_test();
+    let (_host_core, host_socket) =
+        start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+    let owner = Client::connect_to_socket(&host_socket, ClientInfo::human("paused-host-owner"))
+        .expect("owner connects");
+    let info = owner
+        .start_sharing(
+            ShareBind::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Vec::new(),
+        )
+        .expect("sharing starts");
+    observe_compact_attempts(&info.session_id);
+    let endpoint = RemoteEndpoint::from_socket_addr(info.host.address);
+    // Derive a definitely different key, not a probabilistic RNG collision.
+    let mut wrong_bytes = *info.compact.as_bytes();
+    wrong_bytes[0] ^= 1;
+    let wrong = CompactKey::from_bytes(wrong_bytes);
+    for attempt in 0..5 {
+        // Alternate capabilities: these are actual failed proofs against the
+        // listener, demonstrating the single shared threshold, not UI notices.
+        let error = if attempt % 2 == 0 {
+            RemoteClient::connect_compact(endpoint.clone(), &wrong, Duration::from_secs(3))
+                .err()
+                .expect("wrong Human proof must fail")
+        } else {
+            enroll_compact_ai(endpoint.clone(), &wrong, Duration::from_secs(3))
+                .err()
+                .expect("wrong AI enrollment proof must fail")
+        };
+        let expected = if attempt == 4 {
+            "compact pairing is paused; try again in "
+        } else {
+            "the host refused the compact key; check the key and address"
+        };
+        assert!(
+            matches!(error, ClientError::Authentication(ref message) if message.starts_with(expected)),
+            "host must return the precise proof refusal or fifth-failure pause"
+        );
+    }
+    assert_eq!(compact_attempts(&info.session_id), 5);
+    let forward = PairingDialCounter::new(info.host.address);
+    let (registration_tx, registrations) = channel();
+    observe_next_auth_registration(registration_tx);
+
+    for (shortcut, heading) in [
+        ("c", "Connect · Human session with sharing key"),
+        ("m", "Configure MCP pairing"),
+    ] {
+        let (_local_core, local_socket) =
+            start_core(Duration::from_secs(30), Duration::from_secs(300), 500);
+        let xdg = TempDir::new().expect("xdg");
+        let config = xdg.path().join("serial-nexus");
+        std::fs::create_dir_all(&config).expect("config directory");
+        let peers_path = write_peers(&config, &info);
+        let original_peers = std::fs::read(&peers_path).expect("original peers");
+        let original_metadata = std::fs::metadata(&peers_path).expect("original peer metadata");
+        let mut terminal = TuiSession::spawn_capturing_stderr(&local_socket, xdg.path(), 32, 180);
+        terminal.wait_for_text("focus: sidebar");
+        let baseline_dials = forward.attempts();
+        terminal.send_text(shortcut);
+        terminal.wait_for_text(heading);
+        assert_eq!(
+            forward.attempts(),
+            baseline_dials,
+            "opening a form never dials"
+        );
+        terminal.send_text(&forward.address.ip().to_string());
+        terminal.send(KEY_TAB);
+        terminal.send_text(&forward.address.port().to_string());
+        terminal.send(KEY_TAB);
+        terminal.send(format!("\x1b[200~{}\x1b[201~", info.compact.encode()).as_bytes());
+        terminal.send(KEY_ENTER);
+        let paused_error = "compact pairing is paused; try again in";
+        terminal.wait_for_text(paused_error);
+        assert!(
+            !terminal.text().contains("Save this MCP/AI pairing"),
+            "a paused exchange must not offer save consent"
+        );
+        // Ctrl+S is distinct from Enter enrollment. Even an explicit save
+        // keystroke cannot approve a failed exchange or silently retry it.
+        terminal.send(KEY_CTRL_S);
+        terminal.wait_for_text(paused_error);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            terminal.text().contains(paused_error),
+            "the final screen must retain the host pause, not consent or a new failure"
+        );
+        assert_eq!(
+            forward.attempts(),
+            baseline_dials + 1,
+            "the paused response is final: no retry or alternate-format dial"
+        );
+        assert!(
+            std::fs::read(&peers_path).is_ok_and(|bytes| bytes == original_peers),
+            "neither paused form may mutate the existing peer file"
+        );
+        let final_metadata = std::fs::metadata(&peers_path).expect("final peer metadata");
+        assert_eq!(
+            (
+                final_metadata.ino(),
+                final_metadata.mode(),
+                final_metadata.mtime(),
+                final_metadata.mtime_nsec()
+            ),
+            (
+                original_metadata.ino(),
+                original_metadata.mode(),
+                original_metadata.mtime(),
+                original_metadata.mtime_nsec()
+            ),
+            "pause must not replace, rewrite, or change permissions of the peer file"
+        );
+        assert_eq!(
+            owner.sharing_status().expect("host status").remote_clients,
+            0,
+            "neither paused form registers a remote client"
+        );
+        assert!(
+            matches!(
+                registrations.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "no transient registration or verified enrollment may occur during pause"
+        );
+        let (transcript, diagnostics) = terminal.quit_capturing_channels();
+        let visible = strip_terminal_sequences(&transcript);
+        for forbidden in [
+            "Save this MCP/AI pairing",
+            "MCP pairing saved",
+            "MCP pairing replaced",
+        ] {
+            assert!(
+                !visible.contains(forbidden),
+                "the entire paused transcript must exclude consent and save success"
+            );
+        }
+        for secret in [
+            info.compact.encode(),
+            wrong.encode(),
+            info.human.credential.clone(),
+            info.ai.credential.clone(),
+            info.host.ca_cert_der_b64.clone(),
+            info.host.host_cert_fingerprint_sha256.clone(),
+            serial_nexus_protocol::SharingKey::encode(&info.host, &info.human)
+                .expect("Long Human key"),
+            serial_nexus_protocol::SharingKey::encode(&info.host, &info.ai).expect("Long AI key"),
+        ] {
+            assert!(
+                !transcript_leaks(&transcript, &secret) && !transcript_leaks(&diagnostics, &secret),
+                "pairing values must never appear in terminal output or diagnostics"
+            );
+        }
+    }
+    assert_eq!(forward.attempts(), 2, "one user-initiated dial per form");
+    assert_eq!(compact_attempts(&info.session_id), 7);
+    // Positive control: the observer is live, and Long authentication is not
+    // paused. Consume the observation so no global hook escapes this test.
+    let sentinel = RemoteClient::connect_to(
+        endpoint,
+        &info.host,
+        &info.human,
+        None,
+        Duration::from_secs(3),
+    )
+    .expect("Long Human authentication remains available during compact pause");
+    assert_eq!(
+        registrations
+            .recv_timeout(Duration::from_secs(3))
+            .expect("registration observation"),
+        (true, true),
+        "the same observer must see an actual registered Long client with a matching epoch"
+    );
+    drop(sentinel);
+}
+
 /// The compact sharing key performs the enrollment exchange in the MCP pairing form,
 /// asks for explicit save consent for a new entry, and stores only the normal
 /// long AI credential in the owner-only file (never the compact key).
