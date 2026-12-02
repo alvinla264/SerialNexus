@@ -1968,6 +1968,20 @@ fn refresh_refuses_a_clipped_disclosure_and_preserves_live_authority() {
     app.state.select_share_row(ShareRow::RefreshKeys);
     app.handle_key(Key::Enter);
     assert_eq!(app.state.share_confirm, Some(ShareConfirm::Refresh));
+    // Two rows leave no content row: the hidden disclosure must authorize
+    // neither Copy nor Refresh, exactly as the real event loop reports it.
+    app.resize_stream(0, 0);
+    app.copy_pairing_key(PairingRole::Human);
+    assert!(
+        app.take_clipboard_copy().is_none(),
+        "an empty pane must never queue a hidden Copy"
+    );
+    app.handle_key(Key::Enter);
+    assert_eq!(
+        app.state.share_confirm,
+        Some(ShareConfirm::Refresh),
+        "an empty pane must never confirm a hidden Refresh"
+    );
     app.resize_stream(4, 30);
     app.handle_key(Key::Enter);
     assert_eq!(

@@ -165,13 +165,33 @@ fn activate_share_button(tui: &mut TuiSession, needle: &str) {
 /// Open the Share page from the sidebar and press its explicit Start button.
 /// A dirty draft asks for one more confirmation, which this helper accepts.
 /// Assert one *current emulator frame*, not fragments from different redraws.
+/// The emulator updates per read chunk, so a resize or a text match can catch a
+/// half-drawn frame: poll until one single settled frame satisfies everything.
 /// Crop away the sidebar before unwrapping the pane's warning text.
 fn assert_compact_warning_frame(tui: &TuiSession, key: &str, control: Option<&str>) {
-    let frame = tui.text();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(detail) = compact_warning_frame_problem(&tui.text(), key, control) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no settled frame contained the complete warning, key and control: {detail}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        return;
+    }
+}
+
+/// Why the current frame is not yet acceptable, or `None` when it is.
+fn compact_warning_frame_problem(
+    frame: &str,
+    key: &str,
+    control: Option<&str>,
+) -> Option<&'static str> {
     let warning_row = frame
         .lines()
-        .find(|line| line.contains("One sharing key:"))
-        .expect("same frame must contain the combined-access warning");
+        .find(|line| line.contains("One sharing key:"))?;
     let column = warning_row[..warning_row.find("One sharing key:").expect("warning")]
         .chars()
         .count();
@@ -195,27 +215,23 @@ fn assert_compact_warning_frame(tui: &TuiSession, key: &str, control: Option<&st
         "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
     ] {
         let warning: String = warning.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let position = pane.find(&warning).expect("complete mandatory warning must be in the same frame");
-        assert!(position >= previous, "warning facts must appear in grant order");
+        let position = pane.find(&warning)?;
+        if position < previous {
+            return Some("warning facts are not in grant order");
+        }
         previous = position + warning.len();
     }
-    let key_position = pane
-        .find(key)
-        .expect("complete key must be in the same frame");
-    assert!(
-        key_position >= previous,
-        "all warning facts must precede the key in the same frame"
-    );
+    let key_position = pane.find(key)?;
+    if key_position < previous {
+        return Some("the key precedes a warning fact");
+    }
     if let Some(control) = control {
         let control: String = control.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let control_position = pane
-            .find(&control)
-            .expect("key control must be in the same frame");
-        assert!(
-            control_position > key_position,
-            "warning and key precede enabled control"
-        );
+        if pane.find(&control)? <= key_position {
+            return Some("the control precedes the key or its warning");
+        }
     }
+    None
 }
 
 fn assert_refresh_disclosure(tui: &mut TuiSession) {

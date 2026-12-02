@@ -1303,6 +1303,14 @@ fn a_test_only_postpreparation_limit_refusal_aborts_without_activation_or_device
         Err(ClientError::Server(error)) if error.code == ErrorCode::LimitExceeded),
         "test-only postpreparation limit did not return LimitExceeded"
     );
+    // The response path flushes deferred events after the abort pause, so the
+    // absence of a device event must be observed again through completion, not
+    // only while the abort cleanup was still paused.
+    let leftover: Vec<_> = events.try_iter().collect();
+    assert!(
+        leftover.iter().all(|event| event.device_id().is_none()),
+        "a limit-aborted preparation emitted a device event after its reply"
+    );
     owner.stop_sharing().expect("stop");
     install_serial_factory(None);
     install_port_lister(None);
@@ -2040,14 +2048,32 @@ fn cleanup_spawn_failure_does_not_join_a_blocked_writer_or_retain_the_revocation
     });
     let (fault_tx, fault_rx) = std::sync::mpsc::channel::<()>();
     lifecycle_test_hooks::fail_next_cleanup_spawn(fault_tx);
+    // Hold the remote's ordinary teardown after its socket reservation is
+    // released and before it can claim the engine record. The forced
+    // transaction must own the last detach, so the fault arm is deterministic
+    // rather than a race with ordinary unregister.
+    let (decremented_tx, decremented_rx) = std::sync::mpsc::channel();
+    let (decrement_resume_tx, decrement_resume_rx) = std::sync::mpsc::channel();
+    lifecycle_test_hooks::install_after_connection_decrement_pause(
+        decremented_tx,
+        decrement_resume_rx,
+    );
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let refreshing = std::thread::spawn(move || {
         let result = owner.rotate_share_keys();
         done_tx.send(result.is_ok()).ok();
         (owner, result)
     });
+    let decremented = decremented_rx.recv_timeout(Duration::from_secs(3));
     let fault = fault_rx.recv_timeout(Duration::from_secs(3));
     let done = done_rx.recv_timeout(Duration::from_secs(3));
+    // Release the held handler only after the fault arm has been observed; its
+    // late unregister must be a no-op.
+    let _ = decrement_resume_tx.send(());
+    assert!(
+        decremented.is_ok(),
+        "the ordinary handler never reached its post-decrement barrier"
+    );
     // Always release the physical-I/O stand-in, including on a negative run.
     let still_owned = state.live_ports.load(Ordering::SeqCst) != 0;
     state.block_writes.store(false, Ordering::SeqCst);

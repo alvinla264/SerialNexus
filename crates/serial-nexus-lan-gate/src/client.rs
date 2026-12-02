@@ -393,11 +393,12 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         "invalid credential refused",
         (|| -> Result<(), String> {
             let wrong = tamper_credential(human_key.secret());
-            let error = connect_error(&endpoint, &human_key, &wrong)?;
-            if !error.contains("authentication failed") {
-                return Err(format!("a wrong credential failed differently: {error}"));
-            }
-            if error.contains(&wrong.credential) {
+            require_refused_during_authentication(endpoint, &human_key, &wrong)?;
+            // The host stays alive for its current Human credential.
+            connect(&endpoint, &human_key, "lan-gate-after-wrong")?
+                .list_devices()
+                .map_err(|_| "the host became unusable after refusing a wrong credential")?;
+            if connect_error(&endpoint, &human_key, &wrong)?.contains(&wrong.credential) {
                 return Err("the error echoed the credential".to_string());
             }
             Ok(())
@@ -949,18 +950,65 @@ fn require_listener_refusal(result: std::io::Result<TcpStream>) -> Result<(), St
     }
 }
 
+/// The host must actively close during authentication for this exact secret.
+/// A deadline, a transport error, a host-pin failure or a successful admission
+/// under another role all produce different outcomes and must not pass.
 fn require_rejected_secret(
     endpoint: RemoteEndpoint,
     trust: &SharingKey,
     old: &PairingSecret,
 ) -> Result<(), String> {
-    if !connect_error(&endpoint, trust, old)?.contains("authentication failed") {
-        return Err(
-            "the old Long credential was not refused as authentication with current TLS trust"
+    require_refused_during_authentication(endpoint, trust, old)?;
+    // The listener must still be alive and willing to admit a good credential,
+    // so a host that simply stopped answering cannot pass as a refusal.
+    let paired = trust
+        .paired_with(endpoint.socket_addr())
+        .map_err(|error| format!("cannot pair the current key: {error}"))?;
+    RemoteClient::connect_to(
+        *&endpoint,
+        &paired,
+        trust.secret(),
+        Some("lan-gate-live".into()),
+        STEP,
+    )
+    .map(|live| drop(live))
+    .map_err(|_| "the live host did not accept its current Long credential after a refusal".into())
+}
+
+fn require_refused_during_authentication(
+    endpoint: RemoteEndpoint,
+    trust: &SharingKey,
+    old: &PairingSecret,
+) -> Result<(), String> {
+    let paired = trust
+        .paired_with(endpoint.socket_addr())
+        .map_err(|error| error.to_string())?;
+    let result = RemoteClient::connect_to(
+        endpoint,
+        &paired,
+        old,
+        Some("lan-gate-refused".into()),
+        STEP,
+    );
+    if is_refused_during_authentication(&result) {
+        Ok(())
+    } else {
+        Err(
+            "the old Long credential was not closed during authentication with current TLS trust"
                 .into(),
-        );
+        )
     }
-    Ok(())
+}
+
+/// One exact outcome: the host actively closed during authentication. A
+/// deadline, transport error, pin failure, unexpected role or success is not
+/// a refusal, even though several of them carry an "authentication" label.
+fn is_refused_during_authentication(result: &Result<RemoteClient, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Authentication(message))
+            if message == "the host closed the connection during authentication"
+    )
 }
 
 fn require_rotated(
@@ -1480,6 +1528,30 @@ mod tests {
             })
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_long_refusal_is_only_the_exact_close_during_authentication() {
+        let refused = Err(ClientError::Authentication(
+            "the host closed the connection during authentication".into(),
+        ));
+        assert!(is_refused_during_authentication(&refused));
+        for error in [
+            ClientError::Authentication("the host did not answer authentication in time".into()),
+            ClientError::Authentication("authentication failed: broken pipe".into()),
+            ClientError::Authentication(
+                "the host authenticated this connection as Ai, but the pairing credential is for Human"
+                    .into(),
+            ),
+            ClientError::HostRejected("pin".into()),
+            ClientError::Timeout("deadline".into()),
+            ClientError::Disconnected("EOF".into()),
+        ] {
+            assert!(
+                !is_refused_during_authentication(&Err(error)),
+                "a non-refusal passed as a refused Long credential"
+            );
+        }
     }
 
     #[test]

@@ -1385,6 +1385,18 @@ fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential(
     );
 
     terminal.send(b"\r\r\r\r\r\r\r\r\r\r");
+    // Two rows leave no content row at all: nothing of the confirmation is
+    // drawn, so the pane geometry, not a visible warning, must refuse the save.
+    terminal.resize(2, 100);
+    terminal.send(b"\x13");
+    terminal.send(b"\x1d");
+    terminal.wait_for_text("focus: sidebar");
+    assert!(
+        !peers_path.exists(),
+        "an empty pane must never authorize a hidden save"
+    );
+    terminal.send(b"\x1d");
+    terminal.wait_for_text("focus: MCP pairing");
     terminal.resize(3, 100);
     terminal.wait_for_text("Enlarge this pane");
     assert!(

@@ -174,9 +174,12 @@ fn event_loop(
         terminal.draw(|frame| {
             let area = frame.area();
             last_area = area;
-            if let Some(body) = stream_body_area(area) {
-                app.resize_stream(body.height as usize, body.width as usize);
-            }
+            // Record the pane geometry on every frame, including a pane too
+            // short to draw: a stale geometry must never authorize a hidden
+            // save, Copy or Refresh confirmation.
+            let body = stream_body_area(area);
+            let right = body.unwrap_or_else(|| serial_nexus_terminal::render::panes(area).right);
+            app.resize_stream(right.height as usize, right.width as usize);
             if let Some((x, y)) = render(&app.state, frame.buffer_mut(), area) {
                 frame.set_cursor_position((x, y));
             }
