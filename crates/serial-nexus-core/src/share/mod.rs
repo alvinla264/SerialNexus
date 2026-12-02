@@ -287,6 +287,9 @@ struct SessionState {
     /// `DeviceClosed` event to remote clients; a later open clears the mark so
     /// unrelated device instances at the same path stay invisible.
     vacated: std::collections::BTreeSet<String>,
+    /// Latest published engine instance per path. Suppresses delayed close
+    /// bookkeeping when a newer instance already opened after state removal.
+    instances: BTreeMap<String, u64>,
     authenticated: usize,
     pending: usize,
 }
@@ -397,6 +400,7 @@ pub fn prepare(
         state: Mutex::new(SessionState {
             devices: allowlist,
             vacated: std::collections::BTreeSet::new(),
+            instances: BTreeMap::new(),
             authenticated: 0,
             pending: 0,
         }),
@@ -666,6 +670,10 @@ impl SharingSession {
             .map(|entry| entry.identity.canonical.clone())
             .collect();
         state.devices.retain(|_, entry| !entry.expired);
+        let SessionState {
+            devices, instances, ..
+        } = &mut *state;
+        instances.retain(|path, _| devices.contains_key(path));
         let live = state.devices.len();
         let mut additions = 0;
         let mut seen = std::collections::HashSet::new();
@@ -717,6 +725,7 @@ impl SharingSession {
             .cloned()
             .collect();
         state.devices.retain(|path, _| keep.contains(path));
+        state.instances.retain(|path, _| keep.contains(path));
         insert_authorized_devices(&mut state.devices, identities);
         Ok((expired, removed))
     }
@@ -726,6 +735,7 @@ impl SharingSession {
         let mut state = self.state.lock().expect("share state lock");
         // Callers resolve aliases before acquiring the engine gate. A vanished
         // canonical path is still removable without any filesystem lookup.
+        state.instances.remove(requested);
         state.devices.remove(requested).map(|entry| entry.identity)
     }
 
@@ -797,6 +807,32 @@ impl SharingSession {
         if state.devices.get(path).is_some_and(|entry| !entry.expired) {
             state.vacated.insert(path.to_string());
         }
+    }
+
+    /// Apply an ordinary close after engine locks are released. A concurrent
+    /// reopen wins over delayed bookkeeping from the previous instance.
+    pub fn mark_vacated_instance(&self, path: &str, device_id: u64) {
+        let mut state = self.state.lock().expect("share state lock");
+        if state
+            .instances
+            .get(path)
+            .is_some_and(|current| *current > device_id)
+        {
+            return;
+        }
+        if state.devices.get(path).is_some_and(|entry| !entry.expired) {
+            state.vacated.insert(path.to_string());
+        }
+    }
+
+    /// Publish an instance's visibility generation in the same gated commit
+    /// as insertion, before another client can detach it.
+    pub fn opened_instance(&self, path: &str, device_id: u64) {
+        let mut state = self.state.lock().expect("share state lock");
+        if state.devices.contains_key(path) {
+            state.instances.insert(path.to_string(), device_id);
+        }
+        state.vacated.remove(path);
     }
 
     /// Mark a path vacated when an expired instance with attached remotes is

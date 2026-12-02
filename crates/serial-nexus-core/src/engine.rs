@@ -132,6 +132,19 @@ impl Freshness {
 struct ClientParts {
     pub events: Vec<Event>,
     pub(crate) removed_devices: Vec<Device>,
+    vacated_session: Option<Arc<SharingSession>>,
+}
+
+impl ClientParts {
+    /// SessionState is deliberately outside claim-and-detach and outside its
+    /// originating gate; the instance generation suppresses late old closes.
+    fn finish_visibility(&self) {
+        if let Some(session) = &self.vacated_session {
+            for device in &self.removed_devices {
+                session.mark_vacated_instance(&device.path, device.id);
+            }
+        }
+    }
 }
 
 struct Attached {
@@ -464,7 +477,45 @@ pub mod lifecycle_test_hooks {
         };
     }
 
+    pause_point!(install_forced_detach_pause, pause_forced_detach);
     pause_point!(install_compact_auth_done_pause, pause_compact_auth_done);
+
+    static LOCAL_WRITE_ENTRY: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static AUTH_REGISTRATION: Mutex<Option<Sender<(bool, bool)>>> = Mutex::new(None);
+    static OPEN_LIMIT_REFUSAL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn install_local_write_entry_observer(sender: Sender<()>) {
+        *LOCAL_WRITE_ENTRY.lock().expect("write entry hook") = Some(sender);
+    }
+
+    pub(crate) fn local_write_entry() {
+        if let Some(sender) = LOCAL_WRITE_ENTRY.lock().expect("write entry hook").take() {
+            let _ = sender.send(());
+        }
+    }
+
+    pub fn observe_next_auth_registration(sender: Sender<(bool, bool)>) {
+        *AUTH_REGISTRATION.lock().expect("auth registration hook") = Some(sender);
+    }
+
+    pub(crate) fn auth_registration(registered: bool, epoch_matches: bool) {
+        if let Some(sender) = AUTH_REGISTRATION
+            .lock()
+            .expect("auth registration hook")
+            .take()
+        {
+            let _ = sender.send((registered, epoch_matches));
+        }
+    }
+
+    pub fn refuse_next_prepared_open_with_limit() {
+        OPEN_LIMIT_REFUSAL.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_open_limit_refusal() -> bool {
+        OPEN_LIMIT_REFUSAL.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
     pause_point!(install_refresh_gate_pause, pause_refresh_gate);
     pause_point!(install_compact_mutex_pause, pause_compact_mutex);
     pause_point!(install_open_preparation_pause, pause_open_preparation);
@@ -722,7 +773,7 @@ pub struct Engine {
     /// Write generations of every device whose writer is still draining,
     /// keyed by device id with its canonical path. Kept until the I/O threads
     /// exit so revocation also reaches a device that already left the state.
-    live_writes: Mutex<HashMap<u64, (String, device::WriteEpoch)>>,
+    live_writes: Arc<Mutex<HashMap<u64, (String, device::WriteEpoch)>>>,
     /// The pinned node behind each currently listed device, keyed by path and
     /// carrying the opaque token the terminal selected. Holding the identity
     /// keeps the kernel from recycling its inode before a later ShareStart.
@@ -786,7 +837,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             sharing: Mutex::new(None),
             share_gate: ShareGate::new(),
-            live_writes: Mutex::new(HashMap::new()),
+            live_writes: Arc::new(Mutex::new(HashMap::new())),
             detected_tokens: Mutex::new(HashMap::new()),
             next_engine_token: AtomicU64::new(1),
             prepared_share: Mutex::new(None),
@@ -883,6 +934,7 @@ impl Engine {
             .expect("dead connections lock")
             .remove(&client_id);
         if let Some(parts) = self.detach_client_parts(client_id) {
+            parts.finish_visibility();
             #[cfg(feature = "test-hooks")]
             lifecycle_test_hooks::pause_before_detach_finish();
             self.finish_devices(parts.removed_devices);
@@ -909,6 +961,10 @@ impl Engine {
         let mut events = Vec::new();
         let mut removed = Vec::new();
         let mut state = self.state.lock().expect("state lock");
+        #[cfg(feature = "test-hooks")]
+        if GATE_DEPTH.with(|depth| depth.get() != 0) {
+            lifecycle_test_hooks::pause_forced_detach();
+        }
         let device_ids: Vec<u64> = state
             .devices
             .iter()
@@ -964,7 +1020,6 @@ impl Engine {
                     device_id,
                     "last client disconnected",
                     &mut events,
-                    session.as_deref(),
                 ) {
                     removed.push(device);
                 }
@@ -981,6 +1036,7 @@ impl Engine {
         Some(ClientParts {
             events,
             removed_devices: removed,
+            vacated_session: session,
         })
     }
 
@@ -1090,6 +1146,7 @@ impl Engine {
             record.hello_done = true;
         }
         Ok(ResponseData::Hello(HelloResult {
+            compact_sharing: true,
             client_id,
             protocol: PROTOCOL_VERSION,
             core_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1146,7 +1203,6 @@ impl Engine {
         let previous_live: HashMap<String, bool> = previous
             .iter()
             .map(|(path, (_, identity))| (path.clone(), identity.still_valid()))
-            compact_sharing: true,
             .collect();
         let state = self.state.lock().expect("state lock");
         let mut devices: Vec<DeviceSummary> = Vec::new();
@@ -1597,9 +1653,19 @@ impl Engine {
                 "device is no longer shared; check it again",
             ));
         }
+        #[cfg(feature = "test-hooks")]
+        if lifecycle_test_hooks::take_open_limit_refusal() {
+            drop(state);
+            drop(gate);
+            abort_prepared_open(device, quiescent);
+            return CommitOpen::Failed(ErrorBody::new(
+                ErrorCode::LimitExceeded,
+                "injected post-preparation refusal",
+            ));
+        }
         device.shared = authorized;
         if let Some(session) = session {
-            session.clear_vacated(&device.path);
+            session.opened_instance(&device.path, device.id);
         }
         self.live_writes.lock().expect("live writes lock").insert(
             device.id,
@@ -1758,10 +1824,12 @@ impl Engine {
                 device_id,
                 "last client disconnected",
                 &mut events,
-                session.as_deref(),
             );
         }
         drop(state);
+        if let (Some(session), Some(device)) = (session, removed.as_ref()) {
+            session.mark_vacated_instance(&device.path, device.id);
+        }
         Ok((events, removed))
     }
 
@@ -1836,6 +1904,8 @@ impl Engine {
         client_id: u64,
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::local_write_entry();
         let freshness = self
             .remote_scope(client_id)
             .map(|session| self.capture_freshness(params.device_id, &session))
@@ -2254,32 +2324,21 @@ impl Engine {
         let reason_text = format!("device failed: {reason}");
         let removed = {
             let mut state = self.state.lock().expect("state lock");
-            take_device_locked(
-                &mut state,
-                device_id,
-                &reason_text,
-                &mut events,
-                session.as_deref(),
-            )
+            take_device_locked(&mut state, device_id, &reason_text, &mut events)
         };
+        if let (Some(session), Some(device)) = (session.as_ref(), removed.as_ref()) {
+            session.mark_vacated_instance(&device.path, device.id);
+        }
         let path = removed.as_ref().map(|device| device.path.clone());
         if let Some(device) = removed.as_ref() {
             // Drop every queued remote command, not just the one in progress.
             device.write_epoch.fetch_add(1, Ordering::SeqCst);
         }
         if let Some(device) = removed {
-            // A failed device's writer may never unblock; join it off the
-            // dispatcher so healthy devices and timers keep running. If the
-            // worker cannot spawn, the guard runs cleanup inline.
-            let id = device.id;
-            let cleanup = DeviceCleanup {
-                device: Some(device),
-                engine: Arc::clone(self),
-                id,
-            };
-            let _ = std::thread::Builder::new()
-                .name(format!("serial-cleanup-{id}"))
-                .spawn(move || drop(cleanup));
+            // Retain ownership on spawn failure; never stall the dispatcher
+            // by dropping a join-owning closure inline.
+            self.cleanup_devices_async(vec![device]);
+            self.flush_pending_cleanup();
         }
         // Tell clients (including remote ones) first: the vacated mark still
         // names the path, so a shared device's failure is reported rather than
@@ -2366,6 +2425,10 @@ impl Engine {
             }
         }
         self.emit(events);
+        // Retry ownership retained after a transient thread-creation failure
+        // even if no later client request arrives. Deferred entries remain
+        // ineligible until their own originating gate has released.
+        self.flush_pending_cleanup();
         if graceful_exit {
             self.shutting_down.store(true, Ordering::SeqCst);
             let _ = self.shutdown_tx.send("no clients left".to_string());
@@ -2387,15 +2450,15 @@ impl Engine {
             let mut state = self.state.lock().expect("state lock");
             let ids: Vec<u64> = state.devices.keys().copied().collect();
             for device_id in ids {
-                if let Some(device) = take_device_locked(
-                    &mut state,
-                    device_id,
-                    reason,
-                    &mut events,
-                    session.as_deref(),
-                ) {
+                if let Some(device) = take_device_locked(&mut state, device_id, reason, &mut events)
+                {
                     removed.push(device);
                 }
+            }
+        }
+        if let Some(session) = session {
+            for device in &removed {
+                session.mark_vacated_instance(&device.path, device.id);
             }
         }
         self.finish_devices(removed);
@@ -2705,26 +2768,11 @@ impl Engine {
 
     fn finish_client_parts(&self, parts: Vec<ClientParts>) {
         for part in parts {
-            // Emit lifecycle events immediately, but never join a stalled
-            // serial writer in the Refresh/Stop/handover caller. Remove the
-            // live-write entry first, then hand the device to a detached
-            // cleanup worker.
-            let devices = part.removed_devices;
-            {
-                let mut live = self.live_writes.lock().expect("live writes lock");
-                for device in &devices {
-                    live.remove(&device.id);
-                }
-            }
-            if !devices.is_empty() {
-                // Queue ownership; flush_pending_cleanup retries on spawn
-                // failure instead of dropping the device/descriptor.
-                self.pending_cleanup
-                    .lock()
-                    .expect("pending cleanup")
-                    .extend(devices.into_iter().map(Deferred::new));
-                self.flush_pending_cleanup();
-            }
+            part.finish_visibility();
+            // Keep draining write epochs registered until the worker exits,
+            // including when a failed spawn leaves ownership queued.
+            self.cleanup_devices_async(part.removed_devices);
+            self.flush_pending_cleanup();
             self.emit(part.events);
         }
     }
@@ -3237,10 +3285,22 @@ impl Engine {
             .is_some_and(|active| Arc::ptr_eq(active, session))
     }
 
+    /// Test-only corruption of a live record, isolating epoch admission from
+    /// active-session identity and record-presence checks.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_remote_client_epoch_for_test(&self, client_id: u64, epoch: u64) {
+        self.clients
+            .lock()
+            .expect("clients lock")
+            .get_mut(&client_id)
+            .expect("live remote record")
+            .session_epoch = Some(epoch);
+    }
+
     /// The §9.5 admission checks for a remote request, under `share_gate.read()`:
     /// active session identity, not stopped, and captured epoch equality.
     fn remote_session_ok(&self, client_id: u64, session: &Arc<SharingSession>) -> bool {
-        if session.is_stopped() || !self.is_active_session(session) {
+        if !self.is_active_session(session) || session.is_stopped() {
             return false;
         }
         let captured = self
@@ -3263,7 +3323,7 @@ impl Engine {
         name: Option<String>,
     ) -> Option<(u64, PairingRole)> {
         let _gate = self.share_gate.read().expect("share gate");
-        if session.is_stopped() || !self.is_active_session(session) {
+        if !self.is_active_session(session) || session.is_stopped() {
             return None;
         }
         if !session.reservation_live(connection_id) {
@@ -3288,6 +3348,16 @@ impl Engine {
             Some(keys.epoch()),
         );
         session.mark_authenticated(connection_id, id);
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::auth_registration(
+            true,
+            self.clients
+                .lock()
+                .expect("clients lock")
+                .get(&id)
+                .and_then(|record| record.session_epoch)
+                == Some(keys.epoch()),
+        );
         Some((id, role))
     }
 
@@ -3320,7 +3390,7 @@ impl Engine {
         let Some(_gate) = self.share_gate.read_until(deadline) else {
             return CompactAuthOutcome::Refused;
         };
-        if session.is_stopped() || !self.is_active_session(session) {
+        if !self.is_active_session(session) || session.is_stopped() {
             return CompactAuthOutcome::Refused;
         }
         if !session.reservation_live(connection_id) {
@@ -3379,6 +3449,16 @@ impl Engine {
                     Some(keys.epoch()),
                 );
                 session.mark_authenticated(connection_id, id);
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::auth_registration(
+                    true,
+                    self.clients
+                        .lock()
+                        .expect("clients lock")
+                        .get(&id)
+                        .and_then(|record| record.session_epoch)
+                        == Some(keys.epoch()),
+                );
                 let result = RemoteAuthResult {
                     client_id: id,
                     protocol: SHARE_PROTOCOL_VERSION,
@@ -3398,6 +3478,10 @@ impl Engine {
                 }
             }
             CompactPurpose::Enroll => {
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::pause_before_registration();
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::auth_registration(false, keys.epoch() == session.epoch());
                 let enrolled = CompactEnrolled {
                     host: keys.paired_host(session.bind()),
                     secret: keys.ai_secret().clone(),
@@ -3743,15 +3827,8 @@ impl Engine {
                                 // the write-generation registration until the
                                 // drain actually finishes, so a concurrent
                                 // Refresh/stop can still revoke queued work.
-                                let id = device.id;
-                                let cleanup = DeviceCleanup {
-                                    device: Some(device),
-                                    engine: Arc::clone(self),
-                                    id,
-                                };
-                                let _ = std::thread::Builder::new()
-                                    .name(format!("serial-cleanup-{id}"))
-                                    .spawn(move || drop(cleanup));
+                                self.cleanup_devices_async(vec![device]);
+                                self.flush_pending_cleanup();
                             }
                             self.emit(events);
                             return Ok(ResponseData::Closed);
@@ -4073,17 +4150,16 @@ impl Engine {
                     device.waiters = kept;
                 }
                 if device.clients.is_empty() {
-                    if let Some(device) = take_device_locked(
-                        &mut state,
-                        *device_id,
-                        reason,
-                        &mut events,
-                        Some(session),
-                    ) {
+                    if let Some(device) =
+                        take_device_locked(&mut state, *device_id, reason, &mut events)
+                    {
                         removed.push(device);
                     }
                 }
             }
+        }
+        for device in &removed {
+            session.mark_vacated_instance(&device.path, device.id);
         }
         self.queue_detach_events(session, events);
         removed
@@ -4315,14 +4391,9 @@ fn take_device_locked(
     device_id: u64,
     reason: &str,
     events: &mut Vec<Event>,
-    session: Option<&SharingSession>,
 ) -> Option<Device> {
     let mut device = state.devices.remove(&device_id)?;
-    // The shared authorization survives an ordinary close (and its identity
-    // pins the node), but remote clients may learn that this instance closed.
-    if let Some(session) = session {
-        session.mark_vacated(&device.path);
-    }
+    // Callers update session visibility only after releasing engine locks.
     device.stop.store(true, Ordering::SeqCst);
     // End the writer thread. The caller joins both I/O threads after the
     // engine lock is released, so a closed device's serial file is released.
@@ -4369,15 +4440,8 @@ impl Engine {
         if devices.is_empty() {
             return;
         }
-        // Revalidation has already bumped this device's write generation, so
-        // its registration can go now; the join itself is deferred off-gate.
-        let ids: Vec<u64> = devices.iter().map(|device| device.id).collect();
-        {
-            let mut live = self.live_writes.lock().expect("live writes lock");
-            for id in ids {
-                live.remove(&id);
-            }
-        }
+        // Registry ownership outlives state removal: a later Refresh must
+        // still revoke queued commands while the old writer drains.
         self.pending_cleanup
             .lock()
             .expect("pending cleanup")
@@ -4392,12 +4456,18 @@ impl Engine {
             return;
         }
         let (tx, rx) = crossbeam_channel::bounded::<Vec<Device>>(1);
+        let live_writes = Arc::clone(&self.live_writes);
         let spawn = || {
             std::thread::Builder::new()
                 .name("serial-expiry-cleanup".into())
                 .spawn(move || {
                     if let Ok(devices) = rx.recv() {
+                        let ids: Vec<u64> = devices.iter().map(|device| device.id).collect();
                         join_devices(devices);
+                        let mut live = live_writes.lock().expect("live writes lock");
+                        for id in ids {
+                            live.remove(&id);
+                        }
                     }
                 })
         };
@@ -4520,27 +4590,6 @@ impl Engine {
         let mut live = self.live_writes.lock().expect("live writes lock");
         for id in ids {
             live.remove(&id);
-        }
-    }
-}
-
-/// Runs device I/O cleanup on a worker, or inline if the worker cannot be
-/// spawned (the closure is dropped in that case).
-struct DeviceCleanup {
-    device: Option<Device>,
-    engine: Arc<Engine>,
-    id: u64,
-}
-
-impl Drop for DeviceCleanup {
-    fn drop(&mut self) {
-        if let Some(device) = self.device.take() {
-            join_devices(vec![device]);
-            self.engine
-                .live_writes
-                .lock()
-                .expect("live writes lock")
-                .remove(&self.id);
         }
     }
 }
