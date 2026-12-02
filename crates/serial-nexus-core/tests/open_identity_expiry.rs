@@ -98,19 +98,19 @@ fn observed_link_change_requires_owner_recheck_even_after_link_count_is_restored
     let link = fixture.node.with_extension("link");
     std::fs::hard_link(&fixture.node, &link).expect("change real node link count");
     assert!(
-        remote.open(&fixture.path(), None, false).is_err(),
+        remote.open(fixture.path(), None, false).is_err(),
         "changed node admitted"
     );
     std::fs::remove_file(link).expect("restore link count");
     assert!(
-        remote.open(&fixture.path(), None, false).is_err(),
+        remote.open(fixture.path(), None, false).is_err(),
         "restored link count revived expired check"
     );
     owner
         .check_shared_devices(vec![fixture.path()])
         .expect("explicit owner recheck");
     assert!(
-        remote.open(&fixture.path(), None, false).is_ok(),
+        remote.open(fixture.path(), None, false).is_ok(),
         "owner recheck did not restore access"
     );
     owner.stop_sharing().expect("stop");

@@ -1183,13 +1183,11 @@ fn paused_host_is_final_for_keyboard_connect_and_mcp_pairing() {
         // Alternate capabilities: these are actual failed proofs against the
         // listener, demonstrating the single shared threshold, not UI notices.
         let error = if attempt % 2 == 0 {
-            RemoteClient::connect_compact(endpoint.clone(), &wrong, Duration::from_secs(3))
-                .err()
-                .expect("wrong Human proof must fail")
+            RemoteClient::connect_compact(endpoint, &wrong, Duration::from_secs(3))
+                .expect_err("wrong Human proof must fail")
         } else {
-            enroll_compact_ai(endpoint.clone(), &wrong, Duration::from_secs(3))
-                .err()
-                .expect("wrong AI enrollment proof must fail")
+            enroll_compact_ai(endpoint, &wrong, Duration::from_secs(3))
+                .expect_err("wrong AI enrollment proof must fail")
         };
         let expected = if attempt == 4 {
             "compact pairing is paused; try again in "
