@@ -965,13 +965,13 @@ fn require_rejected_secret(
         .paired_with(endpoint.socket_addr())
         .map_err(|error| format!("cannot pair the current key: {error}"))?;
     RemoteClient::connect_to(
-        *&endpoint,
+        endpoint,
         &paired,
         trust.secret(),
         Some("lan-gate-live".into()),
         STEP,
     )
-    .map(|live| drop(live))
+    .map(drop)
     .map_err(|_| "the live host did not accept its current Long credential after a refusal".into())
 }
 
