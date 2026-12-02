@@ -1385,12 +1385,19 @@ fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential(
     );
 
     terminal.send(b"\r\r\r\r\r\r\r\r\r\r");
-    terminal.resize(5, 25);
+    terminal.resize(3, 100);
     terminal.wait_for_text("Enlarge this pane");
     assert!(
         !peers_path.exists(),
         "queued Enter must never turn enrollment into save consent"
     );
+    // Ctrl+S in a clipped confirmation must not save either.
+    terminal.send(b"\x13");
+    terminal.send(b"\x1d");
+    terminal.wait_for_text("focus: sidebar");
+    assert!(!peers_path.exists(), "clipped Ctrl+S saved");
+    terminal.send(b"\x1d");
+    terminal.wait_for_text("focus: MCP pairing");
     terminal.resize(32, 110);
     terminal.wait_for_text("Ctrl+S saves this pairing");
     terminal.send(b"\x13");

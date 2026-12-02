@@ -70,9 +70,11 @@ pub fn enroll(
             && screen.contains("Ctrl+S saves this pairing")
     })?;
     require_absent(path)?;
-    // Exercise redraw of that pending consent, including the refusal when the
-    // action cannot be displayed. Do not use a delay as a consent boundary.
-    tui.resize(5, 100)?;
+    // Exercise the refusal when the action cannot be displayed in full. Three
+    // rows leaves one content row, so the wrapped confirmation cannot fit even
+    // at this width; 100 columns still shows the focus acknowledgement below.
+    // Do not use a delay as a consent boundary.
+    tui.resize(3, 100)?;
     tui.wait_for_text("Enlarge this pane", STEP)?;
     // A subsequent focus toggle is an input-order acknowledgement, not a
     // timing heuristic or a match against the already-visible resize warning.
