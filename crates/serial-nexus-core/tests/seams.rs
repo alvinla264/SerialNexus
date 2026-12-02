@@ -1003,6 +1003,148 @@ fn an_unstopped_matching_epoch_client_record_is_denied_when_its_session_is_not_a
 }
 
 #[test]
+fn a_live_active_session_record_with_a_mismatched_epoch_cannot_mutate_devices() {
+    use serial_nexus_core::engine::Engine;
+    use serial_nexus_protocol::{
+        ClientKind, DeviceRef, ErrorCode, HelloParams, OpenParams, ReadParams, Request,
+        ResponseData, ShareStartParams, WriteParams, PROTOCOL_VERSION,
+    };
+    let _guard = seam_lock().lock().expect("seam lock");
+    let directory = TempDir::new().expect("tempdir");
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let serial = watched_serial();
+    let factory = Arc::clone(&serial);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory)))
+    })));
+    let (shutdown, _) = crossbeam_channel::unbounded();
+    let engine = Engine::new(
+        Default::default(),
+        directory.path().join("unused.sock"),
+        shutdown,
+    );
+    let (owner_tx, _owner_rx) = crossbeam_channel::unbounded();
+    let owner = engine.register_client(owner_tx);
+    engine
+        .handle(
+            owner,
+            Request::Hello(HelloParams {
+                client: ClientInfo::human("epoch-owner"),
+                protocol: PROTOCOL_VERSION,
+            }),
+        )
+        .unwrap_or_else(|_| panic!("owner Hello"));
+    engine
+        .handle(
+            owner,
+            Request::ShareStart(ShareStartParams {
+                bind: bind(),
+                devices: vec![device.path.clone()],
+                expected: Default::default(),
+            }),
+        )
+        .unwrap_or_else(|_| panic!("start active session"));
+    let session = engine.sharing_session().expect("active session");
+    let (remote_tx, _remote_rx) = crossbeam_channel::unbounded();
+    let remote = engine.register_remote_client(
+        remote_tx,
+        Arc::clone(&session),
+        ClientKind::Ai,
+        None,
+        Some(session.epoch()),
+    );
+    let open = OpenParams {
+        port: device.path.clone(),
+        baud: Some(115_200),
+        request_control: true,
+    };
+    engine
+        .handle(owner, Request::Open(open.clone()))
+        .unwrap_or_else(|_| panic!("local anchor Open"));
+    let opened = match engine
+        .handle_remote(remote, Request::Open(open.clone()))
+        .unwrap_or_else(|_| panic!("matching epoch Open"))
+    {
+        ResponseData::Opened(opened) => opened,
+        _ => panic!("Open response kind"),
+    };
+    let reference = DeviceRef {
+        device_id: opened.device_id,
+    };
+    let before = match engine
+        .handle(owner, Request::Status(reference.clone()))
+        .unwrap_or_else(|_| panic!("baseline occupancy"))
+    {
+        ResponseData::Status(status) => status,
+        _ => panic!("Status response kind"),
+    };
+    assert!(
+        before.client_count == 2 && before.control.holder.is_some(),
+        "live controller missing"
+    );
+    let writes = serial.writes_started.load(Ordering::SeqCst);
+    engine.set_remote_client_epoch_for_test(remote, session.epoch() + 1);
+    for request in [
+        Request::ListDevices,
+        Request::Open(open),
+        Request::Close(reference.clone()),
+        Request::Read(ReadParams {
+            device_id: opened.device_id,
+            lines: Some(10),
+        }),
+        Request::Status(reference.clone()),
+        Request::Write(WriteParams {
+            device_id: opened.device_id,
+            data_b64: "Zm9yYmlkZGVu".into(),
+            wait: None,
+        }),
+    ] {
+        assert!(
+            Arc::ptr_eq(&engine.sharing_session().expect("still active"), &session)
+                && !session.is_stopped()
+                && session.epoch() == 1,
+            "epoch test lost its active unstopped session"
+        );
+        assert!(
+            engine
+                .handle_remote(remote, request)
+                .is_err_and(|error| error.code == ErrorCode::PermissionDenied),
+            "live active record bypassed epoch denial"
+        );
+        let after = match engine
+            .handle(owner, Request::Status(reference.clone()))
+            .unwrap_or_else(|_| panic!("occupancy after denial"))
+        {
+            ResponseData::Status(status) => status,
+            _ => panic!("Status response kind"),
+        };
+        assert!(
+            after.client_count == 2 && after.control.holder == before.control.holder,
+            "denied stale epoch changed occupancy or control"
+        );
+        assert!(
+            serial.writes_started.load(Ordering::SeqCst) == writes
+                && serial.written.lock().expect("written").is_empty(),
+            "stale epoch reached serial writer"
+        );
+    }
+    // Restoring ONLY the epoch admits the same record: absence/identity checks
+    // cannot explain the denials above. It still owns its original attachment.
+    engine.set_remote_client_epoch_for_test(remote, session.epoch());
+    assert!(
+        engine
+            .handle_remote(remote, Request::Status(reference))
+            .is_ok(),
+        "the same live record did not recover with its matching epoch"
+    );
+    engine.unregister_client(remote);
+    engine.unregister_client(owner);
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
+#[test]
 fn identity_replacement_after_preparation_aborts_quiescent_workers_without_io_or_events() {
     use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
     let _guard = seam_lock().lock().expect("seam lock");
@@ -1059,6 +1201,107 @@ fn identity_replacement_after_preparation_aborts_quiescent_workers_without_io_or
     assert!(
         events.try_iter().all(|event| event.device_id().is_none()),
         "aborted preparation emitted a device event"
+    );
+    owner.stop_sharing().expect("stop");
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
+#[test]
+fn a_test_only_postpreparation_limit_refusal_aborts_without_activation_or_device_events() {
+    use serial_nexus_client::ClientError;
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    use serial_nexus_protocol::ErrorCode;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    let factory = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory)))
+    })));
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share");
+    let remote = RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(3))
+        .expect("remote");
+    let events = owner.subscribe();
+    let activations = serial_nexus_core::device::activation_attempts_for_test();
+    let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    hooks::install_open_prepared_pause(prepared_tx, commit_rx);
+    let (aborted_tx, aborted_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    hooks::install_open_abort_done_pause(aborted_tx, finish_rx);
+    let path = device.path.clone();
+    let opening = std::thread::spawn(move || remote.open(&path, Some(115_200), false));
+    prepared_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("real preparation reached");
+    assert!(
+        state.live_ports.load(Ordering::SeqCst) == 2,
+        "prepared descriptors absent"
+    );
+    hooks::refuse_next_prepared_open_with_limit();
+    commit_tx.send(()).expect("attempt limit-refused commit");
+    aborted_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("abort cleanup completed");
+    assert!(
+        serial_nexus_core::device::activation_attempts_for_test() == activations,
+        "limit refusal activated quiescent workers"
+    );
+    assert!(
+        state.live_ports.load(Ordering::SeqCst) == 0
+            && state.reads.load(Ordering::SeqCst) == 0
+            && state.writes_started.load(Ordering::SeqCst) == 0,
+        "limit refusal leaked a descriptor or performed I/O"
+    );
+    assert!(
+        state.incoming.lock().expect("incoming").len() == b"unread marker\n".len(),
+        "limit refusal consumed serial input"
+    );
+    assert!(
+        events.try_iter().all(|event| event.device_id().is_none()),
+        "limit-aborted preparation emitted device events"
+    );
+    // A second authentication and gated request must complete while abort
+    // cleanup is paused. This observes cleanup outside the share gate.
+    let observer = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(2))
+        .expect("gate remains available during abort");
+    assert!(
+        observer
+            .list_devices()
+            .expect("gated observer request")
+            .devices
+            .iter()
+            .all(|entry| !entry.open && entry.client_count == 0),
+        "aborted device was published"
+    );
+    let checking = owner.clone();
+    let checked_path = device.path.clone();
+    let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+    let gate_writer = std::thread::spawn(move || {
+        let result = checking.check_shared_devices(vec![checked_path]);
+        checked_tx.send(result.is_ok()).ok();
+        result
+    });
+    let writer_done_during_abort = checked_rx.recv_timeout(Duration::from_secs(2));
+    finish_tx.send(()).expect("finish abort response");
+    assert!(
+        matches!(writer_done_during_abort, Ok(true)),
+        "abort cleanup retained a read gate and blocked a sharing writer"
+    );
+    assert!(
+        gate_writer.join().expect("gate writer").is_ok(),
+        "check failed"
+    );
+    assert!(
+        matches!(opening.join().expect("Open thread"),
+        Err(ClientError::Server(error)) if error.code == ErrorCode::LimitExceeded),
+        "test-only postpreparation limit did not return LimitExceeded"
     );
     owner.stop_sharing().expect("stop");
     install_serial_factory(None);
@@ -1854,6 +2097,118 @@ fn cleanup_spawn_failure_does_not_join_a_blocked_writer_or_retain_the_revocation
     wait_until(Duration::from_secs(3), || {
         state.live_ports.load(Ordering::SeqCst) == 0
     });
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
+#[test]
+fn remote_close_spawn_failure_retains_a_stalled_writer_without_stalling_the_reply() {
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    state.block_writes.store(true, Ordering::SeqCst);
+    let factory = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory)))
+    })));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share");
+    let remote =
+        RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3)).expect("AI");
+    let opened = remote
+        .open(&device.path, None, true)
+        .expect("remote-only Open");
+    let events = owner.subscribe();
+    remote
+        .write_bytes(opened.device_id, b"in flight", None)
+        .expect("write admitted");
+    wait_until(Duration::from_secs(3), || {
+        state.writes_started.load(Ordering::SeqCst) == 1
+    });
+    remote
+        .write_bytes(opened.device_id, b"must drop", None)
+        .expect("queued write admitted");
+    let (fault_tx, fault_rx) = std::sync::mpsc::channel();
+    hooks::fail_next_cleanup_spawn(fault_tx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let closing = std::thread::spawn(move || {
+        let result = remote.close(opened.device_id);
+        done_tx.send(result.is_ok()).ok();
+        (remote, result)
+    });
+    let fault = fault_rx.recv_timeout(Duration::from_secs(3));
+    let reply = done_rx.recv_timeout(Duration::from_secs(2));
+    // Close stops the reader immediately; the executing writer must retain
+    // its own descriptor until its blocked operation can finish.
+    wait_until(Duration::from_secs(2), || {
+        state.live_ports.load(Ordering::SeqCst) == 1
+    });
+    let retained = state.live_ports.load(Ordering::SeqCst) == 1;
+    // Capture gate reuse while the serial writer remains stalled, not after
+    // releasing the stand-in. Refresh must not join this detached resource.
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
+    let rotating = owner.clone();
+    let refresh = std::thread::spawn(move || {
+        let result = rotating.rotate_share_keys();
+        refresh_tx.send(result.is_ok()).ok();
+        result
+    });
+    let gate_reused = refresh_rx.recv_timeout(Duration::from_secs(2));
+    state.block_writes.store(false, Ordering::SeqCst);
+    assert!(
+        fault.is_ok(),
+        "remote Close did not exercise cleanup spawn failure"
+    );
+    assert!(
+        matches!(reply, Ok(true)),
+        "remote Close joined stalled writer before replying"
+    );
+    assert!(
+        retained,
+        "spawn failure discarded ownership of stalled serial workers"
+    );
+    assert!(
+        matches!(gate_reused, Ok(true)),
+        "remote Close cleanup blocked Refresh"
+    );
+    let (_remote, result) = closing.join().expect("Close thread");
+    assert!(result.is_ok(), "Close failed");
+    assert!(
+        refresh.join().expect("Refresh thread").is_ok(),
+        "Refresh failed"
+    );
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
+    assert!(
+        *state.written.lock().expect("serial bytes") == b"in flight",
+        "Close emitted a queued write after detachment"
+    );
+    assert!(
+        state.writes_started.load(Ordering::SeqCst) == 1,
+        "Close started the revoked queued write"
+    );
+    let closed = events.try_iter().filter(|event| matches!(event,
+        serial_nexus_protocol::Event::DeviceClosed { device_id, .. } if *device_id == opened.device_id)).count();
+    assert!(
+        closed == 1,
+        "last remote Close did not publish exactly one DeviceClosed"
+    );
+    assert!(
+        !owner
+            .list_devices()
+            .expect("list")
+            .devices
+            .iter()
+            .any(|entry| entry.path == device.path && (entry.open || entry.client_count != 0)),
+        "Close retained published device occupancy"
+    );
+    owner.stop_sharing().expect("stop");
     install_serial_factory(None);
     install_port_lister(None);
 }

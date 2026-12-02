@@ -82,6 +82,241 @@ fn remote(info: &ShareSessionInfo) -> RemoteClient {
     .expect("compact remote")
 }
 
+#[derive(Clone, Copy)]
+enum AuthPath {
+    CompactHuman,
+    CompactEnroll,
+    LongHuman,
+    LongAi,
+}
+
+/// A raw peer retains its transport even if Refresh wins the Result-write
+/// race. Adapter errors therefore cannot skip the definitive closure proof.
+struct LifecyclePeer {
+    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+}
+
+impl LifecyclePeer {
+    fn connect(info: &ShareSessionInfo) -> Self {
+        use base64::Engine as _;
+        use std::sync::Arc;
+        let ca = base64::engine::general_purpose::STANDARD
+            .decode(&info.host.ca_cert_der_b64)
+            .unwrap_or_else(|_| panic!("test CA encoding"));
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ca))
+            .unwrap_or_else(|_| panic!("test CA"));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS version")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::IpAddress(info.host.address.ip().into());
+        let mut conn = rustls::ClientConnection::new(Arc::new(config), name).expect("TLS client");
+        let mut socket =
+            std::net::TcpStream::connect_timeout(&info.host.address, Duration::from_secs(3))
+                .expect("raw TCP");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read bound");
+        socket
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("write bound");
+        while conn.is_handshaking() {
+            conn.complete_io(&mut socket)
+                .unwrap_or_else(|_| panic!("raw TLS handshake"));
+        }
+        Self {
+            stream: rustls::StreamOwned::new(conn, socket),
+        }
+    }
+
+    fn send(&mut self, frame: &impl serde::Serialize) {
+        use std::io::Write;
+        let body = serde_json::to_vec(frame).unwrap_or_else(|_| panic!("frame encoding"));
+        self.stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .and_then(|_| self.stream.write_all(&body))
+            .and_then(|_| self.stream.flush())
+            .unwrap_or_else(|_| panic!("raw auth send"));
+    }
+
+    fn start_auth(&mut self, info: &ShareSessionInfo, path: AuthPath) {
+        use serial_nexus_protocol::{
+            classify_remote_frame, compact_client_tag, compact_transcript, CompactConfirm,
+            CompactFrame, CompactHello, CompactPurpose, CompactRole, RemoteAuth,
+            SHARE_PROTOCOL_VERSION,
+        };
+        use std::io::Read;
+        match path {
+            AuthPath::LongHuman | AuthPath::LongAi => {
+                let secret = match path {
+                    AuthPath::LongHuman => &info.human,
+                    _ => &info.ai,
+                };
+                self.send(&RemoteAuth {
+                    credential: secret.credential.clone(),
+                    protocol: SHARE_PROTOCOL_VERSION,
+                    client: None,
+                });
+            }
+            AuthPath::CompactHuman | AuthPath::CompactEnroll => {
+                let (role, purpose) = match path {
+                    AuthPath::CompactHuman => (CompactRole::Human, CompactPurpose::Session),
+                    _ => (CompactRole::Ai, CompactPurpose::Enroll),
+                };
+                let nonce = [17; 16];
+                let exporter = self
+                    .stream
+                    .conn
+                    .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(b""))
+                    .unwrap_or_else(|_| panic!("TLS exporter"));
+                self.send(&CompactHello::new(nonce, role, purpose, None));
+                let mut size = [0; 4];
+                self.stream
+                    .read_exact(&mut size)
+                    .unwrap_or_else(|_| panic!("Challenge header"));
+                let size = u32::from_be_bytes(size) as usize;
+                assert!(size <= 4096, "Challenge exceeds test bound");
+                let mut body = vec![0; size];
+                self.stream
+                    .read_exact(&mut body)
+                    .unwrap_or_else(|_| panic!("Challenge body"));
+                let challenge = match classify_remote_frame(&body) {
+                    Ok(Some(CompactFrame::Challenge(challenge))) => challenge,
+                    _ => panic!("expected Challenge"),
+                };
+                let ns = challenge
+                    .nonce()
+                    .unwrap_or_else(|| panic!("Challenge nonce"));
+                let transcript = compact_transcript(role, purpose, &nonce, &ns, &exporter);
+                self.send(&CompactConfirm::new(compact_client_tag(
+                    &info.compact,
+                    role,
+                    purpose,
+                    &transcript,
+                )));
+            }
+        }
+    }
+
+    fn assert_host_closed(&mut self) {
+        use std::io::{ErrorKind, Read};
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut discarded = [0u8; 4096];
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host never closed the old transport"
+            );
+            match self.stream.read(&mut discarded) {
+                Ok(0) => return,
+                Ok(_) => {} // A Result may have won the race; never print it.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return
+                }
+                Err(_) => panic!("expected EOF/reset, not timeout or unrelated TLS failure"),
+            }
+        }
+    }
+}
+
+fn postverified_refresh_race(path: AuthPath) {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, device, info) = started();
+    let local = owner.open(&device.path, None, false).expect("local anchor");
+    let mut peer = LifecyclePeer::connect(&info);
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    match path {
+        AuthPath::LongHuman | AuthPath::LongAi => {
+            lifecycle_test_hooks::install_legacy_auth_pause(reached_tx, resume_rx)
+        }
+        _ => lifecycle_test_hooks::install_registration_pause(reached_tx, resume_rx),
+    }
+    let (registered_tx, registered_rx) = mpsc::channel();
+    lifecycle_test_hooks::observe_next_auth_registration(registered_tx);
+    peer.start_auth(&info, path);
+    reached_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("proof already verified under gate");
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let rotating = owner.clone();
+    let refresh = std::thread::spawn(move || {
+        let result = rotating.rotate_share_keys();
+        refresh_tx.send(result.is_ok()).ok();
+        result
+    });
+    let premature = refresh_rx.recv_timeout(Duration::from_millis(200));
+    resume_tx.send(()).expect("release verified proof");
+    let observed = registered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("actual auth commit observed");
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "Refresh crossed the verified proof snapshot guard"
+    );
+    let expected_registration = !matches!(path, AuthPath::CompactEnroll);
+    assert!(
+        observed == (expected_registration, true),
+        "verified proof registered under a mismatched epoch or enrollment registered a session"
+    );
+    assert!(
+        refresh_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Refresh completion"),
+        "Refresh failed"
+    );
+    let next = refresh
+        .join()
+        .expect("Refresh thread")
+        .unwrap_or_else(|_| panic!("Refresh result"));
+    peer.assert_host_closed();
+    let counts = owner.sharing_status().expect("revoked reservations");
+    assert!(
+        counts.remote_clients == 0 && counts.pending_connections == 0,
+        "old verified proof retained a reservation"
+    );
+    let status = owner.status(local.device_id).expect("occupancy");
+    assert!(
+        status.client_count == 1 && status.control.holder.is_none(),
+        "old verified proof retained attachment/control"
+    );
+    assert!(
+        RemoteClient::connect_compact(
+            RemoteEndpoint::from_socket_addr(next.host.address).canonical(),
+            &info.compact,
+            Duration::from_secs(3)
+        )
+        .is_err(),
+        "old compact key survived Refresh"
+    );
+    let secret = match path {
+        AuthPath::LongAi => &next.ai,
+        _ => &next.human,
+    };
+    let fresh = RemoteClient::connect(&next.host, secret, None, Duration::from_secs(3))
+        .expect("fresh Long");
+    let expected_role = match path {
+        AuthPath::LongAi => serial_nexus_protocol::PairingRole::Ai,
+        _ => serial_nexus_protocol::PairingRole::Human,
+    };
+    assert!(fresh.role() == expected_role, "fresh Long role changed");
+    fresh.list_devices().expect("fresh Long request");
+    let compact = remote(&next);
+    compact.list_devices().expect("fresh compact request");
+    owner.stop_sharing().expect("stop");
+}
+
 #[test]
 fn refresh_cannot_pass_claimed_but_still_live_occupancy() {
     claimed_occupancy_race(false);
@@ -319,6 +554,74 @@ fn refresh_cannot_pass_connection_close_before_the_slot_is_decremented() {
     drop(after);
 }
 
+#[test]
+fn refresh_cannot_pass_pending_close_before_the_slot_is_decremented() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, info) = started();
+    let pending = std::net::TcpStream::connect(info.host.address).expect("pending TCP");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .expect("pending admitted")
+            .pending_connections
+            == 1
+    });
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_connection_close_pause(reached_tx, resume_rx);
+    drop(pending);
+    reached_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("pending close before decrement");
+    let counts = owner
+        .sharing_status()
+        .expect("counted old pending reservation");
+    assert!(
+        counts.pending_connections == 1 && counts.remote_clients == 0,
+        "closing pending reservation was decremented before barrier"
+    );
+    let (done_tx, done_rx) = mpsc::channel();
+    let rotating = owner.clone();
+    let refresh = std::thread::spawn(move || {
+        let result = rotating.rotate_share_keys();
+        done_tx.send(result.is_ok()).ok();
+        result
+    });
+    let premature = done_rx.recv_timeout(Duration::from_millis(200));
+    resume_tx.send(()).expect("release pending decrement");
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "Refresh passed pending close with connections lock retained"
+    );
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Refresh completion"),
+        "Refresh failed"
+    );
+    let next = refresh
+        .join()
+        .expect("Refresh thread")
+        .unwrap_or_else(|_| panic!("Refresh result"));
+    let counts = owner.sharing_status().expect("old reservation released");
+    assert!(
+        counts.pending_connections == 0 && counts.remote_clients == 0,
+        "Refresh returned before pending decrement"
+    );
+    let fresh = remote(&next);
+    fresh
+        .list_devices()
+        .expect("new pairing usable after serialized decrement");
+    let counts = owner
+        .sharing_status()
+        .expect("fresh authenticated reservation");
+    assert!(
+        counts.pending_connections == 0 && counts.remote_clients == 1,
+        "new pairing reservation incorrect"
+    );
+    owner.stop_sharing().expect("stop");
+}
+
 /// Finite lock-order campaign at the real listener: every round pins compact
 /// authentication inside its gated commit, then queues Write, device emit,
 /// request churn and a writer transaction together before releasing the proof.
@@ -350,11 +653,10 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
         let (auth_tx, auth_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         lifecycle_test_hooks::install_registration_pause(auth_tx, resume_rx);
-        let endpoint = RemoteEndpoint::from_socket_addr(info.host.address).canonical();
-        let key = info.compact.clone();
-        let auth = std::thread::spawn(move || {
-            RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(5))
-        });
+        let mut authenticating = LifecyclePeer::connect(&info);
+        let (registered_tx, registered_rx) = mpsc::channel();
+        lifecycle_test_hooks::observe_next_auth_registration(registered_tx);
+        authenticating.start_auth(&info, AuthPath::CompactHuman);
         auth_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("compact auth holds read gate");
@@ -434,12 +736,14 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
                 .expect("writer transaction thread")
                 .expect("writer transaction")
         });
-        if let Ok(stale) = auth.join().expect("compact auth thread") {
-            assert!(
-                stale.open(&device.path, None, false).is_err(),
-                "racing authentication retained authority"
-            );
-        }
+        assert!(
+            registered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("racing auth commit")
+                == (true, true),
+            "racing auth committed under a mismatched epoch"
+        );
+        authenticating.assert_host_closed();
         let status = owner
             .status(local.device_id)
             .expect("post-writer occupancy");
@@ -672,10 +976,22 @@ fn pending_post_decrement_cleanup_cannot_subtract_a_fresh_reservation() {
         } else {
             owner.rotate_share_keys().expect("Refresh")
         };
-        let fresh = remote(&next);
+        // Keep the replacement reservation PENDING: an erroneous late second
+        // pending decrement would otherwise saturate at zero and be invisible
+        // once the replacement has already authenticated.
+        let fresh_pending =
+            std::net::TcpStream::connect(next.host.address).expect("fresh pending TCP");
+        wait_until(Duration::from_secs(2), || {
+            owner
+                .sharing_status()
+                .expect("fresh pending slot")
+                .pending_connections
+                == 1
+        });
+        let snapshot = owner.sharing_status().expect("fresh pending counts");
         assert!(
-            owner.sharing_status().expect("fresh slot").remote_clients == 1,
-            "fresh reservation missing"
+            snapshot.pending_connections == 1 && snapshot.remote_clients == 0,
+            "fresh pending reservation missing"
         );
         let (done_tx, done_rx) = mpsc::channel();
         let (done_resume_tx, done_resume_rx) = mpsc::channel();
@@ -686,17 +1002,29 @@ fn pending_post_decrement_cleanup_cannot_subtract_a_fresh_reservation() {
         done_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("old pending cleanup actually completed");
-        fresh
-            .list_devices()
-            .expect("fresh request after pending cleanup");
         let snapshot = owner.sharing_status().expect("fresh counts");
         assert!(
-            snapshot.pending_connections == 0 && snapshot.remote_clients == 1,
-            "late pending cleanup subtracted fresh slot"
+            snapshot.pending_connections == 1 && snapshot.remote_clients == 0,
+            "late pending cleanup subtracted fresh pending slot"
         );
         done_resume_tx
             .send(())
             .expect("release completed pending thread");
+        drop(fresh_pending);
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .expect("pending released")
+                .pending_connections
+                == 0
+        });
+        let fresh = remote(&next);
+        fresh.list_devices().expect("fresh authenticated request");
+        let snapshot = owner.sharing_status().expect("authenticated counts");
+        assert!(
+            snapshot.pending_connections == 0 && snapshot.remote_clients == 1,
+            "fresh authenticated reservation missing"
+        );
         owner.stop_sharing().expect("stop");
     }
 }
@@ -817,64 +1145,12 @@ fn a_late_connection_close_after_refresh_does_not_leak_or_detach_the_new_session
 
 #[test]
 fn refresh_waits_for_a_proof_paused_before_registration_then_revokes_it() {
-    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
-    let (_core, owner, _device, info) = started();
-    let (reached_tx, reached_rx) = mpsc::channel();
-    let (resume_tx, resume_rx) = mpsc::channel();
-    lifecycle_test_hooks::install_registration_pause(reached_tx, resume_rx);
-    let endpoint = RemoteEndpoint::from_socket_addr(info.host.address).canonical();
-    let key = info.compact.clone();
-    let connector = std::thread::spawn(move || {
-        RemoteClient::connect_compact(endpoint, &key, Duration::from_secs(5))
-    });
-    reached_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("registration pause reached");
-    let (refresh_tx, refresh_rx) = mpsc::channel();
-    let rotated = std::thread::scope(|scope| {
-        let refresh = scope.spawn(|| {
-            let result = owner.rotate_share_keys();
-            let _ = refresh_tx.send(result.is_ok());
-            result
-        });
-        assert!(
-            refresh_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "Refresh must wait for a paused proof that still holds the gate"
-        );
-        resume_tx.send(()).expect("resume registration");
-        let connected = connector.join().expect("connector");
-        let next = refresh.join().expect("refresh thread").expect("refresh");
-        if let Ok(client) = connected {
-            assert!(
-                matches!(
-                    client.list_devices(),
-                    Err(serial_nexus_client::ClientError::Disconnected(_))
-                ),
-                "pre-Refresh compact transport did not disconnect"
-            );
-        }
-        next
-    });
-    wait_until(Duration::from_secs(5), || {
-        owner.sharing_status().expect("status").remote_clients == 0
-    });
-    assert!(
-        RemoteClient::connect_compact(
-            RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
-            &info.compact,
-            Duration::from_secs(5)
-        )
-        .is_err(),
-        "the pre-Refresh proof's key is dead"
-    );
-    let fresh = RemoteClient::connect_compact(
-        RemoteEndpoint::from_socket_addr(rotated.host.address).canonical(),
-        &rotated.compact,
-        Duration::from_secs(5),
-    )
-    .expect("the new key works");
-    drop(fresh);
-    owner.stop_sharing().expect("stop");
+    postverified_refresh_race(AuthPath::CompactHuman);
+}
+
+#[test]
+fn refresh_revokes_verified_compact_enrollment_without_device_registration() {
+    postverified_refresh_race(AuthPath::CompactEnroll);
 }
 
 #[test]
@@ -949,6 +1225,125 @@ fn a_local_write_and_refresh_do_not_deadlock() {
         "local write or teardown event missing"
     );
     owner.rotate_share_keys().expect("gate remains reusable");
+    owner.stop_sharing().expect("stop");
+}
+
+#[test]
+fn a_local_write_contends_with_forced_detach_and_emits_only_after_the_gate_releases() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (core, owner, mut device, info) = started();
+    let local = connect(&core.socket, ClientInfo::human("forced-detach-writer"));
+    let opened = local
+        .open(&device.path, None, false)
+        .expect("local attachment");
+    let ai = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3)).expect("AI");
+    ai.open(&device.path, None, true).expect("AI control");
+    let events = local.subscribe();
+    let (forced_tx, forced_rx) = mpsc::channel();
+    let (detach_tx, detach_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_forced_detach_pause(forced_tx, detach_rx);
+    let (emit_tx, emit_rx) = mpsc::channel();
+    let (finish_emit_tx, finish_emit_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_client_left_emit_pause(opened.device_id, emit_tx, finish_emit_rx);
+    let rotating = owner.clone();
+    let refresh = std::thread::spawn(move || rotating.rotate_share_keys());
+    forced_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("forced transaction holds engine locks");
+    let (entry_tx, entry_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_local_write_entry_observer(entry_tx);
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let result = local.write_bytes(opened.device_id, b"local-through-gate", None);
+        done_tx.send(result.is_ok()).ok();
+        (local, result)
+    });
+    entry_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("local write actually entered shared path");
+    let prematurely_written = done_rx.recv_timeout(Duration::from_millis(200));
+    let premature_events: Vec<_> = events.try_iter().collect();
+    detach_tx.send(()).expect("release forced claim-and-detach");
+    let unlocked = emit_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("post-gate cleanup emit");
+    let write_done = done_rx.recv_timeout(Duration::from_secs(3));
+    finish_emit_tx
+        .send(())
+        .expect("finish post-gate cleanup events");
+    assert!(
+        matches!(prematurely_written, Err(mpsc::RecvTimeoutError::Timeout)),
+        "local write did not contend with forced engine locks"
+    );
+    assert!(
+        premature_events
+            .iter()
+            .all(|event| event.device_id() != Some(opened.device_id)),
+        "forced teardown or local write emitted while gate and locks were held"
+    );
+    assert!(unlocked, "forced cleanup attempted emission under the gate");
+    assert!(
+        matches!(write_done, Ok(true)),
+        "local write deadlocked with forced teardown"
+    );
+    let (local, written) = writer.join().expect("local writer");
+    let written = written.expect("local write result");
+    assert!(
+        written.bytes_written == 18 && !written.timed_out,
+        "local write result changed"
+    );
+    assert!(
+        device.read_available(Duration::from_millis(150)) == b"local-through-gate",
+        "local serial bytes changed during forced teardown"
+    );
+    assert!(
+        refresh.join().expect("Refresh thread").is_ok(),
+        "forced Refresh failed"
+    );
+    let status = local
+        .status(opened.device_id)
+        .expect("post-teardown occupancy");
+    assert!(
+        status.client_count == 2 && status.control.holder.is_none(),
+        "forced teardown retained AI occupancy or control"
+    );
+    let mut writes = 0;
+    let mut left = 0;
+    let mut released = 0;
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < until {
+        if let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+            match event {
+                serial_nexus_protocol::Event::ClientLeft { device_id, .. }
+                    if device_id == opened.device_id =>
+                {
+                    left += 1
+                }
+                serial_nexus_protocol::Event::ControlReleased { device_id, .. }
+                    if device_id == opened.device_id =>
+                {
+                    released += 1
+                }
+                event
+                    if event.device_id() == Some(opened.device_id)
+                        && event.bytes().is_some_and(|bytes| {
+                            bytes.is_ok_and(|bytes| bytes == b"local-through-gate")
+                        }) =>
+                {
+                    writes += 1
+                }
+                _ => {}
+            }
+        } else if writes != 0 && left != 0 && released != 0 {
+            // Observe a quiet interval after completion as well, so duplicate
+            // events already queued behind the first three cannot be hidden.
+            break;
+        }
+    }
+    assert!(
+        writes == 1 && left == 1 && released == 1,
+        "expected exact local-write and forced-detach events"
+    );
     owner.stop_sharing().expect("stop");
 }
 
@@ -1180,74 +1575,8 @@ fn refresh_material_generation_failure_preserves_listener_keys_control_and_coold
 
 #[test]
 fn both_legacy_roles_verified_before_refresh_are_revoked_not_registered_under_new_keys() {
-    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
-    let (_core, owner, device, mut info) = started();
-    let local = owner.open(&device.path, None, false).expect("local device");
-    for role in [
-        serial_nexus_protocol::PairingRole::Human,
-        serial_nexus_protocol::PairingRole::Ai,
-    ] {
-        let secret = match role {
-            serial_nexus_protocol::PairingRole::Human => info.human.clone(),
-            serial_nexus_protocol::PairingRole::Ai => info.ai.clone(),
-        };
-        let host = info.host.clone();
-        let (reached_tx, reached_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        lifecycle_test_hooks::install_legacy_auth_pause(reached_tx, resume_rx);
-        let connecting = std::thread::spawn(move || {
-            RemoteClient::connect(&host, &secret, None, Duration::from_secs(5))
-        });
-        reached_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("legacy credential already verified");
-        let (rotated_tx, rotated_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                rotated_tx.send(owner.rotate_share_keys()).ok();
-            });
-            let premature = rotated_rx.recv_timeout(Duration::from_millis(200));
-            resume_tx.send(()).expect("resume snapshot commit");
-            assert!(
-                matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
-                "Refresh crossed the verification snapshot gate"
-            );
-            info = rotated_rx
-                .recv_timeout(Duration::from_secs(3))
-                .expect("Refresh finished")
-                .expect("Refresh");
-        });
-        if let Ok(stale) = connecting.join().expect("old Long thread") {
-            assert!(
-                stale.open(&device.path, None, true).is_err(),
-                "old Long acquired authority after Refresh"
-            );
-        }
-        assert!(
-            owner.sharing_status().expect("status").remote_clients == 0,
-            "old Long registration survived Refresh"
-        );
-        let status = owner.status(local.device_id).expect("local status");
-        assert!(
-            status.client_count == 1 && status.control.holder.is_none(),
-            "stale legacy client attached or claimed control"
-        );
-        let fresh = match role {
-            serial_nexus_protocol::PairingRole::Human => &info.human,
-            serial_nexus_protocol::PairingRole::Ai => &info.ai,
-        };
-        let next = RemoteClient::connect(&info.host, fresh, None, Duration::from_secs(3))
-            .expect("new Long credential");
-        assert!(
-            next.role() == role,
-            "new Long authenticated with incorrect role"
-        );
-        drop(next);
-        wait_until(Duration::from_secs(3), || {
-            owner.sharing_status().expect("status").remote_clients == 0
-        });
-    }
-    owner.stop_sharing().expect("stop");
+    postverified_refresh_race(AuthPath::LongHuman);
+    postverified_refresh_race(AuthPath::LongAi);
 }
 
 #[test]
