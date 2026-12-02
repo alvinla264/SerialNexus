@@ -473,10 +473,10 @@ fn the_compact_certificate_verifier_is_not_exported_to_core_callers() {
             .and_then(|metadata| metadata.modified())
             .ok()
     });
-    let library = libraries.last().expect("compiled client library");
+    assert!(!libraries.is_empty(), "compiled client library");
     let dir = TempDir::new().expect("compiler tempdir");
     let source = dir.path().join("verifier_boundary.rs");
-    let compile = |code: &str| {
+    let compile = |library: &std::path::Path, code: &str| {
         std::fs::write(&source, code).expect("compiler input");
         std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .arg("--edition=2021")
@@ -492,22 +492,34 @@ fn the_compact_certificate_verifier_is_not_exported_to_core_callers() {
             .output()
             .expect("compiler process")
     };
+    // A shared target directory can hold artifacts from another toolchain or
+    // feature set; only a library the same compiler can use proves anything.
+    let public = "pub use serial_nexus_client::{RemoteClient, RemoteEndpoint};";
+    let mut usable = false;
+    for library in libraries.iter().rev() {
+        if !compile(library, public).status.success() {
+            continue;
+        }
+        usable = true;
+        let private = compile(
+            library,
+            "pub use serial_nexus_client::remote::AcceptAnyCert;",
+        );
+        assert!(
+            !private.status.success() && String::from_utf8_lossy(&private.stderr).contains("E0603"),
+            "compact verifier was reachable through the private client module"
+        );
+        let unexported = compile(library, "pub use serial_nexus_client::AcceptAnyCert;");
+        assert!(
+            !unexported.status.success()
+                && String::from_utf8_lossy(&unexported.stderr).contains("E0432"),
+            "compact verifier was exported from the client crate"
+        );
+        break;
+    }
     assert!(
-        compile("pub use serial_nexus_client::{RemoteClient, RemoteEndpoint};")
-            .status
-            .success(),
-        "public API compile control failed"
-    );
-    let private = compile("pub use serial_nexus_client::remote::AcceptAnyCert;");
-    assert!(
-        !private.status.success() && String::from_utf8_lossy(&private.stderr).contains("E0603"),
-        "compact verifier was reachable through the private client module"
-    );
-    let unexported = compile("pub use serial_nexus_client::AcceptAnyCert;");
-    assert!(
-        !unexported.status.success()
-            && String::from_utf8_lossy(&unexported.stderr).contains("E0432"),
-        "compact verifier was exported from the client crate"
+        usable,
+        "public API compile control failed for every artifact"
     );
 }
 
