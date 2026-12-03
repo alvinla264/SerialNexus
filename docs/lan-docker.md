@@ -241,8 +241,11 @@ the refresh procedure next to them:
   libraries match.
 
 The image contains only the workspace's own build output: the core, the
-terminal, the MCP server and the gate binary. Building inside the image means a
-stale or locally built binary cannot be tested by accident.
+terminal, the MCP server, the gate binary and the separately named
+`serial-nexus-core-replay-fixture` (the nondefault `test-hooks` build used only
+for the pinned-nonce replay/no-exporter control). Ordinary gate binaries are
+featureless. Building inside the image means a stale or locally built binary
+cannot be tested by accident.
 
 ## Harness tests
 

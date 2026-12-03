@@ -162,8 +162,6 @@ fn activate_share_button(tui: &mut TuiSession, needle: &str) {
     }
 }
 
-/// Open the Share page from the sidebar and press its explicit Start button.
-/// A dirty draft asks for one more confirmation, which this helper accepts.
 /// Assert one *current emulator frame*, not fragments from different redraws.
 /// The emulator updates per read chunk, so a resize or a text match can catch a
 /// half-drawn frame: poll until one single settled frame satisfies everything.

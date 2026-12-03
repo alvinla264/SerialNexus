@@ -655,17 +655,22 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             // Compact cooldown: five failed proofs pause only new compact
             // pairing; the rotated long and compact sessions above keep working.
             let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
-            let mut last = String::new();
             let mut pause_origin = Instant::now();
             for attempt in 0..5 {
-                if attempt == 4 { pause_origin = Instant::now(); }
-                last = match RemoteClient::connect_compact(second_endpoint, &wrong, STEP) {
-                    Ok(_) => return Err("a wrong compact key was accepted".to_string()),
-                    Err(error) => error.to_string(),
-                };
-            }
-            if !last.contains("paused") {
-                return Err(format!("five failures did not pause: {last}"));
+                let outcome = RemoteClient::connect_compact(second_endpoint, &wrong, STEP);
+                if attempt == 4 {
+                    pause_origin = Instant::now();
+                    // The fifth completed proof must be the one that pauses.
+                    if !matches!(&outcome, Err(ClientError::Authentication(message))
+                        if message.starts_with("compact pairing is paused"))
+                    {
+                        return Err("the fifth failed proof did not pause".to_string());
+                    }
+                } else {
+                    // Each earlier attempt must be a completed refusal, not a
+                    // timeout or transport error that merely looks like one.
+                    require_compact_refusal(outcome)?;
+                }
             }
             let paused = match RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
             {

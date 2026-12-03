@@ -1147,15 +1147,6 @@ pub const COMPACT_WARNING_LINES: [&str; 3] = [
     "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
 ];
 
-/// The Share page's key text, before wrapping. Bounded and secret-bearing:
-/// only the owner's Share page draws it; the shared warning constant above is
-/// not secret.
-///
-/// The compact view shows one sharing key and its combined-access warning; the
-/// Long view shows two labelled, distinct role keys. The advanced view shows
-/// the separate host certificate, fingerprint and credentials an older
-/// terminal needs. None of it is ever written anywhere.
-///
 /// Warning, blank, key label and key: the non-scrolling compact disclosure.
 pub fn compact_disclosure_lines(pairing: &serial_nexus_protocol::ShareSessionInfo) -> Vec<String> {
     let mut lines: Vec<String> = COMPACT_WARNING_LINES
@@ -1229,6 +1220,14 @@ pub fn show_key_required_rows(label: &str, key: &str, columns: usize) -> usize {
         .sum()
 }
 
+/// The Share page's key text, before wrapping. Bounded and secret-bearing:
+/// only the owner's Share page draws it; the shared warning constant above is
+/// not secret.
+///
+/// The compact view shows one sharing key and its combined-access warning; the
+/// Long view shows two labelled, distinct role keys. The advanced view shows
+/// the separate host certificate, fingerprint and credentials an older
+/// terminal needs. None of it is ever written anywhere.
 fn pairing_lines(state: &AppState) -> Vec<String> {
     let Some(pairing) = &state.sharing.pairing else {
         return Vec::new();
