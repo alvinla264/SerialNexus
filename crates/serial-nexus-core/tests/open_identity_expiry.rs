@@ -156,14 +156,14 @@ fn a_change_seen_only_by_serial_preparation_still_expires_the_checked_entry() {
     };
     std::fs::remove_file(&link).expect("restore link count");
     assert!(
-        reopened.open(&fixture.path(), None, false).is_err(),
+        reopened.open(fixture.path(), None, false).is_err(),
         "a preparation-time change did not expire the checked entry"
     );
     owner
         .check_shared_devices(vec![fixture.path()])
         .expect("explicit owner recheck");
     assert!(
-        reopened.open(&fixture.path(), None, false).is_ok(),
+        reopened.open(fixture.path(), None, false).is_ok(),
         "owner recheck did not restore access"
     );
     owner.stop_sharing().expect("stop");
