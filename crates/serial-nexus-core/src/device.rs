@@ -764,10 +764,7 @@ pub fn open_serial_checked(
     let current = DeviceIdentity::capture(path)?;
     if let Some(expected) = expected {
         if current != *expected || !current.still_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{path} changed since it was checked; check it again"),
-            ));
+            return Err(identity_changed_error(path));
         }
     }
     let raw = nix::fcntl::open(
@@ -792,10 +789,7 @@ pub fn open_serial_checked(
     }
     if let Some(expected) = expected {
         if current.canonical != expected.canonical || current != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{path} changed since it was checked; check it again"),
-            ));
+            return Err(identity_changed_error(path));
         }
     }
     // The node was opened and validated, but preparation has not yet made
@@ -881,6 +875,34 @@ pub struct QuiescentIo {
 
 #[cfg(feature = "test-hooks")]
 static ACTIVATION_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+/// The preparation-time identity mismatch, distinguishable from an ordinary
+/// open error so the caller can expire the checked entry.
+#[derive(Debug)]
+pub struct IdentityChanged;
+
+impl std::fmt::Display for IdentityChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("device identity changed since it was checked")
+    }
+}
+
+impl std::error::Error for IdentityChanged {}
+
+/// Build the typed identity mismatch error.
+pub fn identity_changed_error(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{path} changed since it was checked; check it again"),
+    )
+}
+
+/// True when a preparation error means the checked identity no longer matches.
+pub fn is_identity_change(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidInput
+        && (error.to_string().contains("changed since it was checked")
+            || error.to_string().contains("changed while it was opened"))
+}
+
 #[cfg(feature = "test-hooks")]
 static PREPARE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 

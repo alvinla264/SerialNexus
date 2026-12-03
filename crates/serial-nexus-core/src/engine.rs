@@ -1445,14 +1445,28 @@ impl Engine {
         }
         // PRE-GATE PREPARATION: open the port and create quiescent workers that
         // perform no serial I/O until the commit activates them.
-        let opened = device::open_serial_checked(&port, baud, expected).map_err(|error| {
-            let code = match error.kind() {
-                std::io::ErrorKind::NotFound => ErrorCode::NotFound,
-                std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-                _ => ErrorCode::DeviceFailed,
-            };
-            ErrorBody::new(code, format!("could not open {port}: {error}"))
-        })?;
+        let opened = match device::open_serial_checked(&port, baud, expected) {
+            Ok(opened) => opened,
+            Err(error) => {
+                if device::is_identity_change(&error) {
+                    if let Some(session) = session.as_ref() {
+                        // The preparation was the first observer of the change:
+                        // expire the checked entry under the gate only while the
+                        // session, epoch and checked token are still current.
+                        let gate = self.share_gate.read().expect("share gate");
+                        if self.remote_session_ok(client_id, session) {
+                            let _ =
+                                self.check_open_observation_under_gate(session, expected, false);
+                        }
+                        drop(gate);
+                        self.flush_pending_events();
+                        self.flush_pending_cleanup();
+                    }
+                    return Err(Self::open_error(port.as_str(), &error));
+                }
+                return Err(Self::open_error(port.as_str(), &error));
+            }
+        };
         let identity = opened.identity.clone();
         let read_port = opened.port;
         let write_port = read_port.try_clone().map_err(|error| {
@@ -4107,6 +4121,16 @@ impl Engine {
             return false;
         }
         true
+    }
+
+    /// The error an Open reports for a failed preparation.
+    fn open_error(port: &str, error: &std::io::Error) -> ErrorBody {
+        let code = match error.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+            _ => ErrorCode::DeviceFailed,
+        };
+        ErrorBody::new(code, format!("could not open {port}: {error}"))
     }
 
     fn remote_denied() -> ErrorBody {

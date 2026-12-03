@@ -2440,7 +2440,13 @@ fn an_unscheduled_cleanup_is_reported_on_the_operator_diagnostic_stream() {
         .expect("diagnostic worker process");
     assert!(
         output.status.success(),
-        "the diagnostic worker did not complete"
+        "the diagnostic worker did not complete: {}",
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| !line.contains("?VERBOSE"))
+            .take(20)
+            .collect::<Vec<_>>()
+            .join(" | ")
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

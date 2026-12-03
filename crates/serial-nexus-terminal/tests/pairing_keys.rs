@@ -1164,6 +1164,11 @@ fn full_session_output_worker() {
     tui.send(KEY_TAB);
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
     // The populated editable form is its own rendered frame, before submit.
+    // Wait for the child to draw the masked key: a snapshot taken right after
+    // the write can still be the empty form.
+    tui.wait_until("populated Connect key field", |text| {
+        text.contains("Connect · Human session with sharing key") && text.matches('•').count() >= 8
+    });
     let connect_edit_screen = tui.text();
     tui.send(KEY_ENTER);
     tui.wait_for_text("connected to");
@@ -1185,6 +1190,9 @@ fn full_session_output_worker() {
     tui.send_text(&port.to_string());
     tui.send(KEY_TAB);
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    tui.wait_until("populated MCP pairing key field", |text| {
+        text.contains("Configure MCP pairing") && text.matches('•').count() >= 8
+    });
     let mcp_edit_screen = tui.text();
     tui.send(KEY_ENTER);
     tui.wait_for_text("Save this MCP/AI pairing");

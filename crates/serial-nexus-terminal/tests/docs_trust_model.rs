@@ -120,9 +120,14 @@ fn wording_violations(text: &str) -> Vec<String> {
         }
         let trimmed = paragraph.trim_start();
         if trimmed.starts_with('#') {
+            // Only the ATX heading line grants scope; its body paragraph does
+            // not, even when no blank line separates them.
             let level = trimmed.chars().take_while(|ch| *ch == '#').count();
             headings.retain(|(parent, _)| *parent < level);
-            headings.push((level, normalized(trimmed)));
+            headings.push((
+                level,
+                normalized(trimmed.lines().next().unwrap_or_default()),
+            ));
         }
         let paragraph = normalized(paragraph);
         // Walk from the deepest heading up: the nearest heading that names a
@@ -292,6 +297,7 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "Every connection must verify the host certificate with or without a Long key.",
         "The compact sharing key opens a Human session exclusively; AI enrollment requires a different secret.",
         "The compact sharing key is strictly for Human sessions.",
+        "## Pairing\n\nUse a Long key when you need independent host identity.\n\nEvery connection must verify the host certificate.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");

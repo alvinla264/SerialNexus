@@ -1139,21 +1139,23 @@ fn draw_settings(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
     Some((column, layout.rows.y + (row - first) as u16))
 }
 
-/// The Share page's key text, before wrapping. Bounded and secret-bearing:
-/// only the owner's Share page draws it.
-///
-/// The compact view shows one sharing key and its combined-access warning;
-/// the Long view shows two labelled, distinct role keys. The advanced view
-/// shows the separate host certificate, fingerprint and credentials an older
-/// terminal needs. None of it is ever written anywhere.
 /// The mandatory combined-access warning. Kept as one shared value for the
-/// Share panel and the selectable Show screen.
+/// Share panel and the selectable Show screen; it carries no secret.
 pub const COMPACT_WARNING_LINES: [&str; 3] = [
     "One sharing key: a Human client can connect, and an AI peer can enroll.",
     "Anyone who has it can do both and can pretend to be this host.",
     "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
 ];
 
+/// The Share page's key text, before wrapping. Bounded and secret-bearing:
+/// only the owner's Share page draws it; the shared warning constant above is
+/// not secret.
+///
+/// The compact view shows one sharing key and its combined-access warning; the
+/// Long view shows two labelled, distinct role keys. The advanced view shows
+/// the separate host certificate, fingerprint and credentials an older
+/// terminal needs. None of it is ever written anywhere.
+///
 /// Warning, blank, key label and key: the non-scrolling compact disclosure.
 pub fn compact_disclosure_lines(pairing: &serial_nexus_protocol::ShareSessionInfo) -> Vec<String> {
     let mut lines: Vec<String> = COMPACT_WARNING_LINES
