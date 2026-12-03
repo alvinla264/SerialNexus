@@ -1050,7 +1050,10 @@ fn the_terminal_pairing_form_saves_the_file_the_real_mcp_server_uses() {
     terminal.wait_for_text("Save this MCP/AI pairing");
     terminal.send(KEY_ESC);
     terminal.wait_for_text("focus: sidebar");
-    assert_eq!(std::fs::read(&peers_path).expect("read"), before);
+    assert!(
+        std::fs::read(&peers_path).expect("read") == before,
+        "Esc changed the peer file"
+    );
 
     // A distinct Ctrl+S action confirms the replacement.
     fill(&mut terminal);

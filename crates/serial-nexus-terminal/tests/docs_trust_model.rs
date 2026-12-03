@@ -50,6 +50,23 @@ fn long_scope(text: &str) -> bool {
         .any(|word| matches!(word, "long" | "legacy" | "snx1"))
 }
 
+/// A format only qualifies a claim when it governs it, not when it appears in
+/// a subordinate clause such as "even when long keys are optional".
+fn subordinate_scope_only(clause: &str, qualifier_at: usize) -> bool {
+    let before = &clause[..qualifier_at];
+    [
+        "even when",
+        "even if",
+        "although",
+        "though",
+        "whereas",
+        "unless",
+        "despite",
+    ]
+    .iter()
+    .any(|subordinator| before.contains(subordinator))
+}
+
 fn long_claim_scope(text: &str) -> bool {
     // A format must qualify the subject or introduce the governing path,
     // rather than merely occur somewhere in the same clause.
@@ -74,7 +91,10 @@ fn long_claim_scope(text: &str) -> bool {
         "for long pairing",
     ]
     .iter()
-    .any(|qualifier| text.contains(qualifier))
+    .any(|qualifier| {
+        text.find(qualifier)
+            .is_some_and(|at| !subordinate_scope_only(text, at))
+    })
 }
 
 /// Every occurrence is inventoried, including those in lists and code samples.
@@ -90,9 +110,19 @@ fn wording_violations(text: &str) -> Vec<String> {
             headings.push((level, normalized(trimmed)));
         }
         let paragraph = normalized(paragraph);
-        let long_section = headings
-            .iter()
-            .any(|(_, title)| long_scope(title) && !title.contains("compact"));
+        // Walk from the deepest heading up: the nearest heading that names a
+        // format decides. A "Compact default" child of "Long view" is Compact.
+        let mut long_section = false;
+        for (_, title) in headings.iter().rev() {
+            if title.contains("compact") {
+                long_section = false;
+                break;
+            }
+            if long_scope(title) {
+                long_section = true;
+                break;
+            }
+        }
         for term in TERMS {
             for (start, _) in paragraph.match_indices(term) {
                 let end = start + term.len();
@@ -176,6 +206,10 @@ fn wording_violations(text: &str) -> Vec<String> {
             "compact key is human-only",
             "compact key is ai-only",
             "compact keys are role-specific",
+            "human access only",
+            "grants human access only",
+            "different key is needed for ai",
+            "separate key for ai enrollment",
         ] {
             if paragraph.contains(forbidden) {
                 violations.push(forbidden.to_string());
@@ -212,6 +246,9 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "Long is optional and the pairing CA is required for both formats.",
         "Long is optional, the pairing CA is required.",
         "## Long keys\n\nThe pairing CA is required for both formats.",
+        "The default always requires the pairing CA even when long keys are optional.",
+        "## Long view\n\n### Compact default\n\nEvery connection must verify the host certificate.",
+        "The compact sharing key grants Human access only; a different key is needed for AI enrollment.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");

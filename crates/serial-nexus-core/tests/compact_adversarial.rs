@@ -2514,6 +2514,47 @@ fn every_compact_exit_preserves_live_occupancy_and_releases_its_reservation() {
     );
     drop(tls_failure);
     idle();
+    // Exactly one release per pending exit. Hold an unrelated pending peer so
+    // a second decrement cannot hide behind a saturated zero: it would take
+    // the survivor to zero and fail the wait below.
+    let mut unrelated = RawPeer::connect(info.bind).unwrap_or_else(|_| panic!("unrelated peer"));
+    unrelated
+        .send(&CompactHello::new(
+            [47; 16],
+            CompactRole::Human,
+            CompactPurpose::Session,
+            None,
+        ))
+        .expect("unrelated Hello");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 1)
+    });
+    let mut double_release = TcpStream::connect(info.bind).expect("second TLS failure peer");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 2)
+    });
+    assert!(
+        double_release.write_all(b"not a TLS record").is_ok(),
+        "second TLS failure stimulus failed"
+    );
+    drop(double_release);
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 1)
+    });
+    assert!(
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 1 && s.remote_clients == 1),
+        "a pending exit released another reservation"
+    );
+    drop(unrelated);
+    idle();
     // Challenge proves this is a compact reservation, not a TCP-limit failure.
     for (role, purpose) in [
         (CompactRole::Human, CompactPurpose::Session),

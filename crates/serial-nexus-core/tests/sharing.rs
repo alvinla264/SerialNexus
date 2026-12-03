@@ -103,7 +103,10 @@ fn sharing_is_off_until_the_owner_starts_it_and_secrets_go_only_to_them() {
         .expect("start sharing");
     assert!(!info.human.credential.is_empty());
     assert!(!info.ai.credential.is_empty());
-    assert_ne!(info.human.credential, info.ai.credential);
+    assert!(
+        info.human.credential != info.ai.credential,
+        "the two Long credentials must be distinct"
+    );
     assert_eq!(info.human.role, PairingRole::Human);
     assert_eq!(info.ai.role, PairingRole::Ai);
     assert!(info.host.host_cert_fingerprint_sha256.len() == 64);
@@ -419,7 +422,10 @@ fn losing_the_owner_connection_stops_the_listener_and_disconnects_remotes() {
         .start_sharing(ShareBind::new(info.bind.ip(), 0), vec![device.path.clone()])
         .expect("restart");
     assert_ne!(fresh.session_id, info.session_id);
-    assert_ne!(fresh.human.credential, info.human.credential);
+    assert!(
+        fresh.human.credential != info.human.credential,
+        "a fresh session reused the Long Human credential"
+    );
     assert!(RemoteClient::connect(&fresh.host, &info.human, None, Duration::from_secs(3)).is_err());
 }
 

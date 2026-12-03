@@ -485,6 +485,46 @@ pub mod lifecycle_test_hooks {
     static OPEN_LIMIT_REFUSAL: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Publication and activation order for one fresh Open. A worker that runs
+    /// before its device is published would be caught by a Published-after-
+    /// Activated sequence in these observations.
+    static COMMIT_ORDER: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
+
+    pub fn note_commit_order(device_id: u64, event: &'static str) {
+        COMMIT_ORDER
+            .lock()
+            .expect("commit order hook")
+            .push((device_id, event));
+    }
+
+    pub fn commit_order_for(device_id: u64) -> Vec<&'static str> {
+        COMMIT_ORDER
+            .lock()
+            .expect("commit order hook")
+            .iter()
+            .filter(|(id, _)| *id == device_id)
+            .map(|(_, event)| *event)
+            .collect()
+    }
+
+    pub fn clear_commit_order() {
+        COMMIT_ORDER.lock().expect("commit order hook").clear();
+    }
+
+    static CLEANUP_REPORT: Mutex<Option<Sender<String>>> = Mutex::new(None);
+
+    /// Observe the exact operator diagnostic for an unscheduled cleanup, so a
+    /// removed report is a test failure rather than a silent regression.
+    pub fn observe_cleanup_report(sender: Sender<String>) {
+        *CLEANUP_REPORT.lock().expect("cleanup report hook") = Some(sender);
+    }
+
+    pub(crate) fn report_cleanup_failure(note: &str) {
+        if let Some(sender) = CLEANUP_REPORT.lock().expect("cleanup report hook").take() {
+            let _ = sender.send(note.to_string());
+        }
+    }
+
     pub fn install_local_write_entry_observer(sender: Sender<()>) {
         *LOCAL_WRITE_ENTRY.lock().expect("write entry hook") = Some(sender);
     }
@@ -1674,11 +1714,15 @@ impl Engine {
         let device_id = device.id;
         let mut events = Vec::new();
         state.devices.insert(device_id, device);
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::note_commit_order(device_id, "published");
         // Attach before activation, so a reader event finds the device and the
         // client that may receive it.
         let device = state.devices.get_mut(&device_id).expect("just inserted");
         attach(device, client_id, kind, name, request_control, &mut events);
         // Activate both workers (a broadcast on one bounded(1) channel each).
+        #[cfg(feature = "test-hooks")]
+        lifecycle_test_hooks::note_commit_order(device_id, "activated");
         match quiescent.activate() {
             Ok(io) => {
                 if let Some(device) = state.devices.get_mut(&device_id) {
@@ -4487,9 +4531,12 @@ impl Engine {
             Err(error) => {
                 // Keep ownership in the queue and retry on the next post-gate
                 // flush rather than joining or silently dropping it.
-                eprintln!(
+                let note = format!(
                     "serial-nexus-core: could not schedule device cleanup ({error}); it remains queued"
                 );
+                #[cfg(feature = "test-hooks")]
+                lifecycle_test_hooks::report_cleanup_failure(&note);
+                eprintln!("{note}");
                 self.pending_cleanup
                     .lock()
                     .expect("pending cleanup")

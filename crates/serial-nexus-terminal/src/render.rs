@@ -1296,7 +1296,7 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     }
     lines.push(String::new());
     lines.push(
-        "Each key is a password: it is shown only here, is never saved or sent to a device, and stops working when sharing stops."
+        "Each key is a password: it is shown only here, is never written by the Share page or sent to a device, and stops working when sharing stops. The MCP pairing form separately saves only the Long AI credential, after its own Ctrl+S approval."
             .to_string(),
     );
     lines.push(

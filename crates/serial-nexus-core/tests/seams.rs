@@ -1976,6 +1976,7 @@ fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_fai
         .lock()
         .expect("healthy input")
         .extend(b"healthy activation\n");
+    serial_nexus_core::engine::lifecycle_test_hooks::clear_commit_order();
     let events = remote.subscribe();
     let opened = remote
         .open(&device.path, None, false)
@@ -2005,6 +2006,13 @@ fn commit_fresh_removes_the_device_and_joins_workers_after_either_activation_fai
     assert!(
         output,
         "healthy activated reader event was lost before publication"
+    );
+    // Activation must follow publication inside the commit: a worker that ran
+    // before its device was inserted would show Activated before Published.
+    let order = serial_nexus_core::engine::lifecycle_test_hooks::commit_order_for(opened.device_id);
+    assert!(
+        order == ["published", "activated"],
+        "activation did not follow publication: {order:?}"
     );
     assert!(
         state.written.lock().expect("healthy sink").as_slice() == b"healthy writer",
@@ -2048,6 +2056,8 @@ fn cleanup_spawn_failure_does_not_join_a_blocked_writer_or_retain_the_revocation
     });
     let (fault_tx, fault_rx) = std::sync::mpsc::channel::<()>();
     lifecycle_test_hooks::fail_next_cleanup_spawn(fault_tx);
+    let (report_tx, report_rx) = std::sync::mpsc::channel::<String>();
+    lifecycle_test_hooks::observe_cleanup_report(report_tx);
     // Hold the remote's ordinary teardown after its socket reservation is
     // released and before it can claim the engine record. The forced
     // transaction must own the last detach, so the fault arm is deterministic
@@ -2065,6 +2075,12 @@ fn cleanup_spawn_failure_does_not_join_a_blocked_writer_or_retain_the_revocation
         (owner, result)
     });
     let decremented = decremented_rx.recv_timeout(Duration::from_secs(3));
+    let report = report_rx.recv_timeout(Duration::from_secs(3));
+    assert!(
+        report.is_ok_and(|note| note.contains("could not schedule device cleanup")
+            && note.contains("remains queued")),
+        "the production cleanup diagnostic was not reported"
+    );
     let fault = fault_rx.recv_timeout(Duration::from_secs(3));
     let done = done_rx.recv_timeout(Duration::from_secs(3));
     // Release the held handler only after the fault arm has been observed; its
@@ -2161,12 +2177,20 @@ fn remote_close_spawn_failure_retains_a_stalled_writer_without_stalling_the_repl
         .expect("queued write admitted");
     let (fault_tx, fault_rx) = std::sync::mpsc::channel();
     hooks::fail_next_cleanup_spawn(fault_tx);
+    let (report_tx, report_rx) = std::sync::mpsc::channel::<String>();
+    hooks::observe_cleanup_report(report_tx);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let closing = std::thread::spawn(move || {
         let result = remote.close(opened.device_id);
         done_tx.send(result.is_ok()).ok();
         (remote, result)
     });
+    let report = report_rx.recv_timeout(Duration::from_secs(3));
+    assert!(
+        report.is_ok_and(|note| note.contains("could not schedule device cleanup")
+            && note.contains("remains queued")),
+        "the production cleanup diagnostic was not reported for remote Close"
+    );
     let fault = fault_rx.recv_timeout(Duration::from_secs(3));
     let reply = done_rx.recv_timeout(Duration::from_secs(2));
     // Close stops the reader immediately; the executing writer must retain

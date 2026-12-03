@@ -332,8 +332,15 @@ fn a_rotated_session_makes_the_previous_key_fail_without_leaking_it() {
             vec![device.path.clone()],
         )
         .expect("sharing restarts");
-    assert_ne!(rotated.session_id, old.session_id);
-    assert_ne!(rotated.human.credential, old.human.credential);
+    // Boolean assertions: a credential must never reach an assertion formatter.
+    assert!(
+        rotated.session_id != old.session_id,
+        "restart reused the session id"
+    );
+    assert!(
+        rotated.human.credential != old.human.credential,
+        "restart reused the Long Human credential"
+    );
 
     terminal.open_connect();
     let port = rotated.host.address.port();
@@ -455,10 +462,16 @@ fn the_mcp_pairing_form_adds_replaces_and_preserves_entries_and_never_connects()
     let error = terminal.mcp_error();
     assert!(error.contains("replaces the existing entry"), "{error}");
     assert_no_secret_in(&error, &host.info);
-    assert_eq!(std::fs::read(&peers).expect("read"), before);
+    assert!(
+        std::fs::read(&peers).expect("read") == before,
+        "an unconfirmed replacement changed the peer file"
+    );
     terminal.app.handle_key(Key::Esc);
     assert!(terminal.app.state.mcp_pair.is_none(), "Esc leaves the form");
-    assert_eq!(std::fs::read(&peers).expect("read"), before);
+    assert!(
+        std::fs::read(&peers).expect("read") == before,
+        "Esc changed the peer file"
+    );
 
     // Confirming replaces the entry and keeps every other endpoint.
     let other_dir = TempDir::new().expect("other");
@@ -570,7 +583,10 @@ fn a_failed_mcp_save_reports_clearly_and_changes_nothing() {
     terminal.app.submit_mcp_pair();
     assert!(terminal.app.state.mcp_pair.is_some());
     terminal.app.handle_key(Key::Esc);
-    assert_eq!(std::fs::read(&kept).expect("read"), before);
+    assert!(
+        std::fs::read(&kept).expect("read") == before,
+        "an unrelated peer file changed"
+    );
     assert!(!peers.exists(), "the unrelated path was never touched");
     terminal.app.shutdown();
 }

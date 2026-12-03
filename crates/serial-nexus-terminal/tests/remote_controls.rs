@@ -139,7 +139,10 @@ fn reopening_connect_keeps_the_in_progress_pairing_form() {
     assert_eq!(form.key, "snx1.human.pinned-key");
     assert_eq!(form.ca, "pinned-ca");
     assert_eq!(form.fingerprint, "pinned-fingerprint");
-    assert_eq!(form.credential, "in-progress-secret");
+    assert!(
+        form.credential == "in-progress-secret",
+        "the form lost its in-progress text"
+    );
     assert!(
         form.error.is_none(),
         "reopened form must not show a stale error"
