@@ -156,15 +156,28 @@ pub fn run(listener: &Listener, key: &CompactKey, secret: &PairingSecret) -> Res
             "long display name",
             changed(&hello_json, "name", json!("a".repeat(65))),
         ),
-        (
-            "control in display name",
-            changed(&hello_json, "name", json!("x\x1by")),
-        ),
         ("negative version", changed(&hello_json, "v", json!(-1))),
         ("fractional version", changed(&hello_json, "v", json!(2.5))),
     ] {
         reject_first(listener, body.to_string().as_bytes())
             .map_err(|error| format!("{label}: {error}"))?;
+    }
+    // A bounded name with control bytes is display-only: it is sanitised and
+    // stored, never used to refuse an otherwise valid pairing, so the host
+    // answers with a Challenge instead of closing.
+    {
+        let mut peer = listener.connect()?;
+        let body = changed(&hello_json, "name", json!("x\x1by")).to_string();
+        wire::frame(body.as_bytes(), &mut peer)
+            .map_err(|error| format!("control in display name: {error}"))?;
+        match wire::compact(&mut peer) {
+            Ok(serial_nexus_protocol::CompactFrame::Challenge(_)) => {}
+            other => {
+                return Err(format!(
+                    "control in display name was not admitted as display-only: {other:?}"
+                ))
+            }
+        }
     }
     for (label, body) in [
         ("malformed JSON", &b"{"[..]),
