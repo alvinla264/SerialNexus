@@ -1229,7 +1229,7 @@ fn run_connection(
                 .client
                 .as_ref()
                 .and_then(|client| client.name.as_deref())
-                .map(|name| name.chars().take(64).collect::<String>())
+                .map(serial_nexus_protocol::sanitized_display_name)
                 .or_else(|| Some("remote".to_string()));
             let Some((id, role)) = engine.authenticate_legacy(
                 session,
@@ -1392,7 +1392,7 @@ fn run_compact_exchange(
     let name = hello
         .name
         .as_deref()
-        .map(|name| name.chars().take(64).collect::<String>())
+        .map(serial_nexus_protocol::sanitized_display_name)
         .or_else(|| Some("remote".to_string()));
     #[cfg(feature = "test-hooks")]
     crate::engine::lifecycle_test_hooks::pause_before_compact_auth();

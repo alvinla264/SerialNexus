@@ -869,6 +869,12 @@ pub struct QuiescentIo {
     writer_activate: Option<Sender<()>>,
     stop: Arc<AtomicBool>,
     activated: bool,
+    /// Test-only: the device this prepared I/O will become. The activation
+    /// itself records that it ran, so a caller that activates before the
+    /// engine publishes the device is observable regardless of call-site
+    /// annotations.
+    #[cfg(feature = "test-hooks")]
+    device_id: u64,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -886,7 +892,10 @@ impl QuiescentIo {
     /// worker (the normal stop/write-channel closure path).
     pub fn activate(&mut self) -> io::Result<IoThreads> {
         #[cfg(feature = "test-hooks")]
-        ACTIVATION_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        {
+            ACTIVATION_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            crate::engine::lifecycle_test_hooks::note_commit_order(self.device_id, "activated");
+        }
         let reader = self
             .reader_activate
             .take()
@@ -1112,6 +1121,8 @@ pub fn spawn_io_quiescent(
         writer_activate: Some(writer_activate),
         stop,
         activated: false,
+        #[cfg(feature = "test-hooks")]
+        device_id,
     })
 }
 

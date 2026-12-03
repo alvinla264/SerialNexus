@@ -1721,8 +1721,6 @@ impl Engine {
         let device = state.devices.get_mut(&device_id).expect("just inserted");
         attach(device, client_id, kind, name, request_control, &mut events);
         // Activate both workers (a broadcast on one bounded(1) channel each).
-        #[cfg(feature = "test-hooks")]
-        lifecycle_test_hooks::note_commit_order(device_id, "activated");
         match quiescent.activate() {
             Ok(io) => {
                 if let Some(device) = state.devices.get_mut(&device_id) {

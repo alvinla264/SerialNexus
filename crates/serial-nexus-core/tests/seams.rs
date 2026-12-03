@@ -1389,6 +1389,72 @@ fn stalled_last_remote_detach_allows_refresh_and_stop_before_drain_finishes() {
 }
 
 #[test]
+fn owner_loss_revokes_before_the_stalled_last_remote_drain_finishes() {
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    state.incoming.lock().expect("incoming").clear();
+    state.block_writes.store(true, Ordering::SeqCst);
+    let factory = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory)))
+    })));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share");
+    let remote = RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3))
+        .expect("AI control holder");
+    let opened = remote
+        .open(&device.path, None, true)
+        .expect("remote-only control");
+    remote
+        .write_bytes(opened.device_id, b"executing", None)
+        .expect("admitted write");
+    wait_until(Duration::from_secs(3), || {
+        state.writes_started.load(Ordering::SeqCst) == 1
+    });
+    let (detached_tx, detached_rx) = std::sync::mpsc::channel();
+    let (drain_tx, drain_rx) = std::sync::mpsc::channel();
+    hooks::install_before_detach_finish_pause(detached_tx, drain_rx);
+    drop(remote);
+    detached_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("last remote detached before drain");
+    // Owner EOF, not an explicit ShareStop: the listener must close and the
+    // session must be revoked while the last attachment's drain is stalled.
+    drop(owner);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut refused = false;
+    while Instant::now() < deadline && !refused {
+        refused = std::net::TcpStream::connect_timeout(&info.bind, Duration::from_millis(200))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
+        if !refused {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let retained = state.live_ports.load(Ordering::SeqCst) != 0;
+    drain_tx.send(()).expect("allow stalled drain to finish");
+    state.block_writes.store(false, Ordering::SeqCst);
+    assert!(
+        refused,
+        "owner loss did not close the listener before the drain"
+    );
+    assert!(
+        retained,
+        "the stalled write had already finished; race not exercised"
+    );
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
+    install_serial_factory(None);
+    install_port_lister(None);
+}
+
+#[test]
 fn queued_ai_writes_are_revoked_while_local_attachment_keeps_writer_open() {
     let _guard = seam_lock().lock().expect("seam lock");
     let core = core();
@@ -2334,4 +2400,83 @@ fn discovery_revalidation_expires_without_any_event() {
     );
     install_serial_factory(None);
     install_port_lister(None);
+}
+
+#[test]
+fn an_unscheduled_cleanup_is_reported_on_the_operator_diagnostic_stream() {
+    let executable = std::env::current_exe().expect("test executable");
+    let output = std::process::Command::new(executable)
+        .args([
+            "--exact",
+            "cleanup_diagnostic_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("SER26_CLEANUP_DIAGNOSTIC_CHILD", "1")
+        .output()
+        .expect("diagnostic worker process");
+    assert!(
+        output.status.success(),
+        "the diagnostic worker did not complete"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not schedule device cleanup") && stderr.contains("remains queued"),
+        "the operator diagnostic was not emitted on stderr"
+    );
+}
+
+/// Triggers one real cleanup-spawn failure in a child process and lets the
+/// production fallback write the operator diagnostic to stderr. No report
+/// observer is installed, so removing that emission fails the parent test.
+#[test]
+#[ignore = "invoked by the diagnostic parent, never run directly"]
+fn cleanup_diagnostic_worker() {
+    use serial_nexus_core::engine::lifecycle_test_hooks;
+    if std::env::var_os("SER26_CLEANUP_DIAGNOSTIC_CHILD").is_none() {
+        return;
+    }
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    state.block_writes.store(true, Ordering::SeqCst);
+    let factory_state = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory_state)))
+    })));
+    let info = owner
+        .start_sharing(bind(), vec![device.path.clone()])
+        .expect("share");
+    let remote = RemoteClient::connect(&info.host, &info.human, None, Duration::from_secs(3))
+        .expect("remote");
+    let opened = remote
+        .open(&device.path, None, false)
+        .expect("remote-only device");
+    remote
+        .write_bytes(opened.device_id, b"in flight", None)
+        .expect("queue write");
+    wait_until(Duration::from_secs(3), || {
+        state.writes_started.load(Ordering::SeqCst) == 1
+    });
+    let (fault_tx, fault_rx) = std::sync::mpsc::channel::<()>();
+    lifecycle_test_hooks::fail_next_cleanup_spawn(fault_tx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let refreshing = std::thread::spawn(move || {
+        let result = owner.rotate_share_keys();
+        done_tx.send(result.is_ok()).ok();
+        (owner, result)
+    });
+    let fault = fault_rx.recv_timeout(Duration::from_secs(3));
+    let done = done_rx.recv_timeout(Duration::from_secs(3));
+    state.block_writes.store(false, Ordering::SeqCst);
+    let (owner, rotated) = refreshing.join().expect("Refresh thread");
+    assert!(fault.is_ok(), "the spawn fault was not exercised");
+    assert!(matches!(done, Ok(true)), "Refresh failed");
+    assert!(rotated.is_ok(), "Refresh did not succeed");
+    wait_until(Duration::from_secs(3), || {
+        state.live_ports.load(Ordering::SeqCst) == 0
+    });
+    owner.stop_sharing().expect("stop");
 }

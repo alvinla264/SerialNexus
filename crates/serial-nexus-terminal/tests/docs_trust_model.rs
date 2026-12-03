@@ -62,6 +62,9 @@ fn subordinate_scope_only(clause: &str, qualifier_at: usize) -> bool {
         "whereas",
         "unless",
         "despite",
+        "because",
+        "since",
+        "so that",
     ]
     .iter()
     .any(|subordinator| before.contains(subordinator))
@@ -139,7 +142,19 @@ fn wording_violations(text: &str) -> Vec<String> {
                 }
                 // Punctuation and coordinating conjunctions end local scope:
                 // an optional Long alternative cannot qualify a later claim.
-                let separators = [".", ";", "!", "?", ",", " but ", " and ", " while "];
+                let separators = [
+                    ".",
+                    ";",
+                    "!",
+                    "?",
+                    ",",
+                    " but ",
+                    " and ",
+                    " while ",
+                    " because ",
+                    " since ",
+                    " so that ",
+                ];
                 let start_clause = separators
                     .iter()
                     .filter_map(|separator| {
@@ -210,6 +225,10 @@ fn wording_violations(text: &str) -> Vec<String> {
             "grants human access only",
             "different key is needed for ai",
             "separate key for ai enrollment",
+            "does not enroll ai",
+            "cannot enroll ai",
+            "no ai enrollment",
+            "human session only",
         ] {
             if paragraph.contains(forbidden) {
                 violations.push(forbidden.to_string());
@@ -249,6 +268,8 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "The default always requires the pairing CA even when long keys are optional.",
         "## Long view\n\n### Compact default\n\nEvery connection must verify the host certificate.",
         "The compact sharing key grants Human access only; a different key is needed for AI enrollment.",
+        "Long keys are optional because every connection must verify the host certificate.",
+        "The compact sharing key opens a Human session but does not enroll AI peers.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");

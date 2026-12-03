@@ -518,11 +518,23 @@ pub fn encode_canonical_base64url(bytes: &[u8]) -> String {
 fn valid_name(name: &Option<String>) -> bool {
     match name {
         None => true,
-        Some(name) => {
-            name.chars().count() <= MAX_COMPACT_NAME_CHARS
-                && !name.chars().any(|c| c.is_control() || c == '\u{7f}')
-        }
+        Some(name) => name.chars().count() <= MAX_COMPACT_NAME_CHARS,
     }
+}
+
+/// A display name never authorizes anything, so control bytes are replaced
+/// rather than used to refuse an otherwise valid pairing (design §6.2/#11c).
+pub fn sanitized_display_name(name: &str) -> String {
+    name.chars()
+        .take(MAX_COMPACT_NAME_CHARS)
+        .map(|ch| {
+            if ch.is_control() || ch == '\u{7f}' {
+                '\u{fffd}'
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 impl CompactHello {
@@ -1748,13 +1760,21 @@ mod extra_boundary_tests {
     }
 
     #[test]
-    fn hello_names_are_bounded_and_control_free_without_affecting_authorization() {
+    fn hello_names_are_bounded_and_sanitised_without_affecting_authorization() {
         assert!(valid_name(&None));
         assert!(valid_name(&Some("remote".into())));
         assert!(valid_name(&Some("a".repeat(64))));
         assert!(!valid_name(&Some("a".repeat(65))));
-        assert!(!valid_name(&Some("bad\nname".into())));
-        assert!(!valid_name(&Some("bad\u{7f}".into())));
+        // Bounded control bytes are display-only: sanitised, never refused.
+        assert!(valid_name(&Some("bad\nname".into())));
+        assert!(valid_name(&Some("bad\u{7f}".into())));
+        assert_eq!(sanitized_display_name("bad\nname"), "bad\u{fffd}name");
+        assert_eq!(sanitized_display_name("bad\u{7f}"), "bad\u{fffd}");
+        assert_eq!(
+            sanitized_display_name("ok\u{1b}[31mname"),
+            "ok\u{fffd}[31mname"
+        );
+        assert_eq!(sanitized_display_name(&"x".repeat(80)), "x".repeat(64));
     }
 
     #[test]

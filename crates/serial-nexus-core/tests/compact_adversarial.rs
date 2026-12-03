@@ -832,24 +832,96 @@ fn changing_the_wire_display_name_preserves_human_authorization_and_the_full_bou
             owner.sharing_status().is_ok_and(|s| s.remote_clients == 0)
         });
     }
-    for name in ["x".repeat(65), "name\ncontrol".to_owned()] {
-        let mut peer = RawPeer::connect(info.bind).expect("invalid name peer");
-        peer.stream
-            .sock
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("invalid name timeout");
-        peer.send(&CompactHello::new(
+    // An overlong name is refused before the proof (#33). A bounded name with
+    // control bytes is sanitised and displayed, never used as an auth result
+    // (#11c): the same key still authenticates and the stored name is clean.
+    let mut overlong = RawPeer::connect(info.bind).expect("overlong name peer");
+    overlong
+        .stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("overlong name timeout");
+    overlong
+        .send(&CompactHello::new(
             [52; 16],
             CompactRole::Human,
             CompactPurpose::Session,
-            Some(name),
+            Some("x".repeat(65)),
         ))
-        .expect("invalid name Hello");
-        assert!(
-            is_terminal_close(peer.stream.read(&mut [0])),
-            "invalid display name reached Challenge"
-        );
+        .expect("overlong Hello");
+    assert!(
+        is_terminal_close(overlong.stream.read(&mut [0])),
+        "overlong display name reached Challenge"
+    );
+    let events = owner.subscribe();
+    let mut peer = RawPeer::connect(info.bind).expect("control name peer");
+    peer.send(&CompactHello::new(
+        [53; 16],
+        CompactRole::Human,
+        CompactPurpose::Session,
+        Some("na\u{1b}[31mme\ncontrol".to_string()),
+    ))
+    .expect("control name Hello");
+    let ns = match peer.recv() {
+        Ok(CompactFrame::Challenge(challenge)) => challenge.nonce().expect("control nonce"),
+        _ => panic!("bounded control display name refused"),
+    };
+    let transcript = compact_transcript(
+        CompactRole::Human,
+        CompactPurpose::Session,
+        &[53; 16],
+        &ns,
+        &peer.ekm,
+    );
+    peer.send(&CompactConfirm::new(compact_client_tag(
+        &info.compact,
+        CompactRole::Human,
+        CompactPurpose::Session,
+        &transcript,
+    )))
+    .expect("control name Confirm");
+    let result = match peer.recv() {
+        Ok(CompactFrame::Result(result)) => result,
+        _ => panic!("control display name affected authentication"),
+    };
+    let payload = result.payload().expect("payload").expect("session payload");
+    let auth: serial_nexus_protocol::RemoteAuthResult =
+        serde_json::from_slice(&payload).expect("session result");
+    // ClientJoined is emitted on attachment, so open the checked device with
+    // the same sanitised identity before observing the stored name.
+    peer.send(&serde_json::json!({"id":1,"method":"open","params":{"port":device.path,"request_control":false}}))
+        .expect("control-name Open");
+    assert!(
+        matches!(response_for(&mut peer, 1), ServerMessage::Response { result: ResponseData::Opened(ref opened), .. }
+            if opened.role == serial_nexus_protocol::Role::Human),
+        "control name changed authorization"
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let mut stored = None;
+    while std::time::Instant::now() < until && stored.is_none() {
+        if let Ok(Event::ClientJoined { client, .. }) =
+            events.recv_timeout(Duration::from_millis(50))
+        {
+            if client.client_id == auth.client_id {
+                stored = client.name;
+            }
+        }
     }
+    let stored = stored.expect("named join event");
+    assert!(
+        !stored.chars().any(|ch| ch.is_control()),
+        "a control byte reached the stored display name"
+    );
+    assert!(
+        stored.contains("na") && stored.contains("me") && stored.contains("control"),
+        "sanitising a bounded name changed its visible text"
+    );
+    drop(peer);
+    wait_until(Duration::from_secs(3), || {
+        owner.sharing_status().is_ok_and(|s| s.remote_clients == 0)
+    });
+    let _ = &device;
+    let _ = &unchecked;
     owner.stop_sharing().expect("stop");
 }
 
@@ -3242,5 +3314,202 @@ fn a_confirm_paused_before_compact_auth_cannot_charge_the_new_cooldown_or_regist
     )
     .expect("fresh key works");
     drop(fresh);
+    owner.stop_sharing().expect("stop");
+}
+
+/// Every Compact exit releases exactly its own pending reservation. An
+/// unrelated reservation is held open across each exit, so a second release
+/// cannot hide behind a saturated zero.
+#[test]
+fn every_compact_exit_releases_only_its_own_pending_reservation() {
+    let _guard = test_lock();
+    let (owner, _device, info) = started();
+    let endpoint = RemoteEndpoint::from_socket_addr(info.bind);
+    let hold_unrelated = |nonce: u8| -> RawPeer {
+        let mut peer = RawPeer::connect(info.bind).expect("unrelated peer");
+        peer.send(&CompactHello::new(
+            [nonce; 16],
+            CompactRole::Human,
+            CompactPurpose::Session,
+            None,
+        ))
+        .expect("unrelated Hello");
+        assert!(
+            matches!(peer.recv(), Ok(CompactFrame::Challenge(_))),
+            "unrelated reservation missing"
+        );
+        peer
+    };
+    let only_unrelated_pending = |expected_remote: usize| {
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|s| s.pending_connections == 1 && s.remote_clients == expected_remote)
+        });
+        assert!(
+            owner.sharing_status().is_ok_and(|s| {
+                s.pending_connections == 1 && s.remote_clients == expected_remote
+            }),
+            "an exit released another client's reservation"
+        );
+    };
+    let release_both = |peer: RawPeer| {
+        drop(peer);
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|s| s.pending_connections == 0 && s.remote_clients == 0)
+        });
+    };
+
+    // 1. TLS failure.
+    let unrelated = hold_unrelated(70);
+    let mut broken = TcpStream::connect(info.bind).expect("TLS failure peer");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.pending_connections == 2)
+    });
+    broken.write_all(b"not a TLS record").expect("TLS stimulus");
+    drop(broken);
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 2. Compact exchange timeout. Both compact reservations expire at the
+    // same absolute five seconds, so the unrelated reservation is opened late
+    // enough to outlive the peer whose timeout releases its own slot.
+    let mut slow = RawPeer::connect(info.bind).expect("timeout peer");
+    slow.send(&CompactHello::new(
+        [72; 16],
+        CompactRole::Human,
+        CompactPurpose::Session,
+        None,
+    ))
+    .expect("timeout Hello");
+    assert!(matches!(slow.recv(), Ok(CompactFrame::Challenge(_))));
+    std::thread::sleep(Duration::from_secs(3));
+    let unrelated = hold_unrelated(71);
+    slow.stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(7)))
+        .expect("timeout bound");
+    assert!(is_terminal_close(slow.stream.read(&mut [0])));
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 3. Successful enrollment, closed by the host.
+    let unrelated = hold_unrelated(73);
+    let (mut enrolled, result) = raw_exchange_keep_peer(
+        info.bind,
+        &info.compact,
+        CompactRole::Ai,
+        CompactPurpose::Enroll,
+        [74; 16],
+    )
+    .expect("enrollment");
+    assert!(matches!(result, CompactFrame::Result(_)));
+    enrolled
+        .stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("enrollment bound");
+    assert!(is_terminal_close(enrolled.stream.read(&mut [0])));
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 4. Forbidden capability matrix refusal.
+    let unrelated = hold_unrelated(75);
+    assert!(matches!(
+        raw_exchange(
+            info.bind,
+            &info.compact,
+            CompactRole::Human,
+            CompactPurpose::Enroll,
+            CompactRole::Human,
+            CompactPurpose::Enroll,
+            [76; 16],
+            false,
+        ),
+        Ok((CompactFrame::Error(ref error), _)) if error.code == CompactErrorCode::Refused
+    ));
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 5. Wrong-proof refusal (first failure of a fresh budget).
+    let wrong = CompactKey::from_bytes([77; 16]);
+    let unrelated = hold_unrelated(78);
+    assert!(matches!(
+        raw_exchange(
+            info.bind,
+            &wrong,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            [79; 16],
+            false,
+        ),
+        Ok((CompactFrame::Error(ref error), _)) if error.code == CompactErrorCode::Refused
+    ));
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 6. Authenticated session success, then its own disconnect.
+    let unrelated = hold_unrelated(80);
+    let session = RemoteClient::connect_compact(endpoint, &info.compact, Duration::from_secs(3))
+        .expect("session success");
+    wait_until(Duration::from_secs(3), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|s| s.remote_clients == 1 && s.pending_connections == 1)
+    });
+    drop(session);
+    only_unrelated_pending(0);
+    release_both(unrelated);
+
+    // 7. Pause: four more failures reach the threshold with a survivor held,
+    // then the paused attempt releases only itself.
+    let unrelated = hold_unrelated(81);
+    for index in 0..5 {
+        let result = raw_exchange(
+            info.bind,
+            &wrong,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            [82 + index; 16],
+            false,
+        );
+        let expected = if index == 4 {
+            CompactErrorCode::Paused
+        } else {
+            CompactErrorCode::Refused
+        };
+        assert!(
+            matches!(result, Ok((CompactFrame::Error(ref error), _)) if error.code == expected),
+            "failure threshold response"
+        );
+        wait_until(Duration::from_secs(3), || {
+            owner
+                .sharing_status()
+                .is_ok_and(|s| s.pending_connections == 1)
+        });
+    }
+    assert!(matches!(
+        raw_exchange(
+            info.bind,
+            &info.compact,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            CompactRole::Human,
+            CompactPurpose::Session,
+            [90; 16],
+            false,
+        ),
+        Ok((CompactFrame::Error(ref error), _)) if error.code == CompactErrorCode::Paused
+    ));
+    only_unrelated_pending(0);
+    release_both(unrelated);
     owner.stop_sharing().expect("stop");
 }

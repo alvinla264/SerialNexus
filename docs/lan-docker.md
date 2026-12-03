@@ -11,7 +11,9 @@ network's behaviour.
 ## What it proves
 
 The two containers exchange nothing except TCP over their own bridge network
-and files in a private temporary directory. Inside the host container:
+and a private temporary directory: JSON status files plus one owner-only Unix
+stream socket that carries the compact key between the host and client gate
+processes (never a file, never the network). Inside the host container:
 
 - the real `serial-nexus-terminal` starts the real `serial-nexus-core`;
 - a container-local PTY echo device is created and published as

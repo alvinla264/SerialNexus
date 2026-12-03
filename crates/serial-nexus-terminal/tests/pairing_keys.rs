@@ -1192,6 +1192,10 @@ fn full_session_output_worker() {
     tui.send(KEY_ESC);
     tui.wait_for_text("focus: sidebar");
     eprintln!("SER26 stage PTY error");
+    // The reconstructed screen is its own channel: a value split by terminal
+    // control sequences is contiguous once the VT parser applies the styles,
+    // so the raw byte scan alone could miss a real rendered disclosure.
+    let rendered_screen = tui.text();
     let (pty, process_stderr) = tui.quit_capturing_channels();
     eprintln!("SER26 stage PTY quit");
     terminal.open_connect();
@@ -1228,6 +1232,10 @@ fn full_session_output_worker() {
         channel_is_clean(&process_stderr, &secrets),
         "forbidden value in production terminal process stderr"
     );
+    assert!(
+        channel_is_clean(rendered_screen.as_bytes(), &secrets),
+        "forbidden value in the rendered receiving screen"
+    );
     // Each forbidden channel gets a real-value poison control in memory.
     // These copies never enter a log or subprocess argument, even on failure.
     let notice_output = notices.join("\n");
@@ -1239,6 +1247,7 @@ fn full_session_output_worker() {
         device_output.as_slice(),
         pty.as_slice(),
         process_stderr.as_slice(),
+        rendered_screen.as_bytes(),
     ] {
         for secret in &secrets {
             let mut poisoned = channel.to_vec();

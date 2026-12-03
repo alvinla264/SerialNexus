@@ -54,8 +54,7 @@ than starting a listener whose old owner reply lacks the required compact key.
 Older clients can ignore the added Hello field. This local owner-capability
 check does not change Long LAN authentication.
 
-A remote authenticates either with a Long credential in a `RemoteAuth` frame or
-with the one-key compact exchange, inside TLS:
+The owner reply (`ShareSessionInfo`) carries:
 
 - `session_id` (random, 128-bit);
 - `bind` (the actual bound `SocketAddr`, including the port when 0 was asked);
@@ -65,6 +64,11 @@ with the one-key compact exchange, inside TLS:
   `PairingRole` (the Long path);
 - `compact`: the one 128-bit compact sharing key, which grants both the
   `(human, session)` and `(ai, enroll)` capabilities.
+
+Only the local owner receives this reply. Inside TLS a remote authenticates
+either with one Long credential in a `RemoteAuth` frame or with the one-key
+compact exchange; neither sends the owner reply and the compact proof carries
+no Long credential.
 
 ### Long sharing keys
 
@@ -267,9 +271,12 @@ nonce/exporter transcript, or pause a teardown window:
   remotely. Authorization still captures and validates the real node, the
   real open, and the same allowlist/identity checks.
 - `device::install_serial_factory`: after the real device is opened and its
-  identity validated, replaces only the read/write implementation. Tests use
-  it to fail after a known prefix and prove uncertainty reporting and no
-  replay.
+  identity validated, replaces only the read/write implementation. Because
+  that adapter returns before `flock`, `TIOCEXCL` and termios configuration,
+  a factory-backed test proves engine behaviour but not those physical
+  effects; §12 #21h uses a real PTY with no factory for exactly that reason.
+  Tests also use it to fail after a known prefix and prove uncertainty
+  reporting and no replay.
 - `share::compact_test_hooks`: pins the host nonce or omits the exporter from
   the transcript for the replay/no-exporter control. It never weakens a
   production path unless an in-process test installs it.
@@ -278,8 +285,10 @@ nonce/exporter transcript, or pause a teardown window:
 
 `crates/serial-nexus-core/tests/seams.rs` serializes the device seams;
 `crates/serial-nexus-core/tests/lifecycle_pause.rs` serializes the lifecycle
-pauses. The compact hook is used only by its own test binary. They are test
-infrastructure, not a configuration surface. The owner-only
+pauses. The compact hook is compiled only with the nondefault `test-hooks`
+feature and is used by its own test binary and by the separately named Docker
+replay fixture; ordinary gate and release binaries are featureless. They are
+test infrastructure, not a configuration surface. The owner-only
 `ShareRebindPrepare`, `ShareRebindCommit` and `ShareRebindCancel` requests
 remain the endpoint-handover operations; `ShareRotateKeys` is Refresh.
 
