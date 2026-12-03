@@ -479,6 +479,10 @@ pub mod lifecycle_test_hooks {
 
     pause_point!(install_forced_detach_pause, pause_forced_detach);
     pause_point!(install_compact_auth_done_pause, pause_compact_auth_done);
+    pause_point!(
+        install_before_connection_closed_pause,
+        pause_before_connection_closed
+    );
 
     static LOCAL_WRITE_ENTRY: Mutex<Option<Sender<()>>> = Mutex::new(None);
     static AUTH_REGISTRATION: Mutex<Option<Sender<(bool, bool)>>> = Mutex::new(None);
@@ -973,7 +977,10 @@ impl Engine {
             .lock()
             .expect("dead connections lock")
             .remove(&client_id);
-        if let Some(parts) = self.detach_client_parts(client_id) {
+        // A local client can be the last attachment of a checked device while
+        // remotes still watch it; the active session supplies their visibility.
+        let visibility = self.sharing_session();
+        if let Some(parts) = self.detach_client_parts(client_id, visibility) {
             parts.finish_visibility();
             #[cfg(feature = "test-hooks")]
             lifecycle_test_hooks::pause_before_detach_finish();
@@ -990,14 +997,20 @@ impl Engine {
     /// releases its engine occupancy in one operation (`clients -> state`),
     /// without `share_gate`, `sharing` or `dead_connections`. Returns the
     /// events and device resources for the caller to finish after any gate.
-    fn detach_client_parts(&self, client_id: u64) -> Option<ClientParts> {
+    fn detach_client_parts(
+        &self,
+        client_id: u64,
+        visibility: Option<Arc<SharingSession>>,
+    ) -> Option<ClientParts> {
         let mut clients = self.clients.lock().expect("clients lock");
         let record = clients.remove(&client_id)?;
         #[cfg(feature = "test-hooks")]
         lifecycle_test_hooks::pause_detach();
-        // Capture the remote session from the removed record; never lock
-        // `sharing` here (handover already holds it and it is non-reentrant).
-        let session = record.remote.clone();
+        // A remote record carries its own session. A local client uses the
+        // caller-supplied active session, so a remote observer still learns
+        // that the shared device closed. Never lock `sharing` here: handover
+        // already holds it and it is non-reentrant.
+        let session = record.remote.clone().or(visibility);
         let mut events = Vec::new();
         let mut removed = Vec::new();
         let mut state = self.state.lock().expect("state lock");
@@ -1101,7 +1114,7 @@ impl Engine {
         }
         let mut parts = Vec::new();
         for id in targets {
-            if let Some(part) = self.detach_client_parts(id) {
+            if let Some(part) = self.detach_client_parts(id, Some(Arc::clone(session))) {
                 parts.push(part);
             }
         }

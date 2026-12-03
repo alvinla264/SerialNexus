@@ -2466,3 +2466,40 @@ fn sharing_restarts_on_the_same_port_while_an_old_connection_is_half_closed() {
     drop(raw);
     owner.stop_sharing().expect("stop again");
 }
+
+/// A local client that is the last attachment must still tell a remote
+/// observer that the shared device closed: the visibility comes from the
+/// active session, not from the closing client's own (absent) remote record.
+#[test]
+fn a_local_last_detach_still_reports_device_closed_to_a_remote_observer() {
+    let core = shared_core();
+    let owner = local_owner(&core);
+    let device = SimulatedDevice::new();
+    let closer = connect(&core.socket, ClientInfo::human("closer"));
+    let opened = closer
+        .open(&device.path, Some(115_200), false)
+        .expect("local attachment");
+    let info = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("share");
+    let observer = remote(&info, PairingRole::Ai, "observer").expect("remote observer");
+    let events = observer.subscribe();
+    // An ordinary local EOF, not an explicit Close: this is the detach path
+    // whose visibility session must come from the active share.
+    assert!(opened.device_id != 0);
+    drop(closer);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        if let Ok(Event::DeviceClosed { device_id, .. }) =
+            events.recv_timeout(Duration::from_millis(100))
+        {
+            closed = device_id == opened.device_id;
+        }
+    }
+    assert!(
+        closed,
+        "a remote observer missed the local last-detach DeviceClosed"
+    );
+    owner.stop_sharing().expect("stop");
+}

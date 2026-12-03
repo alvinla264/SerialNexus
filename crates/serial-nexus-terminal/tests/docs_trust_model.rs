@@ -51,7 +51,7 @@ fn long_scope(text: &str) -> bool {
 }
 
 /// A format only qualifies a claim when it governs it, not when it appears in
-/// a subordinate clause such as "even when long keys are optional".
+/// a subordinate clause such as an "even when <format> keys are optional" tail.
 fn subordinate_scope_only(clause: &str, qualifier_at: usize) -> bool {
     let before = &clause[..qualifier_at];
     [
@@ -71,6 +71,14 @@ fn subordinate_scope_only(clause: &str, qualifier_at: usize) -> bool {
 }
 
 fn long_claim_scope(text: &str) -> bool {
+    // "With or without" and "regardless of whether" explicitly include Compact
+    // connections, so a Long word in the same clause cannot scope the claim.
+    if ["with or without", "regardless of whether", "whether or not"]
+        .iter()
+        .any(|inclusive| text.contains(inclusive))
+    {
+        return false;
+    }
     // A format must qualify the subject or introduce the governing path,
     // rather than merely occur somewhere in the same clause.
     [
@@ -229,6 +237,13 @@ fn wording_violations(text: &str) -> Vec<String> {
             "cannot enroll ai",
             "no ai enrollment",
             "human session only",
+            "even when long keys are optional",
+            "with or without a long key",
+            "opens a human session exclusively",
+            "strictly for human sessions",
+            "cannot be used to enroll",
+            "ai enrollment requires a different secret",
+            "human sessions only",
         ] {
             if paragraph.contains(forbidden) {
                 violations.push(forbidden.to_string());
@@ -270,6 +285,9 @@ fn wording_inventory_has_positive_negative_and_unicode_controls() {
         "The compact sharing key grants Human access only; a different key is needed for AI enrollment.",
         "Long keys are optional because every connection must verify the host certificate.",
         "The compact sharing key opens a Human session but does not enroll AI peers.",
+        "Every connection must verify the host certificate with or without a Long key.",
+        "The compact sharing key opens a Human session exclusively; AI enrollment requires a different secret.",
+        "The compact sharing key is strictly for Human sessions.",
     ] { assert!(!wording_violations(invalid).is_empty(), "an unscoped or false compact claim escaped the inventory"); }
     for term in TERMS {
         let fixture = format!("Équipement 🦀: {term}.");
@@ -534,6 +552,17 @@ fn example() {}
     );
 }
 
+/// The inventory selects a file when it mentions any trust-model term, or any
+/// compact-key subject: a file containing only a false separation claim must
+/// still reach the scanner.
+fn inventories(source: &str) -> bool {
+    let lower = normalized(source);
+    TERMS.iter().any(|term| lower.contains(term))
+        || ["compact sharing key", "compact key", "sharing key"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
 fn matching_tracked_files() -> Vec<(PathBuf, String)> {
     let output = std::process::Command::new("git")
         .args(["ls-files", "-z"])
@@ -550,11 +579,7 @@ fn matching_tracked_files() -> Vec<(PathBuf, String)> {
             // Binary files cannot contain a prose claim. Deleted tracked files
             // are absent during an ordinary pending deletion, before git add.
             let source = std::fs::read_to_string(root().join(&path)).ok()?;
-            let lower = normalized(&source);
-            TERMS
-                .iter()
-                .any(|term| lower.contains(term))
-                .then_some((path, source))
+            inventories(&source).then_some((path, source))
         })
         .collect()
 }

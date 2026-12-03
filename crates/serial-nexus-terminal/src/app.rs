@@ -1294,9 +1294,11 @@ impl App {
         }
     }
 
-    /// Save the AI pairing to the owner-only pairing file. An existing
-    /// endpoint needs one confirmation; cancel or any failure leaves the file
-    /// exactly as it was, including every other endpoint.
+    /// Enter/review only: enroll a compact key or validate a Long key and then
+    /// ask for consent. Nothing is written here; a fresh endpoint still needs
+    /// the distinct Ctrl+S confirmation, and an existing endpoint needs the
+    /// Replace confirmation too. Cancel or any failure leaves the file as it
+    /// was, including every other endpoint.
     pub fn submit_mcp_pair(&mut self) {
         // Enter only obtains a candidate. Queued/held Enter can never become
         // consent for the next stage, even if enrollment completed meanwhile.

@@ -945,8 +945,8 @@ fn both_terminal_forms_full_session_forbidden_output_channels() {
         .expect("private in-memory values");
     let secrets: Vec<String> = serde_json::from_slice(&bytes).expect("scan values");
     assert!(
-        secrets.len() == 6,
-        "compact, both credentials, raw and wire enrollment payload, and rejected input required"
+        secrets.len() == 8,
+        "compact, both credentials, payloads, rejected input and encoded Long keys required"
     );
     let output = child.wait_with_output().expect("session output");
     assert!(
@@ -1067,6 +1067,12 @@ fn full_session_output_worker() {
     let wire_payload = serial_nexus_protocol::CompactResult::new([0; 32], Some(&payload))
         .payload_b64
         .expect("enrollment wire payload");
+    // Complete password-equivalent Long keys, not only their raw fields: the
+    // encoded form need not contain the raw credential bytes.
+    let long_human = serial_nexus_protocol::SharingKey::encode(&host.info.host, &host.info.human)
+        .expect("Long Human key");
+    let long_ai = serial_nexus_protocol::SharingKey::encode(&host.info.host, &host.info.ai)
+        .expect("Long AI key");
     let secrets = vec![
         compact.clone(),
         host.info.human.credential.clone(),
@@ -1074,6 +1080,8 @@ fn full_session_output_worker() {
         String::from_utf8(payload.clone()).expect("JSON payload"),
         wire_payload.clone(),
         wrong.clone(),
+        long_human,
+        long_ai,
     ];
     assert!(
         secrets.contains(&wire_payload) && secrets.contains(&wrong),
@@ -1157,6 +1165,7 @@ fn full_session_output_worker() {
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
     tui.send(KEY_ENTER);
     tui.wait_for_text("connected to");
+    let connected_screen = tui.text();
     eprintln!("SER26 stage PTY connect");
     tui.send_text("m");
     tui.wait_until(
@@ -1176,6 +1185,7 @@ fn full_session_output_worker() {
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
     tui.send(KEY_ENTER);
     tui.wait_for_text("Save this MCP/AI pairing");
+    let review_screen = tui.text();
     tui.send(b"\x13");
     tui.wait_for_text("MCP pairing saved");
     eprintln!("SER26 stage PTY enroll");
@@ -1189,12 +1199,15 @@ fn full_session_output_worker() {
     tui.send(format!("\x1b[200~{wrong}\x1b[201~").as_bytes());
     tui.send(KEY_ENTER);
     tui.wait_for_text("not paired");
+    // The reconstructed screen is its own channel. Capture it while the
+    // sensitive frames are still on screen: a value split by terminal control
+    // sequences is contiguous once the VT parser applies the styles, so the
+    // raw byte scan alone could miss a rendered disclosure, and a frame that
+    // is later redrawn is gone from a single end-of-test snapshot.
+    let failed_form_screen = tui.text();
     tui.send(KEY_ESC);
     tui.wait_for_text("focus: sidebar");
     eprintln!("SER26 stage PTY error");
-    // The reconstructed screen is its own channel: a value split by terminal
-    // control sequences is contiguous once the VT parser applies the styles,
-    // so the raw byte scan alone could miss a real rendered disclosure.
     let rendered_screen = tui.text();
     let (pty, process_stderr) = tui.quit_capturing_channels();
     eprintln!("SER26 stage PTY quit");
@@ -1232,10 +1245,17 @@ fn full_session_output_worker() {
         channel_is_clean(&process_stderr, &secrets),
         "forbidden value in production terminal process stderr"
     );
-    assert!(
-        channel_is_clean(rendered_screen.as_bytes(), &secrets),
-        "forbidden value in the rendered receiving screen"
-    );
+    for (name, screen) in [
+        ("connected", &connected_screen),
+        ("review", &review_screen),
+        ("failed form", &failed_form_screen),
+        ("final", &rendered_screen),
+    ] {
+        assert!(
+            channel_is_clean(screen.as_bytes(), &secrets),
+            "forbidden value in the rendered receiving screen ({name})"
+        );
+    }
     // Each forbidden channel gets a real-value poison control in memory.
     // These copies never enter a log or subprocess argument, even on failure.
     let notice_output = notices.join("\n");
@@ -1248,6 +1268,9 @@ fn full_session_output_worker() {
         pty.as_slice(),
         process_stderr.as_slice(),
         rendered_screen.as_bytes(),
+        connected_screen.as_bytes(),
+        review_screen.as_bytes(),
+        failed_form_screen.as_bytes(),
     ] {
         for secret in &secrets {
             let mut poisoned = channel.to_vec();

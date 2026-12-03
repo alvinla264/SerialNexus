@@ -261,10 +261,15 @@ security boundary against trusted same-UID programs.
 
 ## Test seams
 
-Four `#[doc(hidden)]` process-wide hooks exist so automated tests can exercise
-real authorization paths deterministically. Production code never installs
-them; they only replace discovery, the I/O implementation, the compact host
-nonce/exporter transcript, or pause a teardown window:
+The nondefault `test-hooks` feature exposes `#[doc(hidden)]` process-wide
+seams so automated tests can exercise real authorization paths
+deterministically. Production code never installs them. They fall into four
+groups: replacing discovery or the I/O implementation, pinning the compact
+host nonce/exporter transcript, pausing a teardown or activation window, and
+injecting a fault (an identity-lookup stall, a post-preparation `LimitExceeded`
+refusal, a failed cleanup spawn) or observing an asserted emission such as the
+cleanup diagnostic. Featureless release and Docker gate binaries contain none
+of them:
 
 - `enumerate::install_port_lister`: makes an existing real device node appear
   in detection, so a checked-but-never-opened device can be shared and opened
@@ -280,8 +285,11 @@ nonce/exporter transcript, or pause a teardown window:
 - `share::compact_test_hooks`: pins the host nonce or omits the exporter from
   the transcript for the replay/no-exporter control. It never weakens a
   production path unless an in-process test installs it.
-- `engine::lifecycle_test_hooks`: pauses the claim-and-detach and
-  connection-slot windows so tests can observe the serialized locks.
+- `engine::lifecycle_test_hooks`: pauses the claim-and-detach, connection-slot
+  and activation windows, injects the test-only refusals and cleanup failure,
+  and observes registration/order/diagnostic results so tests can assert the
+  serialized locks and the reported failure without a back door into
+  production behaviour.
 
 `crates/serial-nexus-core/tests/seams.rs` serializes the device seams;
 `crates/serial-nexus-core/tests/lifecycle_pause.rs` serializes the lifecycle

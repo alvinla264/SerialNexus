@@ -1125,6 +1125,8 @@ fn serve_connection(
     // Close the transport before any blocking device cleanup, so stop can
     // always tear this peer down even if unregistering drains a writer.
     let _ = tcp.shutdown(Shutdown::Both);
+    #[cfg(feature = "test-hooks")]
+    crate::engine::lifecycle_test_hooks::pause_before_connection_closed();
     // Release the connection slot before unregistering: unregistering the last
     // attachment may drain a stalled serial writer.
     session.connection_closed(connection_id);

@@ -1306,11 +1306,25 @@ fn a_test_only_postpreparation_limit_refusal_aborts_without_activation_or_device
     // The response path flushes deferred events after the abort pause, so the
     // absence of a device event must be observed again through completion, not
     // only while the abort cleanup was still paused.
-    let leftover: Vec<_> = events.try_iter().collect();
-    assert!(
-        leftover.iter().all(|event| event.device_id().is_none()),
-        "a limit-aborted preparation emitted a device event after its reply"
-    );
+    // The abort's deferred flush runs before the remote reply, but the local
+    // Unix handler and its reader deliver on other threads. A local gated
+    // request fences those threads, then a bounded drain covers the delivery
+    // window: a leaked device event must surface here.
+    owner.list_devices().expect("local delivery fence");
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        match events.try_recv() {
+            Ok(event) => assert!(
+                event.device_id().is_none(),
+                "a limit-aborted preparation delivered a device event after its reply"
+            ),
+            Err(crossbeam_channel::TryRecvError::Empty) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => break,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+        }
+    }
     owner.stop_sharing().expect("stop");
     install_serial_factory(None);
     install_port_lister(None);

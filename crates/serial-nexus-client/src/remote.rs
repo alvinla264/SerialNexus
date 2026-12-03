@@ -900,8 +900,10 @@ fn compact_client_config() -> Result<Arc<rustls::ClientConfig>, ClientError> {
     Ok(Arc::new(config))
 }
 
-/// The compact handshake. Returns the still-open connection, its decoder, the
-/// authenticated payload octets and the client id the host reported.
+/// The compact handshake. Returns the still-open connection, its TCP stream,
+/// its decoder and the authenticated payload octets. The payload is parsed by
+/// the caller for its capability: a session result carries the client id, an
+/// enrollment result carries the paired host and Long AI credential instead.
 fn compact_handshake(
     endpoint: RemoteEndpoint,
     key: &CompactKey,
