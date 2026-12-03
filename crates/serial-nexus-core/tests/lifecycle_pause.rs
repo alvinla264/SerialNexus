@@ -1156,6 +1156,64 @@ fn refresh_revokes_verified_compact_enrollment_without_device_registration() {
 /// A forced drain removes the socket entry, so the old handler's later
 /// `connection_closed` must be a no-op. A fresh reservation stays pending while
 /// that late call runs: a second release would take it to zero.
+/// The Compact pending arm of the same drained-entry rule: a pending peer that
+/// sent no proof is drained by Refresh, and its later handler cleanup must not
+/// take a fresh reservation with it.
+#[test]
+fn a_drained_pending_compact_peer_is_not_released_again_by_the_old_handler() {
+    let _serial = lifecycle_lock().lock().expect("lifecycle lock");
+    let (_core, owner, _device, info) = started();
+    let pending = std::net::TcpStream::connect(info.host.address).expect("pending compact TCP");
+    wait_until(Duration::from_secs(3), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|status| status.pending_connections == 1)
+    });
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_before_connection_closed_pause(paused_tx, resume_rx);
+    let next = owner
+        .rotate_share_keys()
+        .expect("Refresh drains the pending entry");
+    wait_until(Duration::from_secs(3), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|status| status.pending_connections == 0)
+    });
+    paused_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("drained pending handler paused before its own cleanup");
+    let fresh_pending = std::net::TcpStream::connect(next.host.address).expect("fresh pending TCP");
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|status| status.pending_connections == 1)
+    });
+    let (done_tx, done_rx) = mpsc::channel();
+    let (done_resume_tx, done_resume_rx) = mpsc::channel();
+    lifecycle_test_hooks::install_connection_done_pause(done_tx, done_resume_rx);
+    resume_tx
+        .send(())
+        .expect("late pending cleanup resumes with a fresh reservation alive");
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("old pending handler completed its late cleanup");
+    let counts = owner.sharing_status().expect("fresh pending survives");
+    assert!(
+        counts.pending_connections == 1 && counts.remote_clients == 0,
+        "late pending cleanup released a fresh reservation"
+    );
+    done_resume_tx.send(()).expect("release old handler");
+    drop(pending);
+    drop(fresh_pending);
+    wait_until(Duration::from_secs(2), || {
+        owner
+            .sharing_status()
+            .is_ok_and(|status| status.pending_connections == 0)
+    });
+    owner.stop_sharing().expect("stop");
+}
+
 #[test]
 fn a_drained_reservation_is_not_released_again_by_the_old_handler() {
     let _serial = lifecycle_lock().lock().expect("lifecycle lock");

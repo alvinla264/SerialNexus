@@ -1390,6 +1390,8 @@ fn compact_ai_enrollment_asks_before_saving_and_stores_only_the_long_credential(
     terminal.send(b"\r\r\r\r\r\r\r\r\r\r");
     // Two rows leave no content row at all: nothing of the confirmation is
     // drawn, so the pane geometry, not a visible warning, must refuse the save.
+    // The Ctrl+S is sent immediately after the resize: a key queued before the
+    // redraw must still be judged against the terminal's current size.
     terminal.resize(2, 100);
     terminal.send(b"\x13");
     terminal.send(b"\x1d");

@@ -757,6 +757,8 @@ pub fn open_serial_checked(
     baud: u32,
     expected: Option<&DeviceIdentity>,
 ) -> io::Result<OpenedSerial> {
+    #[cfg(feature = "test-hooks")]
+    PREPARE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     // Validate the path's node *before* opening/configuring it, so a rejected
     // replacement is not even reconfigured.
     let current = DeviceIdentity::capture(path)?;
@@ -879,6 +881,16 @@ pub struct QuiescentIo {
 
 #[cfg(feature = "test-hooks")]
 static ACTIVATION_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-hooks")]
+static PREPARE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts entry to real serial preparation, before any descriptor or termios
+/// work. A request that was never authorized must not reach it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prepare_attempts_for_test() -> usize {
+    PREPARE_ATTEMPTS.load(Ordering::SeqCst)
+}
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

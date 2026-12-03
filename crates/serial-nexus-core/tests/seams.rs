@@ -218,6 +218,9 @@ fn an_enumerated_device_can_be_shared_and_opened_remotely_without_a_host_open() 
 struct FakeState {
     /// FakePort clones still alive; zero means both I/O threads exited.
     live_ports: AtomicUsize,
+    /// Every adapter ever created for this fixture, so a preparation that was
+    /// aborted and joined is still visible.
+    ports_opened: AtomicUsize,
     incoming: Mutex<VecDeque<u8>>,
     fail_reads: AtomicBool,
     reads: AtomicUsize,
@@ -239,6 +242,7 @@ struct FakePort {
 impl FakePort {
     fn boxed(state: Arc<FakeState>) -> Box<dyn SerialPort> {
         state.live_ports.fetch_add(1, Ordering::SeqCst);
+        state.ports_opened.fetch_add(1, Ordering::SeqCst);
         Box::new(FakePort { state })
     }
 }
@@ -382,6 +386,7 @@ fn a_partial_serial_write_reports_uncertainty_and_is_never_replayed() {
     let owner = connect(&core.socket, ClientInfo::human("owner"));
     let state = Arc::new(FakeState {
         live_ports: AtomicUsize::new(0),
+        ports_opened: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
@@ -653,6 +658,7 @@ fn discovery_and_events_revalidate_a_stale_shared_identity() {
     install_port_lister(Some(lister));
     let state = Arc::new(FakeState {
         live_ports: AtomicUsize::new(0),
+        ports_opened: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
@@ -776,6 +782,7 @@ fn a_failed_devices_stalled_writer_does_not_block_healthy_output() {
     let make_state = || {
         Arc::new(FakeState {
             live_ports: AtomicUsize::new(0),
+            ports_opened: AtomicUsize::new(0),
             incoming: Mutex::new(VecDeque::new()),
             fail_reads: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
@@ -883,6 +890,7 @@ fn a_failed_devices_stalled_writer_does_not_block_healthy_output() {
 fn watched_serial() -> Arc<FakeState> {
     Arc::new(FakeState {
         live_ports: AtomicUsize::new(0),
+        ports_opened: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::from(b"unread marker\n".to_vec())),
         fail_reads: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
@@ -2361,6 +2369,7 @@ fn discovery_revalidation_expires_without_any_event() {
     install_port_lister(Some(lister));
     let state = Arc::new(FakeState {
         live_ports: AtomicUsize::new(0),
+        ports_opened: AtomicUsize::new(0),
         incoming: Mutex::new(VecDeque::new()),
         fail_reads: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
@@ -2493,4 +2502,77 @@ fn cleanup_diagnostic_worker() {
         state.live_ports.load(Ordering::SeqCst) == 0
     });
     owner.stop_sharing().expect("stop");
+}
+
+/// A remote Open that lost its client record across Refresh must not prepare a
+/// device the owner checks only afterwards: the admission check runs before
+/// any identity snapshot or serial preparation, so no exclusivity/termios
+/// effect happens for a revoked client.
+#[test]
+fn a_stale_remote_open_cannot_prepare_a_device_checked_after_refresh() {
+    use serial_nexus_client::ClientError;
+    use serial_nexus_core::engine::lifecycle_test_hooks as hooks;
+    use serial_nexus_protocol::ErrorCode;
+    let _guard = seam_lock().lock().expect("seam lock");
+    let core = core();
+    let owner = connect(&core.socket, ClientInfo::human("owner"));
+    let device = SimulatedDevice::new();
+    discover(&device.path);
+    let state = watched_serial();
+    let factory = Arc::clone(&state);
+    install_serial_factory(Some(Arc::new(move |_, _| {
+        Ok(FakePort::boxed(Arc::clone(&factory)))
+    })));
+    // Start with the device unchecked: it is detected but not shared.
+    let info = owner.start_sharing(bind(), vec![]).expect("share");
+    let remote =
+        RemoteClient::connect(&info.host, &info.ai, None, Duration::from_secs(3)).expect("remote");
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    hooks::install_before_remote_open_admission_pause(admitted_tx, resume_rx);
+    let path = device.path.clone();
+    let opening = std::thread::spawn(move || remote.open(&path, Some(115_200), false));
+    admitted_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stale Open reached its admission point");
+    let next = owner
+        .rotate_share_keys()
+        .expect("Refresh revokes the record");
+    owner
+        .check_shared_devices(vec![device.path.clone()])
+        .expect("owner checks the device after Refresh");
+    // The adapter may see the closed socket before the paused handler resumes,
+    // so wait for that handler to finish before judging its effects.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (done_resume_tx, done_resume_rx) = std::sync::mpsc::channel();
+    hooks::install_connection_done_pause(done_tx, done_resume_rx);
+    resume_tx.send(()).expect("resume stale Open");
+    let denied = opening.join().expect("Open thread");
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stale Open handler finished");
+    assert!(
+        matches!(
+            denied,
+            Err(ClientError::Server(ref error)) if error.code == ErrorCode::PermissionDenied
+        ) || matches!(denied, Err(ClientError::Disconnected(_))),
+        "a revoked client was admitted to a device checked after Refresh"
+    );
+    assert!(
+        state.ports_opened.load(Ordering::SeqCst) == 0
+            && state.live_ports.load(Ordering::SeqCst) == 0
+            && state.reads.load(Ordering::SeqCst) == 0
+            && state.writes_started.load(Ordering::SeqCst) == 0,
+        "the stale Open prepared or activated serial work"
+    );
+    done_resume_tx.send(()).expect("release stale handler");
+    // The check itself is valid: a fresh client opens the same device.
+    let fresh = RemoteClient::connect(&next.host, &next.ai, None, Duration::from_secs(3))
+        .expect("fresh client");
+    fresh
+        .open(&device.path, Some(115_200), false)
+        .expect("fresh client can open the newly checked device");
+    owner.stop_sharing().expect("stop");
+    install_serial_factory(None);
+    install_port_lister(None);
 }

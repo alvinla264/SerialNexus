@@ -1094,15 +1094,29 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
     }
     activate_share_button(&mut tui, "[ Refresh keys ]");
     assert_refresh_disclosure(&mut tui);
-    tui.resize(6, 30);
+    // Three rows leave one content row: the long disclosure cannot fit, while
+    // 100 columns still render the focus label used as an input ack.
+    tui.resize(3, 100);
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         !tui.text().contains("[ Confirm refresh ]"),
         "clipped disclosure has no enabled confirmation"
     );
     tui.send(KEY_ENTER);
+    // A focus toggle is an input-order acknowledgement: the Enter has been
+    // handled against the clipped pane before the terminal is restored, so the
+    // restored pane cannot retroactively confirm it.
+    tui.send(KEY_CTRL_BRACKET);
+    tui.wait_for_text("focus: sidebar");
+    tui.send(KEY_CTRL_BRACKET);
+    tui.wait_until("share page regained focus", |text| {
+        text.contains("focus: share")
+    });
+    assert!(
+        !tui.text().contains("[ Confirm refresh ]"),
+        "clipped Enter confirmed before the pane was restored"
+    );
     tui.resize(ROWS, COLS);
-    std::thread::sleep(Duration::from_millis(300));
     assert_refresh_disclosure(&mut tui);
     let still_valid = serial_nexus_client::RemoteClient::connect_compact(
         serial_nexus_client::RemoteEndpoint::from_socket_addr(bind),

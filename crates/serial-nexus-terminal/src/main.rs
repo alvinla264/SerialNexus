@@ -188,6 +188,13 @@ fn event_loop(
             return Ok(());
         }
         if event::poll(Duration::from_millis(50))? {
+            // A key handled before the next draw must judge the pane it will be
+            // seen in: Crossterm can deliver a key queued before SIGWINCH, so a
+            // fitting frame's cached geometry must not authorize a save or a
+            // Copy in a pane that has already shrunk.
+            if let Ok((cols, rows)) = crossterm::terminal::size() {
+                serial_nexus_terminal::render::adopt_terminal_geometry(app, cols, rows);
+            }
             match event::read()? {
                 event::Event::Key(key) if key.kind != KeyEventKind::Release => {
                     // Enhanced-protocol repeats are not fresh pairing consent.

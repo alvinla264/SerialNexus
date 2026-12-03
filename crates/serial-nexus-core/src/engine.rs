@@ -566,6 +566,10 @@ pub mod lifecycle_test_hooks {
     pause_point!(install_open_abort_done_pause, pause_open_abort_done);
     pause_point!(install_open_prepared_pause, pause_open_prepared);
     pause_point!(install_open_path_wait_pause, pause_open_path_wait);
+    pause_point!(
+        install_before_remote_open_admission_pause,
+        pause_before_remote_open_admission
+    );
     pause_point!(install_activation_cleanup_pause, pause_activation_cleanup);
     pause_point!(
         install_before_detach_finish_pause,
@@ -1531,8 +1535,9 @@ impl Engine {
         }
     }
 
-    /// Gated join of an existing instance. Returns `None` when the device is
-    /// not open, so the caller can prepare a fresh one.
+    /// Gated join of an existing instance. Returns `None` when that instance
+    /// closed before the join commit; the caller then refuses the Open rather
+    /// than preparing a second instance, keeping exactly one gated commit.
     #[allow(clippy::too_many_arguments)]
     fn commit_join(
         &self,
@@ -3746,6 +3751,22 @@ impl Engine {
             }
             _ => Freshness::MemoryOnly,
         };
+        // A remote Open must still belong to a live session before it captures
+        // any authorization material. Refresh revokes the client record but
+        // keeps the session object, so a stale handler could otherwise prepare
+        // a device the owner checked only after that Refresh.
+        if let Request::Open(_) = request {
+            #[cfg(feature = "test-hooks")]
+            lifecycle_test_hooks::pause_before_remote_open_admission();
+            // Memory-only admission: no share-gate acquisition, no filesystem.
+            // The caller is only deciding whether to start costly preparation;
+            // the single gated commit rechecks everything before mutating.
+            if !self.remote_session_ok(client_id, &session) {
+                self.flush_pending_events();
+                self.flush_pending_cleanup();
+                return Err(Self::remote_denied());
+            }
+        }
         let checked_before = session.checked_identities();
         // `Open` may block on the serial port, so it authorizes under the gate
         // and commits later; every other request completes its gated mutation
@@ -3776,6 +3797,15 @@ impl Engine {
                     return Err(Self::remote_denied());
                 }
             };
+            // Memory-only re-check immediately before the blocking
+            // preparation: a Refresh completing between the snapshot and here
+            // must not let this handler configure a device for a revoked
+            // client. No extra gate acquisition, so one commit stays one.
+            if !self.remote_session_ok(client_id, &session) {
+                self.flush_pending_events();
+                self.flush_pending_cleanup();
+                return Err(Self::remote_denied());
+            }
             let result = self.open_with_identity(
                 client_id,
                 OpenParams {

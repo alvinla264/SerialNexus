@@ -114,6 +114,10 @@ fn wording_violations(text: &str) -> Vec<String> {
     let mut headings: Vec<(usize, String)> = Vec::new();
     let mut violations = Vec::new();
     for paragraph in text.split("\n\n") {
+        // A scope sentinel from a Rust source scan: headings end here.
+        if paragraph.contains('\u{0}') {
+            headings.clear();
+        }
         let trimmed = paragraph.trim_start();
         if trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|ch| *ch == '#').count();
@@ -321,6 +325,21 @@ fn every_default_guide_explains_combined_access_host_proof_and_enrollment_before
                 "{guide}: missing default pairing explanation {required}"
             );
         }
+        // The consent order itself must not be reversed: enrollment never
+        // saves on its own.
+        for reversal in [
+            "without consent",
+            "without approval",
+            "saves the pairing automatically",
+            "automatically saves",
+            "no separate approval",
+            "saves without asking",
+        ] {
+            assert!(
+                !text.contains(reversal),
+                "{guide}: enrollment must never be described as saving without consent"
+            );
+        }
         assert!(
             text.contains("no key-borne ca")
                 || text.contains("not a key-borne ca")
@@ -462,10 +481,12 @@ fn rust_documentation(source: &str) -> String {
             prose.push_str("\n\n");
             continue;
         }
-        // Code ends any Markdown heading scope from the previous item.
+        // Code ends any Markdown heading scope from the previous item: a
+        // Long heading in one rustdoc item cannot exempt a later item.
         if !prose.ends_with("\n\n") {
             prose.push_str("\n\n");
         }
+        prose.push_str("\u{0}\n\n");
         if bytes[i] == b'r' {
             let mut quote = i + 1;
             while bytes.get(quote) == Some(&b'#') {
@@ -511,7 +532,9 @@ fn rust_documentation(source: &str) -> String {
             .expect("source character")
             .len_utf8();
     }
-    prose.trim().to_string()
+    prose
+        .trim_matches(|ch: char| ch == '\u{0}' || ch.is_whitespace())
+        .to_string()
 }
 
 #[test]
@@ -549,6 +572,14 @@ fn example() {}
             "const QUOTE: char = '\"'; const CRAB: char = '🦀';\n/// The compact key is human-only."
         )).len() == 1,
         "a character literal must not hide subsequent Rust documentation"
+    );
+    // A Long heading inside one rustdoc item must not scope a later item.
+    let scoped_then_unrelated = rust_documentation(
+        "/// # Long keys\n///\n/// Long keys remain available.\npub struct First;\n\n/// Every connection must verify the host certificate.\npub struct Second;",
+    );
+    assert!(
+        !wording_violations(&scoped_then_unrelated).is_empty(),
+        "a Long rustdoc heading leaked into an unrelated item"
     );
 }
 

@@ -138,6 +138,15 @@ pub fn stream_body_area(area: Rect) -> Option<Rect> {
     (right.width > 0 && right.height > 0).then_some(right)
 }
 
+/// Adopt the terminal's *current* geometry for consent guards. The event loop
+/// calls this before dispatching a key, so a Ctrl+S queued before the redraw
+/// of a shrink is still judged against the pane it will be seen in.
+pub fn adopt_terminal_geometry(app: &mut crate::app::App, cols: u16, rows: u16) {
+    let area = Rect::new(0, 0, cols, rows);
+    let right = stream_body_area(area).unwrap_or_else(|| panes(area).right);
+    app.resize_stream(right.height as usize, right.width as usize);
+}
+
 /// The sidebar's rows: a title, the device list, and the Share, Connect and
 /// Settings buttons, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1163,6 +1163,8 @@ fn full_session_output_worker() {
     tui.send_text(&port.to_string());
     tui.send(KEY_TAB);
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    // The populated editable form is its own rendered frame, before submit.
+    let connect_edit_screen = tui.text();
     tui.send(KEY_ENTER);
     tui.wait_for_text("connected to");
     let connected_screen = tui.text();
@@ -1183,6 +1185,7 @@ fn full_session_output_worker() {
     tui.send_text(&port.to_string());
     tui.send(KEY_TAB);
     tui.send(format!("\x1b[200~{compact}\x1b[201~").as_bytes());
+    let mcp_edit_screen = tui.text();
     tui.send(KEY_ENTER);
     tui.wait_for_text("Save this MCP/AI pairing");
     let review_screen = tui.text();
@@ -1246,6 +1249,8 @@ fn full_session_output_worker() {
         "forbidden value in production terminal process stderr"
     );
     for (name, screen) in [
+        ("connect edit", &connect_edit_screen),
+        ("mcp edit", &mcp_edit_screen),
         ("connected", &connected_screen),
         ("review", &review_screen),
         ("failed form", &failed_form_screen),
@@ -1271,6 +1276,8 @@ fn full_session_output_worker() {
         connected_screen.as_bytes(),
         review_screen.as_bytes(),
         failed_form_screen.as_bytes(),
+        connect_edit_screen.as_bytes(),
+        mcp_edit_screen.as_bytes(),
     ] {
         for secret in &secrets {
             let mut poisoned = channel.to_vec();
@@ -2114,6 +2121,14 @@ fn compact_mcp_enrollment_asks_before_saving_and_a_bad_key_writes_nothing() {
     assert!(
         !peers.exists(),
         "queued Enter after enrollment must not write a peer file"
+    );
+    // A Ctrl+S handled before the next redraw of a shrunk terminal must use the
+    // live geometry, not the last fitting frame's cached size.
+    serial_nexus_terminal::render::adopt_terminal_geometry(&mut terminal.app, 100, 2);
+    terminal.app.handle_key(Key::Ctrl('s'));
+    assert!(
+        !peers.exists(),
+        "a key queued before a shrink redraw approved a hidden confirmation"
     );
     terminal.app.resize_stream(1, 10);
     terminal.app.handle_key(Key::Ctrl('s'));
