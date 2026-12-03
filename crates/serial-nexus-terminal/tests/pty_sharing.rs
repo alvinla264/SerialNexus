@@ -189,9 +189,9 @@ fn compact_warning_frame_problem(
     key: &str,
     control: Option<&str>,
 ) -> Option<&'static str> {
-    let warning_row = frame
-        .lines()
-        .find(|line| line.contains("One sharing key:"))?;
+    let Some(warning_row) = frame.lines().find(|line| line.contains("One sharing key:")) else {
+        return Some("the combined-access warning is missing");
+    };
     let column = warning_row[..warning_row.find("One sharing key:").expect("warning")]
         .chars()
         .count();
@@ -215,19 +215,26 @@ fn compact_warning_frame_problem(
         "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
     ] {
         let warning: String = warning.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let position = pane.find(&warning)?;
+        let Some(position) = pane.find(&warning) else {
+            return Some("a mandatory warning fact is missing");
+        };
         if position < previous {
             return Some("warning facts are not in grant order");
         }
         previous = position + warning.len();
     }
-    let key_position = pane.find(key)?;
+    let Some(key_position) = pane.find(key) else {
+        return Some("the complete key is missing");
+    };
     if key_position < previous {
         return Some("the key precedes a warning fact");
     }
     if let Some(control) = control {
         let control: String = control.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if pane.find(&control)? <= key_position {
+        let Some(control_position) = pane.find(&control) else {
+            return Some("the enabled key control is missing");
+        };
+        if control_position <= key_position {
             return Some("the control precedes the key or its warning");
         }
     }
@@ -1147,4 +1154,36 @@ fn the_share_page_shows_the_compact_key_warning_and_refreshes_after_confirmation
         std::thread::sleep(Duration::from_millis(20));
     }
     tui.quit();
+}
+
+#[test]
+fn the_same_frame_warning_oracle_rejects_incomplete_frames() {
+    let key = "1111111111111111111111";
+    let control = "[ Copy sharing key ]";
+    let complete = [
+        "One sharing key: a Human client can connect, and an AI peer can enroll.",
+        "Anyone who has it can do both and can pretend to be this host.",
+        "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
+        key,
+        control,
+    ]
+    .join("\n");
+    assert!(
+        compact_warning_frame_problem(&complete, key, Some(control)).is_none(),
+        "a complete frame was rejected"
+    );
+    for (label, frame) in [
+        ("blank", String::new()),
+        (
+            "second warning",
+            [complete.lines().next().unwrap(), key, control].join("\n"),
+        ),
+        ("key", complete.replace(key, "")),
+        ("control", complete.replace(control, "")),
+    ] {
+        assert!(
+            compact_warning_frame_problem(&frame, key, Some(control)).is_some(),
+            "an incomplete frame ({label}) was accepted as clean"
+        );
+    }
 }
