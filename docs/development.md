@@ -52,7 +52,8 @@ silently updated, and with every action pinned to a release commit. Each check
 is its own job, named after the command it runs, so a pull request shows:
 
 - `cargo fmt --all --check` (stable)
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings` (stable)
+- `cargo clippy --workspace --all-targets -- -D warnings` (stable; the job
+  runs that command with `--all-features` as well)
 - `cargo test --workspace (stable)` and `cargo test --workspace (1.85.0)`
 - `cargo build --workspace --release (stable)` and `cargo build --workspace --release (1.85.0)`
 
