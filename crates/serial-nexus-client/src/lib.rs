@@ -83,3 +83,31 @@ pub use serial_nexus_protocol::{
     OpenResult, PairedHost, PairingRole, PairingSecret, ReadResult, Role, ShareBind,
     ShareSessionInfo, SharingSnapshot, Source, WaitSpec, WriteResult, PROTOCOL_VERSION,
 };
+
+/// Compile-time boundary checks for the compact certificate verifier.
+///
+/// This module exists so `cargo test` compiles each claim as an external
+/// caller, against the artifact Cargo itself just built. Nothing here is
+/// called at runtime; the doctests below are the assertion.
+///
+/// The public remote API is reachable from another crate:
+///
+/// ```
+/// use serial_nexus_client::{RemoteClient, RemoteEndpoint};
+///
+/// let _: Option<(RemoteClient, RemoteEndpoint)> = None;
+/// ```
+///
+/// The accept-any verifier stays private to the client crate:
+///
+/// ```compile_fail,E0603
+/// use serial_nexus_client::remote::AcceptAnyCert;
+/// ```
+///
+/// and is not re-exported at the crate root:
+///
+/// ```compile_fail,E0432
+/// use serial_nexus_client::AcceptAnyCert;
+/// ```
+#[doc(hidden)]
+pub mod compile_boundary {}
