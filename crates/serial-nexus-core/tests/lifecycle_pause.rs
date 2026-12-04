@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-use serial_nexus_client::{Client, ClientInfo, RemoteClient, RemoteEndpoint};
+use serial_nexus_client::{Client, ClientError, ClientInfo, RemoteClient, RemoteEndpoint};
 use serial_nexus_core::engine::lifecycle_test_hooks;
 use serial_nexus_protocol::{ShareBind, ShareSessionInfo, WaitSpec};
 use support::{connect, wait_until, SimulatedDevice};
@@ -660,11 +660,19 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
         auth_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("compact auth holds read gate");
+        // The racing request must reach the engine's dispatcher while the
+        // proof holds the read gate; otherwise this round proves nothing
+        // about lock order or outcome correlation.
+        let (dispatch_tx, dispatch_rx) = mpsc::channel();
+        let (dispatch_resume_tx, dispatch_resume_rx) = mpsc::channel();
+        lifecycle_test_hooks::install_dispatch_pause(dispatch_tx, dispatch_resume_rx);
         let marker = format!("stress-event-{round}\n").into_bytes();
         let emitted_marker = marker.clone();
         let barrier = Arc::new(Barrier::new(5));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let (write_tx, write_rx) = mpsc::channel();
+        let (churn_tx, churn_rx) = mpsc::channel();
         let next = std::thread::scope(|scope| {
             let b = barrier.clone();
             let entered = entered_tx.clone();
@@ -674,8 +682,8 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
                 b.wait();
                 entered.send(()).ok();
                 let result = writer_client.write_bytes(opened.device_id, b"racing", None);
+                write_tx.send(result.is_ok()).ok();
                 done.send(()).ok();
-                result.is_ok()
             });
             let b = barrier.clone();
             let entered = entered_tx.clone();
@@ -687,11 +695,21 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
                 entered.send(()).ok();
                 // Deliberately include all helper families each round, not a
                 // name-only stress test or a single read/socket-close probe.
-                let _ = churn.open(&path, None, false);
-                let _ = churn.read(opened.device_id, Some(10));
-                let _ = churn.status(opened.device_id);
-                let _ = churn.list_devices();
-                let _ = churn.close(opened.device_id);
+                let outcomes = [
+                    churn.open(&path, None, false).map(|_| ()),
+                    churn.read(opened.device_id, Some(10)).map(|_| ()),
+                    churn.status(opened.device_id).map(|_| ()),
+                    churn.list_devices().map(|_| ()),
+                    churn.close(opened.device_id),
+                ];
+                churn_tx
+                    .send(
+                        outcomes
+                            .iter()
+                            .filter(|outcome| matches!(outcome, Err(ClientError::Timeout(_))))
+                            .count(),
+                    )
+                    .ok();
                 done.send(()).ok();
             });
             let b = barrier.clone();
@@ -720,6 +738,12 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
                 result
             });
             barrier.wait();
+            dispatch_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("a racing request reached engine dispatch under the held gate");
+            dispatch_resume_tx
+                .send(())
+                .expect("release engine dispatch");
             for _ in 0..4 {
                 entered_rx
                     .recv_timeout(Duration::from_secs(3))
@@ -768,11 +792,28 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
         );
         // A successful pre-writer admission may execute; no other old bytes
         // are allowed. Drain before proving the new epoch's exact sink bytes.
-        let drained = device.read_available(Duration::from_millis(40));
-        assert!(
-            drained.is_empty() || drained == b"racing",
-            "unexpected old-epoch serial bytes"
+        let wrote_racing = write_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("racing write outcome");
+        let timed_out = churn_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("racing churn outcomes");
+        assert_eq!(
+            timed_out, 0,
+            "a racing request timed out instead of settling"
         );
+        let drained = device.read_available(Duration::from_millis(40));
+        if wrote_racing {
+            assert_eq!(
+                drained, b"racing",
+                "an admitted racing write left no serial bytes"
+            );
+        } else {
+            assert!(
+                drained.is_empty(),
+                "a refused racing write still reached the serial sink"
+            );
+        }
         let fresh = remote(&next);
         let fresh_open = fresh
             .open(&device.path, None, false)

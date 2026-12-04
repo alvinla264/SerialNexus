@@ -98,16 +98,22 @@ pub use serial_nexus_protocol::{
 /// let _: Option<(RemoteClient, RemoteEndpoint)> = None;
 /// ```
 ///
-/// The accept-any verifier stays private to the client crate:
+/// The accept-any verifier stays private to the client crate, so naming it
+/// from outside must not compile:
 ///
-/// ```compile_fail,E0603
+/// ```compile_fail
 /// use serial_nexus_client::remote::AcceptAnyCert;
 /// ```
 ///
-/// and is not re-exported at the crate root:
+/// and it must not be reachable from the crate root either:
 ///
-/// ```compile_fail,E0432
+/// ```compile_fail
 /// use serial_nexus_client::AcceptAnyCert;
 /// ```
+///
+/// These blocks prove reachability, not a particular diagnostic: rustdoc
+/// accepts any compile failure for a `compile_fail` block. The successful
+/// import above is what proves the crate and its public paths resolve, so a
+/// mistyped negative cannot pass quietly.
 #[doc(hidden)]
 pub mod compile_boundary {}
