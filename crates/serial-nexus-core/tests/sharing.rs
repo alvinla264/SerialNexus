@@ -103,7 +103,10 @@ fn sharing_is_off_until_the_owner_starts_it_and_secrets_go_only_to_them() {
         .expect("start sharing");
     assert!(!info.human.credential.is_empty());
     assert!(!info.ai.credential.is_empty());
-    assert_ne!(info.human.credential, info.ai.credential);
+    assert!(
+        info.human.credential != info.ai.credential,
+        "the two Long credentials must be distinct"
+    );
     assert_eq!(info.human.role, PairingRole::Human);
     assert_eq!(info.ai.role, PairingRole::Ai);
     assert!(info.host.host_cert_fingerprint_sha256.len() == 64);
@@ -315,7 +318,10 @@ fn unchecking_revokes_remote_access_immediately_and_keeps_other_sessions() {
 
     // Remote events for the unchecked device stop as well.
     while let Ok(event) = events.try_recv() {
-        assert_ne!(event.device_id(), Some(first_remote.device_id));
+        assert!(
+            event.device_id() != Some(first_remote.device_id),
+            "event after uncheck: {event:?}"
+        );
     }
     first.write(b"after-uncheck\n");
     std::thread::sleep(Duration::from_millis(200));
@@ -416,7 +422,10 @@ fn losing_the_owner_connection_stops_the_listener_and_disconnects_remotes() {
         .start_sharing(ShareBind::new(info.bind.ip(), 0), vec![device.path.clone()])
         .expect("restart");
     assert_ne!(fresh.session_id, info.session_id);
-    assert_ne!(fresh.human.credential, info.human.credential);
+    assert!(
+        fresh.human.credential != info.human.credential,
+        "a fresh session reused the Long Human credential"
+    );
     assert!(RemoteClient::connect(&fresh.host, &info.human, None, Duration::from_secs(3)).is_err());
 }
 
@@ -1326,6 +1335,11 @@ fn a_checked_but_never_opened_device_rejects_a_recycled_node() {
             max_connections: 1,
             max_pending_writes: 1,
         },
+        serial_nexus_protocol::CompactKey::generate().expect("compact"),
+        std::sync::Arc::new(std::sync::Mutex::new(
+            serial_nexus_protocol::CompactAuth::new(),
+        )),
+        1,
     )
     .expect("prepare");
     assert!(prepared.session.authorize(&path_text).is_ok());
@@ -2451,4 +2465,41 @@ fn sharing_restarts_on_the_same_port_while_an_old_connection_is_half_closed() {
     assert_eq!(restarted.bind, info.bind);
     drop(raw);
     owner.stop_sharing().expect("stop again");
+}
+
+/// A local client that is the last attachment must still tell a remote
+/// observer that the shared device closed: the visibility comes from the
+/// active session, not from the closing client's own (absent) remote record.
+#[test]
+fn a_local_last_detach_still_reports_device_closed_to_a_remote_observer() {
+    let core = shared_core();
+    let owner = local_owner(&core);
+    let device = SimulatedDevice::new();
+    let closer = connect(&core.socket, ClientInfo::human("closer"));
+    let opened = closer
+        .open(&device.path, Some(115_200), false)
+        .expect("local attachment");
+    let info = owner
+        .start_sharing(localhost_bind(), vec![device.path.clone()])
+        .expect("share");
+    let observer = remote(&info, PairingRole::Ai, "observer").expect("remote observer");
+    let events = observer.subscribe();
+    // An ordinary local EOF, not an explicit Close: this is the detach path
+    // whose visibility session must come from the active share.
+    assert!(opened.device_id != 0);
+    drop(closer);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        if let Ok(Event::DeviceClosed { device_id, .. }) =
+            events.recv_timeout(Duration::from_millis(100))
+        {
+            closed = device_id == opened.device_id;
+        }
+    }
+    assert!(
+        closed,
+        "a remote observer missed the local last-detach DeviceClosed"
+    );
+    owner.stop_sharing().expect("stop");
 }

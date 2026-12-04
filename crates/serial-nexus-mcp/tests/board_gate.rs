@@ -242,7 +242,7 @@ fn real_board_remote_mcp_stdio_gate() {
 }
 
 /// The coordinator's terminal-first acceptance: a real foreground terminal owns
-/// the sharing session and wrote the AI key through its MCP pairing action.
+/// the sharing session and saved the Long AI credential through its MCP pairing action.
 /// This gate only consumes that file and endpoint; it starts no share and never
 /// changes sharing or unchecks the board.
 #[test]

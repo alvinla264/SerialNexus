@@ -15,10 +15,14 @@
 mod client;
 mod echo;
 mod exchange;
+mod forms;
+mod framing;
 mod host;
 mod mcp;
 mod pty;
 mod redact;
+mod relay;
+mod wire;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,6 +43,10 @@ pub struct Binaries {
     pub terminal: PathBuf,
     pub mcp: PathBuf,
     pub core: PathBuf,
+    /// The separately built, separately named `test-hooks` replay fixture
+    /// (`serial-nexus-core-replay-fixture`). The production `core` above is
+    /// never built with that feature.
+    pub replay_core: PathBuf,
 }
 
 impl Binaries {
@@ -49,7 +57,8 @@ impl Binaries {
         let terminal = directory.join("serial-nexus-terminal");
         let mcp = directory.join("serial-nexus-mcp");
         let core = directory.join("serial-nexus-core");
-        for binary in [&terminal, &mcp, &core] {
+        let replay_core = directory.join("serial-nexus-core-replay-fixture");
+        for binary in [&terminal, &mcp, &core, &replay_core] {
             if !binary.is_file() {
                 return Err(format!("missing binary {}", binary.display()));
             }
@@ -58,6 +67,7 @@ impl Binaries {
             terminal,
             mcp,
             core,
+            replay_core,
         })
     }
 }

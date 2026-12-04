@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use serial_nexus_client::{Client, ClientConfig, ClientInfo, GatewayConfig, GatewayServer};
 use serial_nexus_terminal::app::App;
-use serial_nexus_terminal::input::translate;
+use serial_nexus_terminal::input::translate_for_state;
 use serial_nexus_terminal::render::{render, stream_body_area};
 use serial_nexus_terminal::settings::{SettingsStore, TerminalSettings};
 use serial_nexus_terminal::state::{ClipboardCopy, Notice};
@@ -115,7 +115,11 @@ fn draw_key_for_copy(
 ) -> io::Result<()> {
     use std::io::Write;
     write!(stdout, "\x1b[2J\x1b[H")?;
-    let key_rows = view.key.len().div_ceil(columns.max(1) as usize) + 4;
+    let key_rows = serial_nexus_terminal::render::show_key_required_rows(
+        view.label,
+        &view.key,
+        columns as usize,
+    );
     if key_rows > rows as usize {
         // Never draw a key that does not fit: rows would scroll off and the
         // selection could not contain the whole string. After enlarging, the
@@ -128,18 +132,18 @@ fn draw_key_for_copy(
         stdout.flush()?;
         return Ok(());
     }
-    writeln!(
-        stdout,
-        "SerialNexus {} — select the whole line below and copy it, then press any key to return.",
-        view.label
-    )?;
-    writeln!(stdout)?;
-    // No newline until after the key: the terminal wraps it as one logical
-    // line, which terminals that mark wraps copy without inserting line
-    // breaks.
-    write!(stdout, "{}", view.key)?;
-    writeln!(stdout)?;
-    writeln!(stdout)?;
+    let lines = serial_nexus_terminal::render::show_key_lines(view.label, &view.key);
+    for line in &lines {
+        if line == &view.key {
+            // No trailing newline after the key: the terminal wraps it as one
+            // logical line, and the cursor cannot scroll the warning off.
+            write!(stdout, "{line}")?;
+        } else {
+            // Raw mode keeps the column on LF; emit CRLF so every logical line
+            // starts at column zero and wrapping is predictable.
+            write!(stdout, "{line}\r\n")?;
+        }
+    }
     stdout.flush()
 }
 
@@ -170,9 +174,12 @@ fn event_loop(
         terminal.draw(|frame| {
             let area = frame.area();
             last_area = area;
-            if let Some(body) = stream_body_area(area) {
-                app.resize_stream(body.height as usize, body.width as usize);
-            }
+            // Record the pane geometry on every frame, including a pane too
+            // short to draw: a stale geometry must never authorize a hidden
+            // save, Copy or Refresh confirmation.
+            let body = stream_body_area(area);
+            let right = body.unwrap_or_else(|| serial_nexus_terminal::render::panes(area).right);
+            app.resize_stream(right.height as usize, right.width as usize);
             if let Some((x, y)) = render(&app.state, frame.buffer_mut(), area) {
                 frame.set_cursor_position((x, y));
             }
@@ -181,9 +188,19 @@ fn event_loop(
             return Ok(());
         }
         if event::poll(Duration::from_millis(50))? {
+            // A key handled before the next draw must judge the pane it will be
+            // seen in: Crossterm can deliver a key queued before SIGWINCH, so a
+            // fitting frame's cached geometry must not authorize a save or a
+            // Copy in a pane that has already shrunk.
+            if let Ok((cols, rows)) = crossterm::terminal::size() {
+                serial_nexus_terminal::render::adopt_terminal_geometry(app, cols, rows);
+            }
             match event::read()? {
                 event::Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if let Some(key) = translate(key) {
+                    // Enhanced-protocol repeats are not fresh pairing consent.
+                    // Legacy repeated Enter is harmless too: only Ctrl+S can
+                    // save a candidate that Enter has already enrolled.
+                    if let Some(key) = translate_for_state(&app.state, key) {
                         app.handle_key(key);
                     }
                 }

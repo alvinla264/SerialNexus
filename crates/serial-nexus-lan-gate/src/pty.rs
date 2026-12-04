@@ -1,9 +1,9 @@
 //! A real process on a pseudo-terminal, with its drawn screen.
 //!
 //! Used for the real `serial-nexus-terminal` binary on both containers: the
-//! host's terminal is driven like a human's keyboard with the side effects
-//! read from the screen, and the client's terminal is only kept alive because
-//! it hosts the MCP gateway. `vt100` turns what the child wrote back into the
+//! terminals are driven like a human's keyboard with the side effects read
+//! from the screen. The receiving terminal also hosts the MCP gateway.
+//! `vt100` turns what the child wrote back into the
 //! screen a human would see.
 //!
 //! Diagnostics never include the screen: the host's pairing view is on it.
@@ -146,6 +146,27 @@ impl Tui {
             .write_all(bytes)
             .and_then(|()| self.master.flush())
             .map_err(|error| format!("cannot type into the terminal: {error}"))
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), String> {
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        self.parser
+            .lock()
+            .expect("screen lock")
+            .set_size(rows, cols);
+        self.rows = rows;
+        self.cols = cols;
+        // Linux delivers SIGWINCH to the PTY's foreground process group.
+        if unsafe { nix::libc::ioctl(self.master.as_raw_fd(), nix::libc::TIOCSWINSZ, &size) } == -1
+        {
+            return Err(io_error(io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// A left click at a zero-based screen cell, as SGR mouse reporting.

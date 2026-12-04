@@ -11,7 +11,9 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+pub mod compact;
 pub mod share;
+pub use compact::*;
 pub use share::*;
 
 /// Version of the client/core protocol.
@@ -53,6 +55,10 @@ pub enum ProtocolError {
     BadBase64(String),
     #[error("empty message")]
     Empty,
+    #[error("compact frame after authentication")]
+    CompactAfterAuth,
+    #[error("invalid compact payload")]
+    InvalidCompactPayload,
 }
 
 /// Who a client is. The core uses this to decide whether writes need control.
@@ -132,6 +138,9 @@ pub enum Request {
     /// Stop sharing, disconnect every remote client and revoke credentials.
     /// Local owner only.
     ShareStop,
+    /// Rotate the compact sharing key, both long credentials and the TLS material,
+    /// disconnect every remote client and keep the listener. Local owner only.
+    ShareRotateKeys,
     /// Add detected devices to the owner's session allowlist. Local owner only.
     ShareCheck(ShareDevicesParams),
     /// Replace the whole allowlist atomically. Local owner only.
@@ -281,6 +290,11 @@ pub struct HelloResult {
     pub core_version: String,
     pub socket: String,
     pub limits: Limits,
+    /// Local owner operations return a real compact sharing key. Older cores
+    /// omit this capability; clients must not request key-bearing owner replies
+    /// from them. This does not negotiate or restrict Long remote TLS access.
+    #[serde(default)]
+    pub compact_sharing: bool,
 }
 
 /// Bounded defaults the core applies, reported so clients can document them.

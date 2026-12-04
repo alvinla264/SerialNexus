@@ -176,7 +176,7 @@ if hline '  pull_request:' "$ci_clean" &&
     hline '  test:' "$ci_clean" &&
     hline '  release:' "$ci_clean" &&
     hline '    name: cargo fmt --all --check' "$ci_clean" &&
-    hline '    name: cargo clippy --workspace --all-targets -- -D warnings' "$ci_clean" &&
+    hline '    name: cargo clippy --workspace --all-targets --all-features -- -D warnings' "$ci_clean" &&
     hline "    name: cargo test --workspace (\${{ matrix.toolchain }})" "$ci_clean" &&
     hline "    name: cargo build --workspace --release (\${{ matrix.toolchain }})" "$ci_clean" &&
     [ "$(count_exact '        toolchain: [stable, 1.85.0]' "$ci_clean")" = "2" ]; then

@@ -133,13 +133,16 @@ these words in their tool names and user-facing text.
 - **Pairing credential**: a random, high-entropy secret generated fresh for each
   sharing session, one for human clients and a distinct one for AI clients. Its
   role is decided by the core from which credential matched, never by the
-  client. Returned once, only to the local owner.
+  client. The owner-response flow returns them once to the local owner; the
+  intentional compact AI-enrollment flow returns the existing session AI
+  credential in an authenticated remote payload (never a new credential).
 - **Paired host**: the host information a remote client needs to authenticate
   the core: the session certificate authority, the host certificate's SHA-256
   fingerprint and the exact address to dial. A different certificate is never
   accepted silently.
-- **Remote client**: a client connected over TLS to a sharing session, using a
-  pairing credential. It sees only checked devices and cannot control sharing.
+- **Remote client**: a client connected over TLS to a sharing session,
+  authenticated by a Long pairing credential or a compact Human Connect proof.
+  It sees only checked devices and cannot control sharing.
 - **Remote frame**: one length-prefixed JSON message on a remote connection
   (4-byte big-endian length, then that many bytes), bounded to keep one peer
   from exhausting memory.
@@ -152,20 +155,50 @@ LAN sharing and remote-client terms (the core contract is in
   applies neither.
 - **Pairing information**: what a remote client needs for one session: the
   bound endpoint, host name, CA certificate, pinned host certificate
-  fingerprint and one credential. Shown only to the owner.
-- **Human credential** and **MCP credential**: the two distinct secrets a
-  session generates. The core derives the remote client's role from which one
+  fingerprint and one Long credential. The owner can display it; verified
+  compact AI enrollment returns only the AI pairing information to the enrolling
+  client, not the owner's Human credential.
+- **Human credential** and **MCP credential**: the two distinct Long
+  authentication secrets a session generates. The core derives the remote client's role from which one
   matched; neither is persisted by the host or sent to a device.
-- **Sharing key**: one bounded, versioned string (`snx1.<role>.<base64url>`)
+- **Long sharing key**: one bounded, versioned string (`snx1.<role>.<base64url>`)
   that bundles the host name, CA certificate, pinned certificate fingerprint
-  and exactly one **pairing credential**. The role is part of the key, so a
-  human key and an MCP/AI key are distinct and cannot be used for the other
+  and exactly one **pairing credential**. A long key names its role, so a long
+  Human key and a long MCP/AI key are distinct and cannot be used for the other
   role. A key is password-equivalent: memory-only in the receiving terminal,
   never logged or sent to a device, and stale keys fail once sharing restarts.
-- **Human key** and **MCP/AI key**: the two sharing keys the **Share page**
-  shows while sharing is active. The human key goes with the address and port
-  into another terminal's **Connect form**; the AI key goes with them into the
-  **MCP pairing form**.
+- **Compact sharing key** (or **sharing key**): one 22-character,
+  case-sensitive base58 string holding exactly 128 bits of CSPRNG output. It is
+  a pre-shared secret that authenticates a mutual HMAC proof inside the
+  existing TLS 1.3 connection, bound to that connection's exporter. It is not a
+  truncated long key. **One key deliberately grants both capabilities**:
+  **Human Connect** from the Connect form and **AI enrollment** from the MCP
+  pairing form. Possession is the grant; the key never separates Human from AI.
+  The Share page shows one key with a mandatory combined-access warning; it
+  appears only there and in the two pairing forms, never in notices or logs.
+- **Capability**: one permitted compact pairing action: Human Connect or AI
+  enrollment. A compact sharing key grants both; choosing a capability selects
+  the action, not a separate authority or a different kind of key.
+- **Human Connect**: the compact capability `(human, session)`, which
+  authorises a normal remote Human session directly. It is selected by using
+  the key in the Connect form.
+- **AI enrollment**: the compact capability `(ai, enroll)`, which returns the
+  session's normal long AI credential plus the paired host; it grants no device
+  access by itself and closes the compact connection. The issued long credential
+  keeps working until Refresh keys, endpoint handover or Stop sharing.
+- **Long Human key** and **Long MCP/AI key**: the two distinct `snx1` sharing
+  keys shown under the **Long format**. Each still authenticates its own role
+  and pins the host CA and leaf; they are unchanged by the compact key and are
+  never interchangeable with it.
+- **Refresh keys**: the Share page's explicit, confirmed action that rotates
+  the one compact sharing key, both long credentials and the TLS material,
+  resets the compact cooldown and disconnects every remote client while keeping
+  the listener, session id, checked devices and owner. Compact keys never expire
+  on a timer; they stop working on Refresh, Stop, owner loss or crash. Refresh
+  also invalidates an AI credential issued by compact enrollment.
+- **Compact cooldown**: five failed compact proofs pause *new compact pairing*
+  for 60 seconds. It never disconnects existing clients and never affects long
+  keys; it survives an endpoint handover and is replaced on Refresh.
 - **Share page**: the owner-only right-pane view (`s`/`p` or the sidebar's
   Share button) with the address, port, device checklist and explicit Start and
   Stop buttons. Opening the page selects nothing on the network; Start with an
@@ -175,22 +208,29 @@ LAN sharing and remote-client terms (the core contract is in
   before the settings file is published, so a bind or persistence failure keeps
   the old listener, long keys and remote clients active with the draft retained.
   A successful handover disconnects old remote clients and issues fresh long
-  keys. The active state shows its bound address and distinct sharing keys;
+  keys. The active state shows its bound address, the one compact sharing key
+  with its combined-access warning, and the two long keys in Long format;
   visible Copy and Show key buttons ask for OSC 52 copying or display a key as
   one soft-wrapped line when clipboard escapes are ignored. The **older host fields**
   (host name, fingerprint, CA certificate and the separate raw credentials) for
   a terminal that predates keys.
 - **Connect form**: the remote terminal's memory-only page for a host address,
-  port and one human sharing key, with explicit Connect and Clear key buttons;
-  Clear removes the complete key and keeps the endpoint. Opening the page never
-  connects. `Ctrl+A` switches it to the older host fields
+  port and one sharing key (the default Compact form opens a Human session; the
+  Long view has a distinct Human key), with explicit Connect and Clear key buttons;
+  Clear removes the complete key and keeps the endpoint. Opening the page does
+  not dial a host. `Ctrl+A` switches it to the older host fields
   (address, port, CA certificate, fingerprint and human credential) for a host
   that predates keys. A wrong certificate or key is refused rather than
   trusted.
 - **MCP pairing form**: the terminal's explicit action (`m` in the sidebar) to
-  save an endpoint's address, port and AI key into the owner-only **pairing
-  file**. It never connects, requests control or changes sharing, and replacing
-  an existing endpoint asks first.
+  pair an endpoint's address and port. A Long `snx1` MCP/AI key saves after
+  explicit consent. The compact sharing key is used to perform the
+  user-initiated **AI enrollment** exchange, then save only the verified Long
+  AI credential and host trust material into the owner-only **pairing file**
+  after distinct save consent; the compact key itself is never written there.
+  It never requests control or changes sharing. Add and Replace name the full
+  endpoint in a separate confirmation; Enter enrolls, while Ctrl+S approves the
+  save only when that confirmation can be displayed in full.
 - **Endpoint**: one connected host. `Local` is this machine's core; each
   connected remote host is a separate endpoint with its own transport and
   grouping heading. A **session key** is an endpoint plus that host's device

@@ -299,9 +299,9 @@ pub struct PairedHost {
     pub host_cert_fingerprint_sha256: String,
 }
 
-/// Everything the local owner needs to pair remote clients. Returned once, in
-/// the answer to [`Request::ShareStart`](crate::Request::ShareStart), and
-/// never again or to anyone else.
+/// Everything the local owner needs to pair remote clients. Returned only to
+/// that owner on Start, Refresh and successful endpoint handover. A separate
+/// compact AI enrollment returns only the current AI credential and host trust.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareSessionInfo {
     pub session_id: String,
@@ -309,15 +309,18 @@ pub struct ShareSessionInfo {
     pub host: PairedHost,
     pub human: PairingSecret,
     pub ai: PairingSecret,
+    /// One compact sharing key (22 base58 characters), shown by default.
+    /// It authorizes both a Human Connect session and AI enrollment.
+    pub compact: crate::compact::CompactKey,
 }
 
-/// Version of the single-string sharing key.
+/// Version of the Long single-string sharing key.
 ///
-/// A sharing key bundles what a remote client needs to authenticate one host:
-/// the host's TLS name, the session certificate authority and pinned host
-/// certificate, plus exactly one pairing credential. It is the normal way to
-/// pair a human terminal or an MCP client; the individual fields remain
-/// available for older clients.
+/// A Long sharing key bundles independently authenticated host trust: the TLS
+/// name, session certificate authority, pinned leaf and exactly one role
+/// credential. The default Compact sharing key instead proves both peers know
+/// the same key using an exporter-bound proof; it carries no CA or pin.
+/// Individual Long fields remain available for older clients.
 pub const SHARING_KEY_VERSION: u32 = 1;
 
 /// Most a sharing key may be, in bytes. The certificate authority dominates
@@ -533,8 +536,8 @@ impl SharingKey {
         Ok(key)
     }
 
-    /// Read a key and require it to pair as `expected`, so a human key can
-    /// never be used where an AI key belongs (or the reverse).
+    /// Read a Long key and require its role to match `expected`, so a Long Human
+    /// key can never be used where a Long AI key belongs (or the reverse).
     pub fn parse_for(text: &str, expected: PairingRole) -> Result<Self, SharingKeyError> {
         let key = Self::parse(text)?;
         if key.secret.role != expected {
@@ -680,12 +683,36 @@ pub struct ShareStopped {
 ///
 /// The role is not part of this message: the core derives it from which
 /// credential matched, so a client can never ask for more than it paired for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteAuth {
     pub credential: String,
     pub protocol: u32,
     #[serde(default)]
     pub client: Option<ClientInfo>,
+}
+
+impl std::fmt::Debug for RemoteAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAuth")
+            .field("credential", &"<redacted>")
+            .field("protocol", &self.protocol)
+            .field("client", &self.client)
+            .finish()
+    }
+}
+
+#[test]
+fn remote_auth_debug_redacts_credentials() {
+    let credential = "synthetic-auth-credential";
+    let auth = RemoteAuth {
+        credential: credential.into(),
+        protocol: SHARE_PROTOCOL_VERSION,
+        client: None,
+    };
+    assert!(
+        !format!("{auth:?}").contains(credential),
+        "legacy authentication Debug disclosed its credential"
+    );
 }
 
 /// Answer to [`RemoteAuth`]. Never contains a credential.
@@ -762,6 +789,11 @@ pub fn read_frame<R: Read>(reader: &mut R, max: usize) -> io::Result<Option<Vec<
 
 impl RemoteRequestMessage {
     pub fn decode(body: &[u8]) -> Result<Self, ProtocolError> {
+        // A top-level `cx` after authentication is always fatal on both
+        // authenticated paths; the request parser is otherwise permissive.
+        if crate::compact::has_top_level_cx(body) {
+            return Err(ProtocolError::CompactAfterAuth);
+        }
         let message: RequestMessage = serde_json::from_slice(body)?;
         Ok(Self(message))
     }
@@ -1180,8 +1212,22 @@ pub mod tlsio {
         deadline: Instant,
     ) -> io::Result<()> {
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the TLS flush deadline expired",
+                ));
+            }
             match connection.write_tls(tcp) {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the TLS flush deadline expired",
+                        ));
+                    }
+                    return Ok(());
+                }
                 Ok(_) => continue,
                 Err(error)
                     if matches!(

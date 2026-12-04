@@ -138,6 +138,15 @@ pub fn stream_body_area(area: Rect) -> Option<Rect> {
     (right.width > 0 && right.height > 0).then_some(right)
 }
 
+/// Adopt the terminal's *current* geometry for consent guards. The event loop
+/// calls this before dispatching a key, so a Ctrl+S queued before the redraw
+/// of a shrink is still judged against the pane it will be seen in.
+pub fn adopt_terminal_geometry(app: &mut crate::app::App, cols: u16, rows: u16) {
+    let area = Rect::new(0, 0, cols, rows);
+    let right = stream_body_area(area).unwrap_or_else(|| panes(area).right);
+    app.resize_stream(right.height as usize, right.width as usize);
+}
+
 /// The sidebar's rows: a title, the device list, and the Share, Connect and
 /// Settings buttons, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,17 +375,63 @@ pub struct ShareLayout {
     pub hints: Rect,
 }
 
+const REFRESH_DISCLOSURE: &str = "Rotate the sharing key, both long credentials and TLS material, and disconnect every remote Human and AI client?";
+
+/// Consent is available only when the entire disclosure and control fit.
+pub fn refresh_disclosure_fits(state: &AppState) -> bool {
+    let right = Rect::new(
+        0,
+        0,
+        state.cols().min(u16::MAX as usize) as u16,
+        state.rows().min(u16::MAX as usize) as u16,
+    );
+    let Some(layout) = share_layout(state, right) else {
+        return false;
+    };
+    let required = wrap_line(
+        &format!(" {REFRESH_DISCLOSURE} "),
+        right.width.max(1) as usize,
+    )
+    .len();
+    layout
+        .error
+        .is_some_and(|area| area.height as usize >= required)
+        && layout.form.height > 0
+        && right.width as usize >= "▸ [ Confirm refresh ]".chars().count()
+}
+
 fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     if right.height < 2 || right.width < 12 {
         return None;
     }
     let title_height = if right.height >= 3 { 1 } else { 0 };
     let hints_height = if right.height >= 5 { 1 } else { 0 };
-    let error_height = u16::from(
-        (state.share_error.is_some()
-            || state.share_confirm == Some(crate::state::ShareConfirm::Rebind))
-            && right.height >= 2,
+    let confirmation = matches!(
+        state.share_confirm,
+        Some(crate::state::ShareConfirm::Rebind | crate::state::ShareConfirm::Refresh)
     );
+    let error_height = if right.height < 2 {
+        0
+    } else if confirmation {
+        let text = match state.share_confirm {
+            Some(crate::state::ShareConfirm::Rebind) => {
+                "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
+            }
+            Some(crate::state::ShareConfirm::Refresh) => {
+                REFRESH_DISCLOSURE
+            }
+            _ => "",
+        };
+        wrap_line(&format!(" {text} "), right.width.max(1) as usize)
+            .len()
+            .min(right.height.saturating_sub(2) as usize) as u16
+    } else if let Some(error) = state.share_error.as_deref() {
+        wrap_line(&format!(" {error} "), right.width.max(1) as usize)
+            .len()
+            .min(right.height.saturating_sub(1) as usize) as u16
+    } else {
+        0
+    };
     let content_height = right
         .height
         .saturating_sub(title_height + hints_height + error_height);
@@ -385,24 +440,52 @@ fn share_layout(state: &AppState, right: Rect) -> Option<ShareLayout> {
     // session is running, reserve at least three rows for its keys/details;
     // the form scrolls to keep the selected row visible.
     let detail_reserve = if state.sharing.active && state.sharing.pairing.is_some() {
-        content_height.saturating_sub(1).min(3)
+        let compact = !state.pairing_long && cfg!(feature = "compact-keys");
+        content_height
+            .saturating_sub(1)
+            .min(if compact { 16 } else { 3 })
     } else {
         0
     };
     let form_height = rows.min(content_height.saturating_sub(detail_reserve).max(1));
     let title = Rect::new(right.x, right.y, right.width, title_height);
-    let form = Rect::new(right.x, right.y + title_height, right.width, form_height);
-    let details_y = form.y + form.height;
+    let compact_disclosure = state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys");
+    let (form, details) = if compact_disclosure {
+        // The mandatory warning and key must be above the Copy/Show rows, so
+        // the disclosure occupies the upper details area and the form follows.
+        let details_height = content_height.saturating_sub(form_height);
+        (
+            Rect::new(
+                right.x,
+                right.y + title_height + details_height,
+                right.width,
+                form_height,
+            ),
+            Rect::new(right.x, right.y + title_height, right.width, details_height),
+        )
+    } else {
+        let details_height = content_height.saturating_sub(form_height);
+        (
+            Rect::new(right.x, right.y + title_height, right.width, form_height),
+            Rect::new(
+                right.x,
+                right.y + title_height + form_height,
+                right.width,
+                details_height,
+            ),
+        )
+    };
     let error = (error_height > 0).then(|| {
         Rect::new(
             right.x,
             right.y + title_height + content_height,
             right.width,
-            1,
+            error_height,
         )
     });
-    let details_height = content_height.saturating_sub(form_height);
-    let details = Rect::new(right.x, details_y, right.width, details_height);
     let hints = Rect::new(
         right.x,
         right.y + right.height - hints_height,
@@ -1056,12 +1139,95 @@ fn draw_settings(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
     Some((column, layout.rows.y + (row - first) as u16))
 }
 
+/// The mandatory combined-access warning. Kept as one shared value for the
+/// Share panel and the selectable Show screen; it carries no secret.
+pub const COMPACT_WARNING_LINES: [&str; 3] = [
+    "One sharing key: a Human client can connect, and an AI peer can enroll.",
+    "Anyone who has it can do both and can pretend to be this host.",
+    "An AI enrollment also receives this session's AI credential; it works until Refresh keys, endpoint handover, or Stop sharing.",
+];
+
+/// Warning, blank, key label and key: the non-scrolling compact disclosure.
+pub fn compact_disclosure_lines(pairing: &serial_nexus_protocol::ShareSessionInfo) -> Vec<String> {
+    let mut lines: Vec<String> = COMPACT_WARNING_LINES
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+    lines.push(String::new());
+    lines.push(
+        "Sharing key (compact, 22 characters; enter it with the address and port in the Connect form to open a Human session, or in the MCP pairing form to enroll an AI peer):"
+            .to_string(),
+    );
+    lines.push(format!("  {}", pairing.compact.encode()));
+    lines
+}
+
+/// Wrapped rows needed by the compact disclosure at `width`.
+pub fn compact_disclosure_rows(
+    pairing: &serial_nexus_protocol::ShareSessionInfo,
+    width: usize,
+) -> usize {
+    compact_disclosure_lines(pairing)
+        .iter()
+        .flat_map(|line| wrap_line(line, width.max(1)))
+        .count()
+}
+
+/// Whether the full warning and the full key fit in the compact details rect.
+pub fn compact_disclosure_fits(state: &AppState) -> bool {
+    if state.pairing_long || !cfg!(feature = "compact-keys") {
+        return true;
+    }
+    let Some(pairing) = state.sharing.pairing.as_ref() else {
+        return true;
+    };
+    // AppState already holds the right-pane dimensions; do not split again.
+    let right = Rect::new(
+        0,
+        0,
+        state.cols().min(u16::MAX as usize) as u16,
+        state.rows().min(u16::MAX as usize) as u16,
+    );
+    let Some(layout) = share_layout(state, right) else {
+        return false;
+    };
+    layout.details.height as usize
+        >= compact_disclosure_rows(pairing, layout.details.width.max(1) as usize)
+}
+
+/// Every line the full-screen Show surface emits, in order. The warning is
+/// shared with the Share panel, and sizing wraps these exact strings.
+pub fn show_key_lines(label: &str, key: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if label == "sharing key" {
+        lines.extend(COMPACT_WARNING_LINES.iter().map(|line| (*line).to_string()));
+        lines.push(String::new());
+    }
+    lines.push(format!(
+        "SerialNexus {label} — select the whole line below and copy it, then press any key to return."
+    ));
+    lines.push(String::new());
+    lines.push(key.to_string());
+    lines
+}
+
+/// Rows required by the full-screen Show surface, including wrapped warning,
+/// title and the trailing blank line.
+pub fn show_key_required_rows(label: &str, key: &str, columns: usize) -> usize {
+    show_key_lines(label, key)
+        .iter()
+        .map(|line| wrap_line(line, columns.max(1)).len())
+        .sum()
+}
+
 /// The Share page's key text, before wrapping. Bounded and secret-bearing:
-/// only the owner's Share page draws it.
+/// only the owner's Share page draws it; the shared warning constant above is
+/// not secret.
 ///
-/// The normal view shows two labelled, distinct sharing keys, one per role.
-/// The advanced view shows the separate host certificate, fingerprint and
-/// credentials an older terminal needs. Neither is ever written anywhere.
+/// The compact view shows one sharing key and its combined-access warning; the
+/// Long view shows two labelled, distinct role keys. The advanced view shows
+/// the separate host certificate, fingerprint and credentials an older
+/// terminal needs. None of it is ever written anywhere.
 fn pairing_lines(state: &AppState) -> Vec<String> {
     let Some(pairing) = &state.sharing.pairing else {
         return Vec::new();
@@ -1082,6 +1248,12 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         "Firewall and router settings decide who can reach this address; this terminal only listens on it.".to_string(),
         String::new(),
     ];
+    let compact_view = !state.pairing_long && cfg!(feature = "compact-keys");
+    if compact_view {
+        // The combined-access warning and key are the first, fixed content of
+        // this panel, before any status preamble and the Advanced fields.
+        lines.splice(0..0, compact_disclosure_lines(pairing));
+    }
     if state.pairing_advanced {
         lines.push("Older host fields (for terminals without sharing keys):".to_string());
         lines.push(format!("  host name: {}", pairing.host.host_name));
@@ -1099,20 +1271,20 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
         lines.push(String::new());
         lines.push("  MCP (AI) credential:".to_string());
         lines.push(format!("    {}", pairing.ai.credential));
-    } else {
+    } else if state.pairing_long || !cfg!(feature = "compact-keys") {
         match (
             SharingKey::encode(&pairing.host, &pairing.human),
             SharingKey::encode(&pairing.host, &pairing.ai),
         ) {
             (Ok(human), Ok(ai)) => {
                 lines.push(
-                    "Human terminal key (with the address and port, into another terminal's Connect form):"
+                    "Human terminal key (long snx1, independently authenticated host; with the address and port, into another terminal's Connect form):"
                         .to_string(),
                 );
                 lines.push(format!("  {human}"));
                 lines.push(String::new());
                 lines.push(
-                    "MCP/AI key (with the address and port, into this terminal's MCP pairing form):"
+                    "MCP/AI key (long snx1; with the address and port, into this terminal's MCP pairing form):"
                         .to_string(),
                 );
                 lines.push(format!("  {ai}"));
@@ -1134,7 +1306,7 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     }
     lines.push(String::new());
     lines.push(
-        "Each key is a password: it is shown only here, is never saved or sent to a device, and stops working when sharing stops."
+        "Each key is a password: it is shown only here, is never written by the Share page or sent to a device, and stops working when sharing stops. The MCP pairing form separately saves only the Long AI credential, after its own Ctrl+S approval."
             .to_string(),
     );
     lines.push(
@@ -1143,6 +1315,15 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
     );
     lines.push(
         "If the terminal ignores the clipboard escape (OSC 52 disabled), use a visible Show key button to display one key as a single soft-wrapped line: select that line, then press any key. Enlarge the pane first if it is too short for the whole line."
+            .to_string(),
+    );
+    lines.push(String::new());
+    lines.push(
+        "The sharing key expires only on Refresh keys or Stop sharing, not on a timer. Any holder can impersonate this host to another holder of the same key (it is a shared secret, not a host identity). A legitimate AI enrollment works only until this host's next Refresh, handover or Stop. If someone else enrolls you to a rogue host, that saved trust keeps working after this host refreshes or stops until you delete it. Use the Long format for an independently authenticated host."
+            .to_string(),
+    );
+    lines.push(
+        "Five failed compact attempts pause new compact pairing for 60 seconds; existing clients and long keys keep working."
             .to_string(),
     );
     if state.pairing_advanced {
@@ -1163,6 +1344,42 @@ fn pairing_lines(state: &AppState) -> Vec<String> {
 /// The highest useful scroll offset for the Share page's key/details area,
 /// sized to the pane it is actually drawn in.
 pub fn share_max_scroll(state: &AppState) -> usize {
+    if state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys")
+    {
+        // The warning and key are fixed at the top; only the remaining detail
+        // lines scroll, never the disclosure itself.
+        let Some(pairing) = state.sharing.pairing.as_ref() else {
+            return 0;
+        };
+        let right = Rect::new(
+            0,
+            0,
+            state.cols().min(u16::MAX as usize) as u16,
+            state.rows().min(u16::MAX as usize) as u16,
+        );
+        let Some(layout) = share_layout(state, right) else {
+            return 0;
+        };
+        let width = layout.details.width.max(1) as usize;
+        let disclosure = compact_disclosure_rows(pairing, width);
+        let height = layout.details.height as usize;
+        if height <= disclosure {
+            return COMPACT_WARNING_LINES
+                .iter()
+                .map(|line| wrap_line(line, width).len())
+                .sum::<usize>()
+                .saturating_sub(height.max(1));
+        }
+        let rest = pairing_lines(state)
+            .iter()
+            .flat_map(|line| wrap_line(line, width))
+            .count()
+            .saturating_sub(disclosure);
+        return rest.saturating_sub(height - disclosure);
+    }
     // AppState's rows/cols are already the right-pane size.
     let right = Rect::new(
         0,
@@ -1184,6 +1401,15 @@ pub fn share_max_scroll(state: &AppState) -> usize {
 /// The highest useful pairing scroll offset for the current pane size. Keeping
 /// navigation clamped stops invisible overscroll from trapping the view.
 pub fn pairing_max_scroll(state: &AppState) -> usize {
+    if state.sharing.active
+        && state.sharing.pairing.is_some()
+        && !state.pairing_long
+        && cfg!(feature = "compact-keys")
+    {
+        // The combined-access warning is the first panel content; keep it on
+        // screen for as long as the compact key's Copy/Show controls exist.
+        return 0;
+    }
     let width = state.cols().max(1);
     let lines = pairing_lines(state)
         .iter()
@@ -1193,7 +1419,8 @@ pub fn pairing_max_scroll(state: &AppState) -> usize {
 }
 
 /// The owner's Share page: the address, port and device checklist with
-/// explicit Start/Stop controls, then the running session's keys. Opening the
+/// explicit Start/Stop controls, then the running session's one compact key
+/// (with its combined-access warning) and the Long-format keys. Opening the
 /// page never acts; every network action is a separate button that may need a
 /// second, explicit confirmation.
 fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16, u16)> {
@@ -1318,10 +1545,44 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
                 }
             }
             crate::state::ShareRow::Cancel => format!("{marker} [ Cancel ]"),
-            crate::state::ShareRow::CopyHuman => format!("{marker} [ Copy human key ]"),
+            crate::state::ShareRow::CopyHuman => {
+                if state.pairing_long || !cfg!(feature = "compact-keys") {
+                    format!("{marker} [ Copy human key ]")
+                } else if !compact_disclosure_fits(state) {
+                    format!("{marker} [ Enlarge pane to show key ]")
+                } else {
+                    format!("{marker} [ Copy sharing key ]")
+                }
+            }
             crate::state::ShareRow::CopyAi => format!("{marker} [ Copy MCP/AI key ]"),
-            crate::state::ShareRow::ShowHuman => format!("{marker} [ Show human key ]"),
+            crate::state::ShareRow::ShowHuman => {
+                if state.pairing_long || !cfg!(feature = "compact-keys") {
+                    format!("{marker} [ Show human key ]")
+                } else {
+                    // Show has its own full-screen fit check, independent of
+                    // the split panel's disclosure capacity.
+                    format!("{marker} [ Show sharing key ]")
+                }
+            }
             crate::state::ShareRow::ShowAi => format!("{marker} [ Show MCP/AI key ]"),
+            crate::state::ShareRow::KeyFormat => {
+                if state.pairing_long {
+                    format!("{marker} [ Format: Long (snx1) ]")
+                } else {
+                    format!("{marker} [ Format: Compact (22 characters) ]")
+                }
+            }
+            crate::state::ShareRow::RefreshKeys => {
+                if state.share_confirm == Some(crate::state::ShareConfirm::Refresh) {
+                    if refresh_disclosure_fits(state) {
+                        format!("{marker} [ Confirm refresh ]")
+                    } else {
+                        format!("{marker} [ Enlarge to confirm ]")
+                    }
+                } else {
+                    format!("{marker} [ Refresh keys ]  rotates all keys and disconnects clients")
+                }
+            }
             crate::state::ShareRow::Advanced => {
                 if state.pairing_advanced {
                     format!("{marker} [ Hide older host fields ]")
@@ -1341,7 +1602,56 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
         }
     }
     if layout.details.height > 0 {
-        if state.sharing.active && state.sharing.pairing.is_some() {
+        if state.sharing.active
+            && state.sharing.pairing.is_some()
+            && !state.pairing_long
+            && cfg!(feature = "compact-keys")
+            && !compact_disclosure_fits(state)
+        {
+            // Scroll the complete warning when the pane is too short. Key
+            // characters and Copy stay withheld; Show checks its own surface.
+            let width = layout.details.width.max(1) as usize;
+            let mut row = 0usize;
+            let warning: Vec<String> = COMPACT_WARNING_LINES
+                .iter()
+                .flat_map(|line| wrap_line(line, width))
+                .collect();
+            let offset = state
+                .pairing_scroll
+                .min(warning.len().saturating_sub(layout.details.height as usize));
+            for text in warning.iter().skip(offset) {
+                if row >= layout.details.height as usize {
+                    break;
+                }
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    text,
+                    RStyle::default(),
+                );
+                row += 1;
+            }
+            if row < layout.details.height as usize {
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    " Enlarge this pane to show the sharing key. ",
+                    dim(),
+                );
+            }
+        } else if state.sharing.active && state.sharing.pairing.is_some() {
             let lines = pairing_lines(state);
             let width = layout.details.width.max(1) as usize;
             let wrapped: Vec<String> = lines
@@ -1349,17 +1659,46 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
                 .flat_map(|line| wrap_line(line, width))
                 .collect();
             let height = layout.details.height as usize;
-            let max_first = wrapped.len().saturating_sub(height);
-            let first_detail = state.pairing_scroll.min(max_first);
-            for row in 0..height {
-                let Some(text) = wrapped.get(first_detail + row) else {
+            let compact = !state.pairing_long && cfg!(feature = "compact-keys");
+            let disclosure = if compact {
+                state
+                    .sharing
+                    .pairing
+                    .as_ref()
+                    .map(|pairing| compact_disclosure_rows(pairing, width))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let (fixed, rest) = wrapped.split_at(disclosure.min(wrapped.len()));
+            let fixed_rows = fixed.len().min(height);
+            for (row, text) in fixed.iter().take(fixed_rows).enumerate() {
+                put(
+                    buffer,
+                    Rect::new(
+                        layout.details.x,
+                        layout.details.y + row as u16,
+                        layout.details.width,
+                        1,
+                    ),
+                    0,
+                    text,
+                    RStyle::default(),
+                );
+            }
+            let available = height.saturating_sub(fixed_rows);
+            let first_detail = state
+                .pairing_scroll
+                .min(rest.len().saturating_sub(available));
+            for row in 0..available {
+                let Some(text) = rest.get(first_detail + row) else {
                     break;
                 };
                 put(
                     buffer,
                     Rect::new(
                         layout.details.x,
-                        layout.details.y + row as u16,
+                        layout.details.y + (fixed_rows + row) as u16,
                         layout.details.width,
                         1,
                     ),
@@ -1382,17 +1721,32 @@ fn draw_share(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16,
     let mut error_shown = false;
     if let Some(error) = layout.error {
         let rebind_warning = state.share_confirm == Some(crate::state::ShareConfirm::Rebind);
+        let refresh_warning = state.share_confirm == Some(crate::state::ShareConfirm::Refresh);
         let text = state.share_error.as_deref().unwrap_or(if rebind_warning {
-            "Remote clients disconnect; fresh long keys are issued."
+            "Remote clients disconnect; fresh long keys are issued; the compact sharing key is preserved."
+        } else if refresh_warning {
+            REFRESH_DISCLOSURE
         } else {
             ""
         });
-        let style = if rebind_warning {
+        let style = if rebind_warning || refresh_warning {
             RStyle::default().fg(RColor::Black).bg(RColor::Yellow)
         } else {
             error_style
         };
-        put(buffer, error, 0, &format!(" {text} "), style);
+        for (row, line) in wrap_line(&format!(" {text} "), error.width.max(1) as usize)
+            .iter()
+            .take(error.height as usize)
+            .enumerate()
+        {
+            put(
+                buffer,
+                Rect::new(error.x, error.y + row as u16, error.width, 1),
+                0,
+                line,
+                style,
+            );
+        }
         error_shown = true;
     } else if let Some(error) = &state.share_error {
         // A short page has no dedicated error row; the hint row carries the
@@ -1637,7 +1991,7 @@ fn draw_connect(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u1
     };
     if layout.title.height > 0 {
         let title = match form.mode {
-            FormMode::Key => " Connect · sharing key ",
+            FormMode::Key => " Connect · Human session with sharing key ",
             FormMode::Advanced => " Connect · older host fields (Ctrl+A for a key) ",
         };
         let title_style = focus_title_style(state.focus == Focus::Right);
@@ -1719,8 +2073,40 @@ fn draw_connect(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u1
     cursor.or(Some((area.x + 1, area.y)))
 }
 
-/// The MCP/AI pairing form: address, port and one AI sharing key, saved to the
-/// owner-only pairing file. The key is masked and never dialled from here.
+fn mcp_confirmation_lines(state: &AppState, width: usize) -> Vec<String> {
+    let Some(form) = &state.mcp_pair else {
+        return Vec::new();
+    };
+    let mut lines: Vec<_> = form
+        .pending_prompt
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .flat_map(|line| wrap_line(line, width.max(1)))
+        .collect();
+    if let Some(error) = form
+        .error
+        .as_deref()
+        .filter(|error| Some(*error) != form.pending_prompt.as_deref())
+    {
+        lines.extend(wrap_line(error, width.max(1)));
+    }
+    lines
+}
+
+/// Sizing uses the exact wrapped text the dedicated confirmation view draws.
+/// A clipped endpoint or action can never authorize persistence.
+pub fn mcp_confirmation_fits(state: &AppState) -> bool {
+    state.cols() > 0
+        && state
+            .mcp_pair
+            .as_ref()
+            .is_some_and(|form| form.confirm_replace)
+        && mcp_confirmation_lines(state, state.cols()).len() <= state.rows()
+}
+
+/// The MCP/AI pairing form: compact enrollment first, then a separate,
+/// explicit Add/Replace confirmation before writing the owner-only file.
 fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u16, u16)> {
     let Some(form) = &state.mcp_pair else {
         put(
@@ -1732,6 +2118,25 @@ fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
         );
         return Some((area.x + 1, area.y));
     };
+    if form.confirm_replace {
+        let lines = mcp_confirmation_lines(state, area.width as usize);
+        let fits = area.width > 0 && lines.len() <= area.height as usize;
+        let lines = if fits {
+            lines
+        } else {
+            wrap_line("Enlarge this pane to read the complete endpoint confirmation. Saving is disabled. Esc cancels.", area.width.max(1) as usize)
+        };
+        for (row, line) in lines.iter().take(area.height as usize).enumerate() {
+            put(
+                buffer,
+                Rect::new(area.x, area.y + row as u16, area.width, 1),
+                0,
+                line,
+                RStyle::default(),
+            );
+        }
+        return None;
+    }
     let fields: Vec<(McpField, &'static str, String)> = McpField::ALL
         .iter()
         .map(|field| (*field, field.name(), form.value(*field)))
@@ -1740,7 +2145,7 @@ fn draw_mcp_pair(state: &AppState, buffer: &mut Buffer, area: Rect) -> Option<(u
         state,
         buffer,
         area,
-        " Configure MCP pairing · saved to mcp-peers.json ",
+        " Configure MCP pairing · pair with the host, then save to mcp-peers.json ",
         &fields,
         form.field,
         form.error.as_deref(),
@@ -1989,7 +2394,7 @@ fn draw_hints(state: &AppState, buffer: &mut Buffer, area: Rect) {
             " Tab/↑↓ field · Ctrl+A older-host fields · Enter connects · Esc cancels ".to_string()
         }
         (Focus::Right, View::McpPair) => {
-            " Tab/↑↓ field · Enter saves to the pairing file · Esc cancels ".to_string()
+            " Tab/↑↓ field · Enter pairs and reviews · Ctrl+S confirms save · Esc cancels ".to_string()
         }
     };
     put(buffer, area, 0, &hints, dim());
@@ -2379,6 +2784,42 @@ mod tests {
             !cell.modifier.contains(Modifier::REVERSED),
             "reverse is removed so the cursor is not invisible: {cell:?}"
         );
+    }
+
+    #[test]
+    fn mcp_confirmation_wraps_the_complete_endpoint_and_fails_closed_when_it_cannot_fit() {
+        let mut state = demo();
+        let mut form = crate::state::McpPairForm::new();
+        form.confirm_replace = true;
+        form.pending_prompt = Some("Save this MCP/AI pairing?\nReplace endpoint: [fe80::1234:abcd%12]:7331\nThis replaces the existing entry.\nCtrl+S saves this pairing. Esc cancels. Enter does not save.".into());
+        state.mcp_pair = Some(form);
+        state.view = View::McpPair;
+        state.focus = Focus::Right;
+        for width in [18, 40, 80] {
+            let lines = mcp_confirmation_lines(&state, width);
+            state.resize(lines.len(), width);
+            assert!(
+                mcp_confirmation_fits(&state),
+                "the exact confirmation boundary must fit"
+            );
+            let area = Rect::new(0, 0, width as u16, lines.len() as u16);
+            let mut buffer = Buffer::empty(area);
+            draw_mcp_pair(&state, &mut buffer, area);
+            for (row, line) in lines.iter().enumerate() {
+                let drawn: String = (0..width)
+                    .map(|col| buffer[(col as u16, row as u16)].symbol())
+                    .collect();
+                assert!(
+                    drawn.trim_end() == line.trim_end(),
+                    "the confirmation must draw every wrapped line intact"
+                );
+            }
+            state.resize(lines.len() - 1, width);
+            assert!(
+                !mcp_confirmation_fits(&state),
+                "one missing row disables consent"
+            );
+        }
     }
 
     #[test]
@@ -2966,6 +3407,8 @@ mod tests {
         use serial_nexus_protocol::{PairingRole, PairingSecret, ShareSessionInfo};
         let bind: std::net::SocketAddr = "127.0.0.1:7331".parse().unwrap();
         state.sharing.active = true;
+        state.view = crate::state::View::Share;
+        state.focus = Focus::Right;
         state.sharing.pairing = Some(ShareSessionInfo {
             session_id: "test".into(),
             bind,
@@ -2983,24 +3426,174 @@ mod tests {
                 role: PairingRole::Ai,
                 credential: "ai-test".into(),
             },
+            compact: serial_nexus_protocol::CompactKey::from_bytes([1u8; 16]),
         });
     }
 
     #[test]
-    fn the_share_scroll_limit_matches_the_keys_the_page_draws() {
+    fn compact_share_scrolling_never_drops_the_warning() {
         let mut state = demo();
         active_share(&mut state);
-        state.resize(27, 103);
-        let right = Rect::new(0, 0, 103, 27);
-        let layout = share_layout(&state, right).expect("layout");
-        let lines = pairing_lines(&state)
+        state.begin_share();
+        state.resize(24, 80);
+        assert!(
+            share_max_scroll(&state) > 0,
+            "the details below the fixed disclosure must scroll"
+        );
+        state.pairing_scroll = usize::MAX;
+        state.share_row = state
+            .share_rows()
             .iter()
-            .flat_map(|line| wrap_line(line, layout.details.width.max(1) as usize))
-            .count();
+            .position(|row| *row == crate::state::ShareRow::CopyHuman)
+            .expect("compact Copy row");
+        let text = screen(&state, 80, 24).join("\n");
+        assert!(
+            text.contains("One sharing key: a Human client can connect"),
+            "the warning must stay in the frame: {text}"
+        );
+        assert!(
+            text.contains("[ Copy sharing key ]"),
+            "Copy remains available only with the warning: {text}"
+        );
+        assert!(
+            text.contains("works until Refresh keys"),
+            "the credential-lifetime warning must fit with the key: {text}"
+        );
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        assert!(
+            text.contains(&key),
+            "the key must be visible beside its warning and Copy control: {text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_refresh_confirmation_shows_its_whole_warning() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.share_confirm = Some(crate::state::ShareConfirm::Refresh);
+        state.share_error = None;
+        let text = screen(&state, 61, 24).join("\n");
+        assert!(
+            text.contains("every remote Human and AI client?"),
+            "the confirmation ending was truncated: {text}"
+        );
+    }
+
+    #[test]
+    fn compact_advanced_fields_scroll_below_the_fixed_disclosure() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.pairing_advanced = true;
+        state.resize(24, 80);
+        let max = share_max_scroll(&state);
+        assert!(max > 0);
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        let mut reached = false;
+        for offset in 0..=max {
+            state.pairing_scroll = offset;
+            let text = screen(&state, 80, 24).join("\n");
+            assert!(
+                text.contains("One sharing key: a Human client can connect"),
+                "the warning stays fixed at offset {offset}: {text}"
+            );
+            assert!(
+                text.contains(&key),
+                "the key stays fixed at offset {offset}: {text}"
+            );
+            if text.contains("human credential")
+                || text.contains("MCP (AI) credential")
+                || text.contains("CA certificate")
+            {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "advanced fields were never reachable");
+    }
+
+    #[test]
+    fn compact_narrow_split_shows_the_key_or_hides_copy() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.resize(24, 61);
+        if compact_disclosure_fits(&state) {
+            state.share_row = state
+                .share_rows()
+                .iter()
+                .position(|row| *row == crate::state::ShareRow::CopyHuman)
+                .expect("compact Copy row");
+        }
+        let text = screen(&state, 61, 24).join("\n");
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        if compact_disclosure_fits(&state) {
+            assert!(text.contains(&key), "the key must be visible: {text}");
+            assert!(
+                text.contains("[ Copy sharing key ]"),
+                "Copy must be visible with the key: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("Enlarge this pane"),
+                "an insufficient pane must fail closed: {text}"
+            );
+            assert!(!text.contains(&key), "no key without its warning: {text}");
+        }
+    }
+
+    #[test]
+    fn a_very_short_compact_pane_hides_the_key_and_copy() {
+        let mut state = demo();
+        active_share(&mut state);
+        state.begin_share();
+        state.resize(10, 30);
+        assert!(!compact_disclosure_fits(&state));
+        let text = screen(&state, 30, 10).join("\n");
+        assert!(
+            text.contains("One sharing key: a Human client can connect")
+                || text.contains("Anyone who has it"),
+            "the warning remains visible on a short pane: {text}"
+        );
+        let key = state
+            .sharing
+            .pairing
+            .as_ref()
+            .expect("pairing")
+            .compact
+            .encode();
+        assert!(!text.contains(&key), "no key without its warning: {text}");
+        assert!(
+            !text.contains("[ Copy sharing key ]"),
+            "no Copy without the key and warning: {text}"
+        );
+        assert!(
+            show_key_required_rows("sharing key", &key, 40) > 10,
+            "the Show guard must count wrapped warning rows"
+        );
         assert_eq!(
-            share_max_scroll(&state),
-            lines.saturating_sub(layout.details.height as usize),
-            "the scroll clamp uses the same pane the renderer does"
+            show_key_required_rows("sharing key", &key, 80),
+            9,
+            "the Show guard counts the wrapped warning, title, blanks and key"
         );
     }
 

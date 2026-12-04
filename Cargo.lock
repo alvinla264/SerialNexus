@@ -659,12 +659,14 @@ dependencies = [
 name = "serial-nexus-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "crossbeam-channel",
  "libc",
  "nix 0.29.0",
  "rcgen",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "serial-nexus-client",
  "serial-nexus-protocol",
@@ -679,6 +681,8 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "nix 0.29.0",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "serial-nexus-client",
@@ -707,9 +711,11 @@ dependencies = [
  "base64",
  "libc",
  "nix 0.29.0",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
 ]
 

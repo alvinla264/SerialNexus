@@ -76,10 +76,44 @@ pub use gateway::{GatewayConfig, GatewayServer};
 pub use peers::{
     save_peer, PeerError, PeerSave, Peers, RemotePeer, MAX_PEERS_FILE_BYTES, PEERS_ENV,
 };
-pub use remote::{RemoteClient, RemoteEndpoint};
+pub use remote::{enroll_compact_ai, RemoteClient, RemoteEndpoint};
 pub use serial_nexus_protocol::{
-    paths, ClientInfo, ClientKind, ControlReleaseReason, ControlState, DeviceStatus, DeviceSummary,
-    ErrorBody, ErrorCode, Event, HistoryLine, Holder, Limits, OpenResult, PairedHost, PairingRole,
-    PairingSecret, ReadResult, Role, ShareBind, ShareSessionInfo, SharingSnapshot, Source,
-    WaitSpec, WriteResult, PROTOCOL_VERSION,
+    paths, ClientInfo, ClientKind, CompactEnrolled, CompactKey, ControlReleaseReason, ControlState,
+    DeviceStatus, DeviceSummary, ErrorBody, ErrorCode, Event, HistoryLine, Holder, Limits,
+    OpenResult, PairedHost, PairingRole, PairingSecret, ReadResult, Role, ShareBind,
+    ShareSessionInfo, SharingSnapshot, Source, WaitSpec, WriteResult, PROTOCOL_VERSION,
 };
+
+/// Compile-time boundary checks for the compact certificate verifier.
+///
+/// This module exists so `cargo test` compiles each claim as an external
+/// caller, against the artifact Cargo itself just built. Nothing here is
+/// called at runtime; the doctests below are the assertion.
+///
+/// The public remote API is reachable from another crate:
+///
+/// ```
+/// use serial_nexus_client::{RemoteClient, RemoteEndpoint};
+///
+/// let _: Option<(RemoteClient, RemoteEndpoint)> = None;
+/// ```
+///
+/// The accept-any verifier stays private to the client crate, so naming it
+/// from outside must not compile:
+///
+/// ```compile_fail
+/// use serial_nexus_client::remote::AcceptAnyCert;
+/// ```
+///
+/// and it must not be reachable from the crate root either:
+///
+/// ```compile_fail
+/// use serial_nexus_client::AcceptAnyCert;
+/// ```
+///
+/// These blocks prove reachability, not a particular diagnostic: rustdoc
+/// accepts any compile failure for a `compile_fail` block. The successful
+/// import above is what proves the crate and its public paths resolve, so a
+/// mistyped negative cannot pass quietly.
+#[doc(hidden)]
+pub mod compile_boundary {}
