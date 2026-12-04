@@ -529,6 +529,24 @@ pub mod lifecycle_test_hooks {
         }
     }
 
+    static REMOTE_WRITE_ENTRY: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+    /// Observe a remote `Write` that reached the gated commit path, before it
+    /// can acquire the share gate. A churn request cannot satisfy this.
+    pub fn observe_next_remote_write_entry(sender: Sender<()>) {
+        *REMOTE_WRITE_ENTRY.lock().expect("remote write entry hook") = Some(sender);
+    }
+
+    pub(crate) fn note_remote_write_entry() {
+        if let Some(sender) = REMOTE_WRITE_ENTRY
+            .lock()
+            .expect("remote write entry hook")
+            .take()
+        {
+            let _ = sender.send(());
+        }
+    }
+
     pub fn install_local_write_entry_observer(sender: Sender<()>) {
         *LOCAL_WRITE_ENTRY.lock().expect("write entry hook") = Some(sender);
     }
@@ -4012,7 +4030,12 @@ impl Engine {
         params: WriteParams,
     ) -> Result<WriteStart, ErrorBody> {
         #[cfg(feature = "test-hooks")]
-        lifecycle_test_hooks::request_started();
+        {
+            // Before the gate: a paused proof can then prove that a racing
+            // Write really reached the commit path under contention.
+            lifecycle_test_hooks::note_remote_write_entry();
+            lifecycle_test_hooks::request_started();
+        }
         // Capture the live node identity outside every lock; the gated commit
         // compares it against the allowlist in memory.
         let freshness = self

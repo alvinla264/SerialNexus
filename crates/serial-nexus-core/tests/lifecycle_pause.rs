@@ -643,6 +643,10 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
             device.read_n(6, Duration::from_secs(2)) == b"before",
             "pre-writer serial sink missing"
         );
+        // A separate authenticated connection so the racing Write can reach
+        // the gated commit path while the churn connection's first request
+        // already blocks inside the gate.
+        let writer_client = remote(&info);
         let prepared = owner
             .prepare_share_rebind_expected(
                 ShareBind::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -660,12 +664,11 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
         auth_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("compact auth holds read gate");
-        // The racing request must reach the engine's dispatcher while the
-        // proof holds the read gate; otherwise this round proves nothing
-        // about lock order or outcome correlation.
-        let (dispatch_tx, dispatch_rx) = mpsc::channel();
-        let (dispatch_resume_tx, dispatch_resume_rx) = mpsc::channel();
-        lifecycle_test_hooks::install_dispatch_pause(dispatch_tx, dispatch_resume_rx);
+        // The racing Write must reach the gated commit path while the proof
+        // holds the read gate; otherwise this round proves nothing about lock
+        // order or outcome correlation. A churn request cannot satisfy it.
+        let (write_entry_tx, write_entry_rx) = mpsc::channel();
+        lifecycle_test_hooks::observe_next_remote_write_entry(write_entry_tx);
         let marker = format!("stress-event-{round}\n").into_bytes();
         let emitted_marker = marker.clone();
         let barrier = Arc::new(Barrier::new(5));
@@ -677,7 +680,6 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
             let b = barrier.clone();
             let entered = entered_tx.clone();
             let done = done_tx.clone();
-            let writer_client = old.clone();
             scope.spawn(move || {
                 b.wait();
                 entered.send(()).ok();
@@ -740,12 +742,9 @@ fn compact_auth_write_event_and_request_churn_survive_repeated_refresh_and_hando
                 result
             });
             barrier.wait();
-            dispatch_rx
+            write_entry_rx
                 .recv_timeout(Duration::from_secs(3))
-                .expect("a racing request reached engine dispatch under the held gate");
-            dispatch_resume_tx
-                .send(())
-                .expect("release engine dispatch");
+                .expect("the racing Write reached the gated commit path under the held gate");
             for _ in 0..4 {
                 entered_rx
                     .recv_timeout(Duration::from_secs(3))
