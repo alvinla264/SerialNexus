@@ -240,6 +240,7 @@ impl Client {
                     core_version: String::new(),
                     socket: config.socket.display().to_string(),
                     limits: DEFAULT_LIMITS,
+                    compact_sharing: false,
                 }),
                 socket: config.socket.clone(),
                 request_timeout: config.request_timeout,
@@ -411,6 +412,16 @@ impl Client {
             }),
             self.timeout(),
         )? {
+            ResponseData::ShareStarted(info) => Ok(info),
+            other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    /// Rotate the compact sharing key, both long credentials and the TLS
+    /// material, disconnect every remote client and return the new pairing
+    /// information. The listener, session id, bind and allowlist stay the same.
+    pub fn rotate_share_keys(&self) -> Result<ShareSessionInfo, ClientError> {
+        match self.request(Request::ShareRotateKeys, self.timeout())? {
             ResponseData::ShareStarted(info) => Ok(info),
             other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
         }
@@ -605,6 +616,23 @@ impl Client {
     fn request(&self, request: Request, timeout: Duration) -> Result<ResponseData, ClientError> {
         if !self.is_connected() {
             return Err(ClientError::Disconnected("not connected".into()));
+        }
+        // A legacy core speaks the same local protocol but its owner reply has
+        // no compact key. Reject before any mutation (including rebind Prepare)
+        // rather than starting a listener whose reply would kill our reader.
+        if matches!(
+            &request,
+            Request::ShareStart(_)
+                | Request::ShareRotateKeys
+                | Request::ShareRebindPrepare(_)
+                | Request::ShareRebindCommit(_)
+        ) && !self.inner.hello.lock().expect("hello lock").compact_sharing
+        {
+            return Err(serial_nexus_protocol::ErrorBody::new(
+                serial_nexus_protocol::ErrorCode::Unsupported,
+                "the local core does not support compact sharing; restart the core with the matching version before starting or changing sharing",
+            )
+            .into());
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let is_write = matches!(&request, Request::Write(_));

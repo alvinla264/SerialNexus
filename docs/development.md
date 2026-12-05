@@ -13,10 +13,18 @@ chmodded; the uid check still applies.
 LAN sharing is opt-in and off by default: no network listener exists until the
 local owner terminal starts a sharing session for one concrete address. Each
 session generates a fresh certificate authority, host certificate and two
-distinct high-entropy pairing credentials with `rustls` (ring provider) and
-`rcgen`. Remote clients trust only the pairing CA and pin the host leaf
-certificate's SHA-256, so a different certificate is refused. The core derives
-the remote role from the matched credential, applies the checked-device
+distinct high-entropy Long pairing credentials with `rustls` (ring provider) and
+`rcgen`. On the **Long** path clients trust only the pairing CA, pin the
+host leaf certificate's SHA-256 and derive the role from the matched credential.
+On the default **Compact** path the client uses a private accept-any-certificate
+verifier only to reach the exporter-bound mutual proof; it never falls back to
+the long path, and the long `connect_to` path cannot reach that verifier. The
+default is one compact sharing key granting both Human Connect and AI
+ enrollment. Compact host authentication uses the exporter-bound proof, not a
+key-borne CA or pin. The MCP form performs user-initiated AI enrollment before
+asking for distinct Ctrl+S Add/Replace save consent. The Connect form accepts
+that same compact key or a Long Human `snx1` key; the separate older host fields
+remain for the raw credential, CA and pin form. The core applies the checked-device
 allowlist and device identity to every request and event, and enforces bounded
 frames, handshake/pairing deadlines, connection counts and pending-write
 limits. Stopping sharing or losing the owner connection closes the listener,
@@ -28,8 +36,9 @@ disconnects every remote client and revokes credentials. See
 ```sh
 nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#rustfmt nixpkgs#clippy -c sh -c '
   cargo fmt --all --check &&
-  cargo clippy --workspace --all-targets -- -D warnings &&
-  cargo test --workspace
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings &&
+  cargo test --workspace --locked &&
+  cargo test --workspace --all-features --locked
 '
 ```
 
@@ -43,12 +52,15 @@ silently updated, and with every action pinned to a release commit. Each check
 is its own job, named after the command it runs, so a pull request shows:
 
 - `cargo fmt --all --check` (stable)
-- `cargo clippy --workspace --all-targets -- -D warnings` (stable)
+- `cargo clippy --workspace --all-targets -- -D warnings` (stable; the job
+  runs that command with `--all-features` as well)
 - `cargo test --workspace (stable)` and `cargo test --workspace (1.85.0)`
 - `cargo build --workspace --release (stable)` and `cargo build --workspace --release (1.85.0)`
 
-The tests and the release build run on both, so the declared minimum is checked
-rather than assumed.
+Each test job runs both default-feature and `--all-features` workspace suites,
+including the nondefault lifecycle and seam instrumentation. Release builds
+remain featureless. Tests and release builds run on both toolchains, so the
+declared minimum is checked rather than assumed.
 
 A separate workflow, [`.github/workflows/lan-docker.yml`](../.github/workflows/lan-docker.yml),
 runs the [Docker LAN gate](lan-docker.md) as the visible check
@@ -154,12 +166,13 @@ Further terminal coverage uses real core/client seams and dedicated PTY flows:
   endpoint groups, same-path isolation, a remote session's focus, scrollback
   and resize, unplug/disconnect notices, and remote write failures.
 - `pairing_keys.rs`: the versioned sharing-key codec's strict role/host checks,
-  a human key connecting to a real core, an old key refused after rotation, the
+  a Long Human key connecting to a real core, an old key refused after rotation, the
   older advanced fields, and the MCP pairing form's add/replace/cancel and
   failed-save paths preserving every other entry.
 - `pty_sharing.rs` and `pty_remote.rs`: the actual rendered and keyboard-driven
-  Share/Pairing and Connect workflows, including both labelled keys, the
-  advanced toggle, a whole long key pasted as one bracketed paste, the
+  Share/Pairing and Connect workflows, including the one compact key and its
+  combined-access warning, the two long keys in Long view, the advanced toggle,
+  a whole long key pasted as one bracketed paste, the
   soft-wrapped copy fallback, and device access on the host. One test pins the
   terminal reader's drain invariant: a paste larger than crossterm's 1024-byte
   buffer followed by Esc must both be processed with no extra wakeup; the

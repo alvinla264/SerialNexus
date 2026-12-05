@@ -2,7 +2,9 @@ use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "test-hooks")]
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -102,6 +104,8 @@ impl PosixSerial {
 
 impl io::Read for PosixSerial {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(feature = "test-hooks")]
+        observe_real_io(&self.file, false);
         self.wait(nix::poll::PollFlags::POLLIN, self.timeout)?;
         let mut file = &*self.file;
         match file.read(buffer) {
@@ -116,6 +120,8 @@ impl io::Read for PosixSerial {
 
 impl io::Write for PosixSerial {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        #[cfg(feature = "test-hooks")]
+        observe_real_io(&self.file, true);
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         // The writer thread owns this call: wait for room instead of failing a
         // slow device, matching the previous blocking serial behaviour.
@@ -386,6 +392,19 @@ pub enum DeviceEvent {
 /// owner checks a device and compares it again at authorization and open time.
 static NEXT_DEVICE_IDENTITY_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// Test seam for a filesystem identity lookup that stalls before resolution.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub type IdentityLookupHook = dyn Fn(&str) + Send + Sync;
+#[cfg(feature = "test-hooks")]
+static IDENTITY_LOOKUP_HOOK: Mutex<Option<Arc<IdentityLookupHook>>> = Mutex::new(None);
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn install_identity_lookup_hook(hook: Option<Arc<IdentityLookupHook>>) {
+    *IDENTITY_LOOKUP_HOOK.lock().expect("identity lookup hook") = hook;
+}
+
 #[derive(Clone)]
 pub struct DeviceIdentity {
     /// Canonical path used for every later lookup.
@@ -435,6 +454,16 @@ impl DeviceIdentity {
     /// An `O_PATH` open succeeds without read/write permission and without
     /// initializing the device; its only purpose is pinning the node.
     pub fn capture(path: &str) -> io::Result<Self> {
+        #[cfg(feature = "test-hooks")]
+        {
+            let hook = IDENTITY_LOOKUP_HOOK
+                .lock()
+                .expect("identity lookup hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook(path);
+            }
+        }
         let canonical = std::fs::canonicalize(path)?;
         let raw = nix::fcntl::open(
             &canonical,
@@ -672,13 +701,48 @@ pub fn open_serial(path: &str, baud: u32) -> io::Result<OpenedSerial> {
 
 /// Test-only serial I/O seam. The real device node is still opened and its
 /// identity validated first; only the I/O implementation is replaced.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub type SerialFactory =
     dyn Fn(&str, u32) -> io::Result<Box<dyn serialport::SerialPort>> + Send + Sync;
 
+#[cfg(feature = "test-hooks")]
 static SERIAL_FACTORY: Mutex<Option<Arc<SerialFactory>>> = Mutex::new(None);
 
+/// Counts entry to the real serial implementation, without replacing any I/O.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+#[doc(hidden)]
+pub struct RealIoCounts {
+    pub reads: AtomicUsize,
+    pub writes: AtomicUsize,
+}
+
+#[cfg(feature = "test-hooks")]
+static REAL_IO_OBSERVER: Mutex<Option<(String, Arc<RealIoCounts>)>> = Mutex::new(None);
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn observe_real_serial_for_test(path: String) -> Arc<RealIoCounts> {
+    let counts = Arc::new(RealIoCounts::default());
+    *REAL_IO_OBSERVER.lock().expect("real I/O observer") = Some((path, Arc::clone(&counts)));
+    counts
+}
+
+#[cfg(feature = "test-hooks")]
+fn observe_real_io(file: &File, write: bool) {
+    let observer = REAL_IO_OBSERVER.lock().expect("real I/O observer");
+    if let Some((path, counts)) = observer.as_ref() {
+        if std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .is_ok_and(|target| target == std::path::Path::new(path))
+        {
+            if write { &counts.writes } else { &counts.reads }.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Install or clear the process-wide test serial factory.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn install_serial_factory(factory: Option<Arc<SerialFactory>>) {
     *SERIAL_FACTORY.lock().expect("serial factory lock") = factory;
@@ -693,15 +757,14 @@ pub fn open_serial_checked(
     baud: u32,
     expected: Option<&DeviceIdentity>,
 ) -> io::Result<OpenedSerial> {
+    #[cfg(feature = "test-hooks")]
+    PREPARE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     // Validate the path's node *before* opening/configuring it, so a rejected
     // replacement is not even reconfigured.
     let current = DeviceIdentity::capture(path)?;
     if let Some(expected) = expected {
         if current != *expected || !current.still_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{path} changed since it was checked; check it again"),
-            ));
+            return Err(identity_changed_error(path));
         }
     }
     let raw = nix::fcntl::open(
@@ -726,21 +789,23 @@ pub fn open_serial_checked(
     }
     if let Some(expected) = expected {
         if current.canonical != expected.canonical || current != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{path} changed since it was checked; check it again"),
-            ));
+            return Err(identity_changed_error(path));
         }
     }
-    // Tests may replace only the I/O implementation; the node above was still
-    // opened and validated, so skip production termios setup for that seam.
-    if let Some(factory) = SERIAL_FACTORY.lock().expect("serial factory lock").clone() {
-        drop(file);
-        let port = factory(path, baud)?;
-        return Ok(OpenedSerial {
-            identity: current,
-            port,
-        });
+    // The node was opened and validated, but preparation has not yet made
+    // any serial settings changes or created any worker.
+    #[cfg(feature = "test-hooks")]
+    {
+        crate::engine::lifecycle_test_hooks::pause_open_preparation();
+        let factory = SERIAL_FACTORY.lock().expect("serial factory lock").clone();
+        if let Some(factory) = factory {
+            drop(file);
+            let port = factory(path, baud)?;
+            return Ok(OpenedSerial {
+                identity: current,
+                port,
+            });
+        }
     }
     // Take ownership before changing settings: a failed acquisition must not
     // alter another application's termios. flock serializes core instances;
@@ -790,6 +855,114 @@ impl IoThreads {
     }
 }
 
+/// Quiescent I/O workers: created blocked, they perform no serial read or
+/// write until both have been activated. One `bounded(1)` channel per worker
+/// makes activation a broadcast and makes a worker that died before
+/// activation observable (`try_send` returns `Disconnected`).
+pub struct QuiescentIo {
+    io: Option<IoThreads>,
+    reader_activate: Option<Sender<()>>,
+    writer_activate: Option<Sender<()>>,
+    stop: Arc<AtomicBool>,
+    activated: bool,
+    /// Test-only: the device this prepared I/O will become. The activation
+    /// itself records that it ran, so a caller that activates before the
+    /// engine publishes the device is observable regardless of call-site
+    /// annotations.
+    #[cfg(feature = "test-hooks")]
+    device_id: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+static ACTIVATION_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+/// The preparation-time identity mismatch, distinguishable from an ordinary
+/// open error so the caller can expire the checked entry.
+#[derive(Debug)]
+pub struct IdentityChanged;
+
+impl std::fmt::Display for IdentityChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("device identity changed since it was checked")
+    }
+}
+
+impl std::error::Error for IdentityChanged {}
+
+/// Build the typed identity mismatch error.
+pub fn identity_changed_error(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{path} changed since it was checked; check it again"),
+    )
+}
+
+/// True when a preparation error means the checked identity no longer matches.
+pub fn is_identity_change(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidInput
+        && (error.to_string().contains("changed since it was checked")
+            || error.to_string().contains("changed while it was opened"))
+}
+
+#[cfg(feature = "test-hooks")]
+static PREPARE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts entry to real serial preparation, before any descriptor or termios
+/// work. A request that was never authorized must not reach it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prepare_attempts_for_test() -> usize {
+    PREPARE_ATTEMPTS.load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn activation_attempts_for_test() -> usize {
+    ACTIVATION_ATTEMPTS.load(Ordering::SeqCst)
+}
+
+impl QuiescentIo {
+    /// Release both workers. Fails if either died before activation; the
+    /// caller must then tear the device down, including any already-activated
+    /// worker (the normal stop/write-channel closure path).
+    pub fn activate(&mut self) -> io::Result<IoThreads> {
+        #[cfg(feature = "test-hooks")]
+        {
+            ACTIVATION_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            crate::engine::lifecycle_test_hooks::note_commit_order(self.device_id, "activated");
+        }
+        let reader = self
+            .reader_activate
+            .take()
+            .expect("activation is used once")
+            .try_send(());
+        let writer = self
+            .writer_activate
+            .take()
+            .expect("activation is used once")
+            .try_send(());
+        if reader.is_err() || writer.is_err() {
+            return Err(io::Error::other("an I/O worker exited before activation"));
+        }
+        self.activated = true;
+        Ok(self.io.take().expect("I/O threads are present"))
+    }
+}
+
+impl Drop for QuiescentIo {
+    fn drop(&mut self) {
+        // Abort or partial activation: stop both workers and let the write
+        // channel close; joins happen here, never under the share gate.
+        self.reader_activate.take();
+        self.writer_activate.take();
+        if !self.activated {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(io) = self.io.take() {
+            io.join();
+        }
+    }
+}
+
 /// Run the reader and writer threads for one open device.
 ///
 /// Reads are `O(50ms)` blocking so a stop flag is noticed promptly. Writes are
@@ -799,6 +972,53 @@ impl IoThreads {
 pub fn spawn_io(
     device_id: u64,
     path: &str,
+    read_port: Box<dyn serialport::SerialPort>,
+    write_port: Box<dyn serialport::SerialPort>,
+    write_rx: Receiver<WriteCommand>,
+    write_epoch: WriteEpoch,
+    remote_queued: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    events: Sender<DeviceEvent>,
+) -> io::Result<IoThreads> {
+    let mut quiescent = spawn_io_quiescent(
+        device_id,
+        path,
+        read_port,
+        write_port,
+        write_rx,
+        write_epoch,
+        remote_queued,
+        stop,
+        events,
+    )?;
+    quiescent.activate()
+}
+
+/// Process-local fault consumed by the next quiescent worker pair.
+#[cfg(any(test, feature = "test-hooks"))]
+static FAIL_WORKER_BEFORE_ACTIVATION: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ActivationFault {
+    Reader = 1,
+    Writer = 2,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn fail_worker_before_activation_for_test(worker: ActivationFault) {
+    FAIL_WORKER_BEFORE_ACTIVATION.store(worker as u8, Ordering::SeqCst);
+}
+
+/// Create the two I/O workers blocked and I/O-free. The caller publishes the
+/// device, then calls [`QuiescentIo::activate`] in a short gated commit.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_io_quiescent(
+    device_id: u64,
+    path: &str,
     mut read_port: Box<dyn serialport::SerialPort>,
     mut write_port: Box<dyn serialport::SerialPort>,
     write_rx: Receiver<WriteCommand>,
@@ -806,13 +1026,35 @@ pub fn spawn_io(
     remote_queued: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     events: Sender<DeviceEvent>,
-) -> io::Result<IoThreads> {
+) -> io::Result<QuiescentIo> {
     let name = path.to_string();
     let read_stop = Arc::clone(&stop);
     let read_events = events.clone();
+    let (reader_activate, reader_ready) = crossbeam_channel::bounded::<()>(1);
+    let (writer_activate, writer_ready) = crossbeam_channel::bounded::<()>(1);
+    #[cfg(any(test, feature = "test-hooks"))]
+    let (reader_failed, writer_failed, worker_exited) = {
+        let fault = FAIL_WORKER_BEFORE_ACTIVATION.swap(0, Ordering::SeqCst);
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        (
+            (fault == ActivationFault::Reader as u8).then(|| tx.clone()),
+            (fault == ActivationFault::Writer as u8).then_some(tx),
+            (fault != 0).then_some(rx),
+        )
+    };
     let reader = thread::Builder::new()
         .name(format!("serial-read-{device_id}"))
         .spawn(move || {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(exited) = reader_failed {
+                drop(reader_ready);
+                drop(read_port);
+                let _ = exited.send(());
+                return;
+            }
+            if reader_ready.recv().is_err() {
+                return;
+            }
             let mut buffer = [0u8; 4096];
             loop {
                 if read_stop.load(Ordering::SeqCst) {
@@ -850,9 +1092,19 @@ pub fn spawn_io(
         })
         .map_err(io::Error::other)?;
 
-    let writer = thread::Builder::new()
+    let writer = match thread::Builder::new()
         .name(format!("serial-write-{device_id}"))
         .spawn(move || {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(exited) = writer_failed {
+                drop(writer_ready);
+                drop(write_port);
+                let _ = exited.send(());
+                return;
+            }
+            if writer_ready.recv().is_err() {
+                return;
+            }
             // Drain every accepted write before exiting: a graceful close must
             // not silently drop bytes that already have a successful answer.
             // (On a device failure the write below reports the error.)
@@ -879,10 +1131,33 @@ pub fn spawn_io(
                     bytes: wrote,
                 });
             }
-        })
-        .map_err(io::Error::other)?;
+        }) {
+        Ok(writer) => writer,
+        Err(error) => {
+            // The reader exists but was never activated: release it and join
+            // it here, before returning, so it cannot keep the serial
+            // descriptor or collide with an immediate retry.
+            drop(reader_activate);
+            stop.store(true, Ordering::SeqCst);
+            let _ = reader.join();
+            return Err(io::Error::other(error));
+        }
+    };
 
-    Ok(IoThreads { reader, writer })
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(exited) = worker_exited {
+        // The activation receiver is already disconnected at this barrier.
+        exited.recv().expect("faulted worker dropped its receiver");
+    }
+    Ok(QuiescentIo {
+        io: Some(IoThreads { reader, writer }),
+        reader_activate: Some(reader_activate),
+        writer_activate: Some(writer_activate),
+        stop,
+        activated: false,
+        #[cfg(feature = "test-hooks")]
+        device_id,
+    })
 }
 
 fn is_transient(error: &io::Error) -> bool {
@@ -905,6 +1180,9 @@ pub fn write_source(ai: bool) -> Source {
 mod tests {
     use super::*;
     use std::os::unix::io::AsRawFd;
+
+    /// Serializes the two tests that use the process-local fail-writer hook.
+    static IO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn opening_normalizes_framing_and_flow_control() {
@@ -1146,5 +1424,120 @@ mod tests {
             BaudRate::B38400,
             "a rejected open must not reconfigure the device"
         );
+    }
+
+    #[test]
+    fn quiescent_workers_perform_no_io_before_activation() {
+        let _guard = IO_TEST_LOCK.lock().expect("io test lock");
+        use nix::pty::openpty;
+        use std::io::Write as _;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicU64;
+
+        let pty = openpty(None, None).expect("pty");
+        let mut master: std::fs::File = pty.master.into();
+        let slave: std::fs::File = pty.slave.into();
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))
+            .expect("path")
+            .to_string_lossy()
+            .into_owned();
+        let opened = open_serial(&path, 115_200).expect("open");
+        let write_port = opened.port.try_clone().expect("clone");
+        let (write_tx, write_rx) = crossbeam_channel::unbounded();
+        let (events, got) = crossbeam_channel::unbounded();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut io = spawn_io_quiescent(
+            7,
+            &path,
+            opened.port,
+            write_port,
+            write_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&stop),
+            events,
+        )
+        .expect("quiescent");
+        // A line written before activation must not be consumed.
+        master.write_all(b"before\n").expect("master write");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            got.try_recv().is_err(),
+            "a quiescent worker performed serial I/O before activation"
+        );
+        let threads = io.activate().expect("activate");
+        // Both workers must make observable progress after activation.
+        master.write_all(b"after\n").expect("master write after");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_data = false;
+        while std::time::Instant::now() < deadline && !saw_data {
+            match got.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(DeviceEvent::Data { .. }) => saw_data = true,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_data, "the reader did not start after activation");
+        write_tx
+            .send(WriteCommand {
+                device_id: 7,
+                remote: false,
+                epoch: 0,
+                bytes: b"ping".to_vec(),
+            })
+            .expect("queue write");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_written = false;
+        while std::time::Instant::now() < deadline && !saw_written {
+            match got.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(DeviceEvent::Written { bytes: 4, .. }) => saw_written = true,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_written, "the writer did not start after activation");
+        drop(write_tx);
+        stop.store(true, Ordering::SeqCst);
+        threads.join();
+    }
+    #[test]
+    fn partial_activation_stops_and_joins_the_live_reader() {
+        let _guard = IO_TEST_LOCK.lock().expect("io test lock");
+        use nix::pty::openpty;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicU64;
+
+        let pty = openpty(None, None).expect("pty");
+        let _master: std::fs::File = pty.master.into();
+        let slave: std::fs::File = pty.slave.into();
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))
+            .expect("path")
+            .to_string_lossy()
+            .into_owned();
+        let opened = open_serial(&path, 115_200).expect("open");
+        let write_port = opened.port.try_clone().expect("clone");
+        let (_write_tx, write_rx) = crossbeam_channel::unbounded();
+        let (events, _got) = crossbeam_channel::unbounded();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        fail_worker_before_activation_for_test(ActivationFault::Writer);
+        let mut io = spawn_io_quiescent(
+            9,
+            &path,
+            opened.port,
+            write_port,
+            write_rx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&stop),
+            events,
+        )
+        .expect("quiescent");
+        let error = match io.activate() {
+            Ok(_) => panic!("partial activation must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        drop(io);
+        assert!(stop.load(Ordering::SeqCst));
     }
 }

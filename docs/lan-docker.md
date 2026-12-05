@@ -11,7 +11,9 @@ network's behaviour.
 ## What it proves
 
 The two containers exchange nothing except TCP over their own bridge network
-and files in a private temporary directory. Inside the host container:
+and a private temporary directory: JSON status files plus one owner-only Unix
+stream socket that carries the compact key between the host and client gate
+processes (never a file, never the network). Inside the host container:
 
 - the real `serial-nexus-terminal` starts the real `serial-nexus-core`;
 - a container-local PTY echo device is created and published as
@@ -21,15 +23,23 @@ and files in a private temporary directory. Inside the host container:
   the sidebar's Share button), and the pairing keys are taken from the OSC 52
   **copy requests the terminal itself emits**, never from a private back door.
 
-The client container runs the production `RemoteClient` adapter for the human
-role and the real `serial-nexus-mcp` binary for the AI role, through the real
-client terminal's gateway and a private pairing file.
+The client container drives the production receiving terminal's **Connect**
+and **MCP pairing** forms with the same compact key copied by the host's OSC 52
+surface. Queued Enter cannot save enrollment; the complete Add/Replace endpoint
+confirmation needs a distinct Ctrl+S, and an undersized pane refuses it. The
+real `serial-nexus-mcp` binary then uses the terminal-written owner-only peer
+file through that terminal's gateway. Additional raw production-adapter and
+TLS peers exercise the wire boundaries; they do not replace the form checks.
 
-The gate asserts, in order, and exits non-zero at the first failure:
+The compact checks run first; the numbered list below is a descriptive
+long-path checklist, not the gate's `PASS N` numbering. The gate exits non-zero
+at the first failure.
 
-1. **TLS host authentication and role from credential.** The host certificate
+### Long-path checklist
+
+1. **TLS host authentication and role from credential (Long path).** The host certificate
    chain is verified against the session CA, the leaf SHA-256 is pinned, and
-   both credentials authenticate; the human key pairs as human and the AI key
+   both credentials authenticate; the Long Human key pairs as human and the Long AI key
    as AI.
 2. **Checked-device discovery.** The remote session lists exactly the checked
    device, and its path is the container-local PTY.
@@ -51,10 +61,11 @@ The gate asserts, in order, and exits non-zero at the first failure:
    host-authentication failure.
 9. **ACL revocation.** Unchecking the device on the host immediately removes it
    from the remote listing, refuses remote writes and fails remote MCP reads.
-10. **Key rotation rejects old keys.** After the host stops and restarts
-    sharing, both old keys are refused; the new human key reads and echoes; the
-    real MCP process is restarted with the new AI key and reaches the new
-    session.
+10. **Refresh rejects old keys.** A mid-session Refresh rotates the compact key
+    and both long credentials; the old keys are refused; the new compact key
+    opens both a Human session and AI enrollment, and the new long keys read and
+    echo; the real MCP process is restarted with the new AI key and reaches the
+    new session.
 11. **Owner shutdown disconnects the remote clients.** Quitting the host
     terminal closes the listener and a new TCP connection is refused. The
     human session and a second, independent AI-role connection made with the
@@ -136,7 +147,9 @@ Timeouts, all overridable by environment variable:
 | `SNX_LAN_DOCKER_TIMEOUT` | 60 s | one ordinary Docker CLI call |
 
 A cached build takes about half a minute; a cold build (pulling the pinned
-images) a few minutes. A passing run normally takes under a minute.
+images) a few minutes. The assertion phase necessarily takes over a minute:
+it exercises the real 60-second compact cooldown and expiry before completing
+the remaining steps. Allow several minutes for a passing run after the build.
 
 ## CI
 
@@ -202,8 +215,9 @@ keeps a non-root caller's filesystem permissions from blocking container root
 under a rootful daemon, and it is private to the daemon. Each file in it is
 created owner-only (`0600`) with a staged rename, and the client refuses a state
 file that is not a private regular file. Pairing keys are never passed on a
-command line, in an environment variable, or in a log: the host writes them to
-that volume, the client reads them, and the host deletes them on shutdown. The
+command line, in an environment variable, or in a log: the host writes the
+Long keys to that volume and deletes them on shutdown. The compact key travels
+only over a one-shot private Unix socket, never in the volume announcement. The
 orchestrator never reads the volume's contents; it waits for the host's
 non-secret log line that the session and keys exist, and it removes the volume
 at the end. All diagnostics are additionally masked for key-like and
@@ -227,8 +241,11 @@ the refresh procedure next to them:
   libraries match.
 
 The image contains only the workspace's own build output: the core, the
-terminal, the MCP server and the gate binary. Building inside the image means a
-stale or locally built binary cannot be tested by accident.
+terminal, the MCP server, the gate binary and the separately named
+`serial-nexus-core-replay-fixture` (the nondefault `test-hooks` build used only
+for the pinned-nonce replay/no-exporter control). Ordinary gate binaries are
+featureless. Building inside the image means a stale or locally built binary
+cannot be tested by accident.
 
 ## Harness tests
 
@@ -307,3 +324,50 @@ did not build.
 Record the gated commit (`git rev-parse HEAD`), the daemon version and whether
 it was rootless, the exit status, and the full `PASS` lines. This gate is tied
 to one exact head; if the head changes, run it again.
+
+## Compact-key coverage
+
+Beside the long-key steps, the gate now copies the Share page's default
+22-character **one compact sharing key** and asserts across the two real
+containers:
+
+- the combined-access warning text is present in the host transcript and
+  names both capabilities, host impersonation and the long-AI-credential
+  lifetime (the PTY tests assert the same-frame layout);
+- the same compact key opens a real Human session through the receiving
+  terminal's Connect form;
+- that key performs AI enrollment through the receiving MCP pairing form,
+  with no peer file before distinct save consent, exact owner-only persistence
+  of the normal long AI credential and host trust, and the real MCP reconnect;
+- the full framing corpus runs against the live listener, including escaped
+  duplicate keys, null/missing/wrong-type fields, bounds, malformed/order/hybrid
+  frames, and both authenticated paths; a timeout never counts as EOF;
+- a TLS-terminating relay forwards the actual challenge but cannot forward a
+  valid compact proof across the different TLS exporters;
+- identical confirms with both nonces pinned fail on a second TLS connection;
+  the same replay succeeds only in the separately built no-exporter control;
+- endpoint handover preserves the compact key and live cooldown, rotates Long
+  credentials and TLS, and disconnects old Human and AI clients; old Long
+  credentials fail even with current endpoint trust;
+- a wrong compact key is refused without echoing the key;
+- five wrong compact proofs return `paused`; long pairing and an existing long
+  session still work during the pause; a real 61-second wait then shows the
+  same compact key works without extension; both forbidden capability hellos
+  receive `refused`;
+- Refresh mid-session rotates the one compact key and both long credentials,
+  disconnects clients and invalidates the enrolled long AI credential; the new
+  compact key opens both capabilities;
+- owner shutdown disconnects every remote client and closes the listener.
+
+The announcement carries both long keys privately (mode 0600); the compact key
+is transferred over a one-shot private Unix socket and is never written to a
+state file. No key format ever appears in a container log. The nonce-pinning
+and no-exporter arms use the separately named
+`serial-nexus-core-replay-fixture`, built with the nondefault `test-hooks`
+feature. Ordinary gate arms use the featureless production core; distributed
+builds must never enable these fault-injection hooks. The fixture is acceptance
+test material, not a runtime setting or a supported connection mode.
+
+The gate covers a second enrollment, real 60-second lazy expiry and both
+forbidden capability hellos. It proves container networking, not a physical
+LAN or real USB hardware; those remain the coordinator's board gate.

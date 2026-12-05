@@ -46,8 +46,9 @@ pub enum View {
     Share,
     /// The form that asks for a remote host's address, port and sharing key.
     Connect,
-    /// The form that writes one endpoint's MCP/AI pairing into the private
-    /// pairing file. It never connects or changes sharing.
+    /// The form that reviews and saves one endpoint's MCP/AI pairing into the
+    /// private file. Compact enrollment dials the host; Long pairing only saves.
+    /// Neither changes sharing.
     McpPair,
 }
 
@@ -99,6 +100,8 @@ pub enum ShareRow {
     CopyAi,
     ShowHuman,
     ShowAi,
+    KeyFormat,
+    RefreshKeys,
     Advanced,
 }
 
@@ -111,6 +114,9 @@ pub enum ShareConfirm {
     Stop,
     /// Replace the active listener after warning about remote disconnects/key rotation.
     Rebind,
+    /// Rotate every compact and long credential and TLS material, disconnecting
+    /// every remote client, while keeping the listener and allowlist.
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,7 +404,7 @@ pub enum ConnectField {
 }
 
 impl ConnectField {
-    /// The fields of the normal form: address, port and the human key.
+    /// The fields of the normal form: address, port and the sharing key.
     pub const NORMAL: [Self; 3] = [Self::Address, Self::Port, Self::Key];
     /// The fields of the older-host form.
     pub const ADVANCED: [Self; 5] = [
@@ -420,7 +426,7 @@ impl ConnectField {
         match self {
             Self::Address => "Host address",
             Self::Port => "Port",
-            Self::Key => "Human sharing key",
+            Self::Key => "Sharing key",
             Self::Ca => "CA certificate (base64 DER)",
             Self::Fingerprint => "Host certificate SHA-256",
             Self::Credential => "Human pairing credential",
@@ -556,7 +562,7 @@ impl ConnectForm {
         self.error = None;
     }
 
-    /// Clear the complete human sharing key without touching the address or
+    /// Clear the complete sharing key without touching the address or
     /// port. The next submission is refused until a whole key is pasted.
     pub fn clear_key(&mut self) {
         self.key.clear();
@@ -605,7 +611,11 @@ fn type_into(field: &mut String, strict: bool, ch: char) -> Result<(), &'static 
 /// must be printable ASCII and the result must fit the field. Nothing is
 /// dropped or truncated, so the key parser validates exactly what was pasted.
 fn paste_into(field: &mut String, strict: bool, text: &str) -> Result<(), &'static str> {
-    let trimmed = text.trim();
+    let trimmed = if strict {
+        text.trim_matches(|c: char| c.is_ascii_whitespace())
+    } else {
+        text.trim()
+    };
     if strict && !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(
             "the pasted sharing key contains a space, line break or non-ASCII character; paste it again unchanged",
@@ -649,7 +659,7 @@ impl McpField {
         match self {
             Self::Address => "Host address",
             Self::Port => "Port",
-            Self::Key => "MCP/AI sharing key",
+            Self::Key => "Sharing key",
         }
     }
 
@@ -663,20 +673,31 @@ impl McpField {
 }
 
 /// The form that saves one endpoint's MCP/AI pairing to the private pairing
-/// file. It never connects, requests control or enables sharing. The key stays
-/// in memory only and is written to no other place.
+/// file. A Long key only saves; the compact sharing key performs the explicit,
+/// user-initiated enrollment exchange first. It never requests control or
+/// enables sharing, and the key stays in memory only.
 pub struct McpPairForm {
     pub field: McpField,
     pub address: String,
     pub port: String,
     pub key: String,
     pub error: Option<String>,
-    /// True once a person has been told the endpoint is already paired and
-    /// asked to press Enter again; any edit cancels that confirmation.
+    /// A verified candidate is awaiting distinct Ctrl+S Add/Replace consent.
+    /// Enter cannot save it; any edit cancels this confirmation.
     pub confirm_replace: bool,
-    /// Set when a typed character or paste into the AI key was invalid; saving
+    /// Whether the prompt the person approved was for replacing an existing
+    /// entry. A raced add must not inherit replacement authority.
+    pub pending_replace: bool,
+    /// Set when a typed character or paste into the sharing key was invalid; saving
     /// is refused until the key is started again.
     pub key_invalid: bool,
+    /// A verified compact enrollment awaiting explicit save consent. Any edit
+    /// clears it, so confirming never re-dials.
+    pub enrollment: Option<serial_nexus_protocol::CompactEnrolled>,
+    /// The compact key string the enrollment was obtained with.
+    pub enrollment_key: Option<String>,
+    /// The wrapped endpoint/intent prompt awaiting distinct save consent.
+    pub pending_prompt: Option<String>,
 }
 
 impl McpPairForm {
@@ -688,7 +709,11 @@ impl McpPairForm {
             key: String::new(),
             error: None,
             confirm_replace: false,
+            pending_replace: false,
             key_invalid: false,
+            enrollment: None,
+            enrollment_key: None,
+            pending_prompt: None,
         }
     }
 
@@ -700,7 +725,7 @@ impl McpPairForm {
         }
     }
 
-    /// Type one character, strict for the MCP/AI key: an invalid character is
+    /// Type one character, strict for the sharing key: an invalid character is
     /// reported and blocks saving instead of being trimmed away.
     pub fn push(&mut self, ch: char) {
         let strict = self.field == McpField::Key;
@@ -710,9 +735,12 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.pending_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
-    /// Insert text as one action, strict for the AI key: a key is inserted
+    /// Insert text as one action, strict for the sharing key: a key is inserted
     /// whole or refused, never silently repaired or truncated.
     pub fn push_str(&mut self, text: &str) {
         let strict = self.field == McpField::Key;
@@ -727,6 +755,9 @@ impl McpPairForm {
         }
         self.error = result.err().map(str::to_string);
         self.confirm_replace = false;
+        self.pending_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
     pub fn backspace(&mut self) {
@@ -739,6 +770,9 @@ impl McpPairForm {
         }
         self.error = None;
         self.confirm_replace = false;
+        self.pending_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 
     pub fn next_field(&mut self, delta: i32) {
@@ -749,6 +783,12 @@ impl McpPairForm {
         let last = McpField::ALL.len() - 1;
         let next = (index as i32 + delta).clamp(0, last as i32) as usize;
         self.field = McpField::ALL[next];
+        // Moving the selection is an edit boundary: never let a later Enter
+        // confirm a replaced/new enrollment obtained before the move.
+        self.confirm_replace = false;
+        self.pending_replace = false;
+        self.enrollment = None;
+        self.enrollment_key = None;
     }
 }
 
@@ -937,6 +977,8 @@ pub struct AppState {
     pub mcp_pair: Option<McpPairForm>,
     /// Whether the Share page lists the older host fields as well.
     pub pairing_advanced: bool,
+    /// Show the Long `snx1` keys instead of the compact default.
+    pub pairing_long: bool,
     /// Selected row of the Share page.
     pub share_row: usize,
     /// Whether the Share page's address or port row is taking typed text.
@@ -993,6 +1035,7 @@ impl AppState {
             connect: None,
             mcp_pair: None,
             pairing_advanced: false,
+            pairing_long: !cfg!(feature = "compact-keys"),
             share_row: 0,
             share_editing: false,
             share_error: None,
@@ -1369,10 +1412,23 @@ impl AppState {
             rows.push(ShareRow::Cancel);
         }
         if self.sharing.active {
-            rows.push(ShareRow::CopyHuman);
-            rows.push(ShareRow::CopyAi);
-            rows.push(ShareRow::ShowHuman);
-            rows.push(ShareRow::ShowAi);
+            if cfg!(feature = "compact-keys") {
+                rows.push(ShareRow::KeyFormat);
+            }
+            if self.pairing_long || !cfg!(feature = "compact-keys") {
+                // The Long view keeps its two role-specific credentials.
+                rows.push(ShareRow::CopyHuman);
+                rows.push(ShareRow::CopyAi);
+                rows.push(ShareRow::ShowHuman);
+                rows.push(ShareRow::ShowAi);
+            } else {
+                // One compact key, one Copy and one Show control. The warning
+                // is reserved fixed panel content, so these never appear
+                // without it even on a short pane.
+                rows.push(ShareRow::CopyHuman);
+                rows.push(ShareRow::ShowHuman);
+            }
+            rows.push(ShareRow::RefreshKeys);
             rows.push(ShareRow::Advanced);
         }
         rows
@@ -1384,6 +1440,17 @@ impl AppState {
         rows.get(self.share_row.min(rows.len().saturating_sub(1)))
             .copied()
             .unwrap_or(ShareRow::Address)
+    }
+
+    /// Select a semantic Share row after the row set changes.
+    pub fn select_share_row(&mut self, row: ShareRow) {
+        if let Some(index) = self
+            .share_rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+        {
+            self.share_row = index;
+        }
     }
 
     pub fn move_share_row(&mut self, delta: i32) {
@@ -2156,6 +2223,8 @@ impl AppState {
         self.sharing.snapshot = snapshot.active.then_some(snapshot);
         if !self.sharing.active {
             self.sharing.pairing = None;
+            self.clipboard_copy = None;
+            self.show_key = None;
             self.close_share_view();
         }
         lost
@@ -3211,7 +3280,10 @@ mod sharing_tests {
         );
         form.confirm_replace = true;
         form.next_field(1);
-        assert!(form.confirm_replace, "moving fields is not an edit");
+        assert!(
+            !form.confirm_replace,
+            "moving fields clears a pending confirmation so Enter cannot re-dial"
+        );
         form.backspace();
         assert!(!form.confirm_replace);
     }

@@ -161,7 +161,10 @@ fn saving_checks_starts_a_session_and_shows_both_credentials_and_host_authentica
     let (host, human, ai) = pairing(&app);
     assert_eq!(human.role, PairingRole::Human);
     assert_eq!(ai.role, PairingRole::Ai);
-    assert_ne!(human.credential, ai.credential);
+    assert!(
+        human.credential != ai.credential,
+        "the two Long credentials must be distinct"
+    );
     assert!(!host.ca_cert_der_b64.is_empty());
     assert_eq!(host.host_cert_fingerprint_sha256.len(), 64);
     assert!(
@@ -370,7 +373,10 @@ fn settings_save_confirms_and_applies_an_active_endpoint_handover() {
         old_remote.list_devices().is_ok(),
         "first Save keeps old peer live"
     );
-    assert_eq!(pairing(&app).1.credential, old_human.credential);
+    assert!(
+        pairing(&app).1.credential == old_human.credential,
+        "an unconfirmed change replaced the Long Human credential"
+    );
 
     app.handle_key(serial_nexus_terminal::input::Key::Esc);
     assert!(!app.state.settings_rebind_confirm);
@@ -400,7 +406,10 @@ fn settings_save_confirms_and_applies_an_active_endpoint_handover() {
         !old_remote.is_connected(),
         "confirmed change disconnects old peer"
     );
-    assert_ne!(pairing(&app).1.credential, old_human.credential);
+    assert!(
+        pairing(&app).1.credential != old_human.credential,
+        "Refresh did not rotate the Long Human credential"
+    );
     app.shutdown();
 }
 
@@ -1134,7 +1143,7 @@ fn secrets_are_not_put_in_notices() {
     app.copy_pairing_key(PairingRole::Human);
     let copy_notice = app.state.notice.as_ref().expect("copy notice");
     assert!(
-        copy_notice.text.contains("Show human key"),
+        copy_notice.text.contains("Show sharing key"),
         "{copy_notice:?}"
     );
     assert!(!copy_notice.text.contains("v or V"), "{copy_notice:?}");

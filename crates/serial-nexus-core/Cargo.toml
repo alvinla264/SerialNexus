@@ -14,6 +14,25 @@ path = "src/main.rs"
 name = "serial_nexus_core"
 path = "src/lib.rs"
 
+[features]
+# Opt-in instrumentation/fault injection for the integration and LAN gates.
+# Never enable this in a distributed build.
+test-hooks = []
+
+[[bin]]
+name = "serial-nexus-core-replay-fixture"
+path = "tests/fixtures/replay_core.rs"
+required-features = ["test-hooks"]
+test = false
+
+[[test]]
+name = "lifecycle_pause"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "seams"
+required-features = ["test-hooks"]
+
 [dependencies]
 serial-nexus-protocol = { path = "../serial-nexus-protocol" }
 serde_json = { workspace = true }
@@ -28,4 +47,7 @@ subtle = { workspace = true }
 
 [dev-dependencies]
 serial-nexus-client = { path = "../serial-nexus-client" }
+serde = { workspace = true }
 tempfile = "3"
+
+base64 = { workspace = true }

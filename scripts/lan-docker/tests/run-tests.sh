@@ -179,7 +179,7 @@ case "${1:-}" in
     logs)
         if [ "$scenario" = "secret-logs" ]; then
             echo "lan-gate: host: sharing session 1 listening on 172.18.0.2:7331; pairing keys written privately"
-            echo "lan-gate: leaked snx1.human.eyJ2IjoxfQ and credential=abcdef0123456789abcdef"
+            echo "lan-gate: leaked snx1.human.eyJ2IjoxfQ and credential=abcdef0123456789abcdef and compact=YcVfxkQb6JRzqk5kF2tNLv,1111111111111111111111;YcVfxkQb6JRzqk5kF2tNLv café 🦀"
             echo "lan-gate: client: PASS 1 stub step"
         else
             if [ "$scenario" != "no-announce" ]; then
@@ -374,8 +374,11 @@ run_case secret-logs secret-logs
 if [ "$status" -eq 0 ] &&
     has "<redacted>" "$work/secret-logs.out" &&
     ! has "snx1.human.eyJ2IjoxfQ" "$work/secret-logs.out" &&
-    ! has "abcdef0123456789abcdef" "$work/secret-logs.out"; then
-    pass "diagnostics redact sharing keys and credentials"
+    ! has "abcdef0123456789abcdef" "$work/secret-logs.out" &&
+    ! has "YcVfxkQb6JRzqk5kF2tNLv" "$work/secret-logs.out" &&
+    ! has "1111111111111111111111" "$work/secret-logs.out" &&
+    has "compact=<redacted>,<redacted>;<redacted> café 🦀" "$work/secret-logs.out"; then
+    pass "diagnostics redact sharing keys, credentials and compact keys"
 else
     failed "diagnostics redact sharing keys and credentials" "$(cat "$work/secret-logs.out")"
 fi

@@ -6,7 +6,7 @@
 //! supported human path, not a private back door. Pairing keys are taken from
 //! the OSC 52 copy requests the terminal itself emits.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,10 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     ));
 
     let mut last = 0u64;
+    // The replay-fixture terminals keep their own echo sims alive here for
+    // the rest of the container's life; dropping them would unpublish the
+    // devices the fixtures share.
+    let mut replay_fixtures: Vec<(EchoSim, Tui)> = Vec::new();
     loop {
         let command = wait_command(state, last, COMMAND_TIMEOUT)?;
         last = command.sequence;
@@ -90,6 +94,19 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         let outcome = match command.name.as_str() {
             "uncheck" => uncheck_device(&mut tui, sim.path()),
             "rotate" => rotate(&mut tui, state, sim.path()),
+            "handover" => handover(&mut tui, state),
+            "replay-pinned" => {
+                start_replay_fixture(binaries, state, ReplayMode::Pinned).map(|fixture| {
+                    replay_fixtures.push(fixture);
+                    Some("host: pinned-nonce replay fixture is sharing a compact key".to_string())
+                })
+            }
+            "replay-control" => {
+                start_replay_fixture(binaries, state, ReplayMode::Control).map(|fixture| {
+                    replay_fixtures.push(fixture);
+                    Some("host: no-exporter control fixture is sharing a compact key".to_string())
+                })
+            }
             "quit" => quit(&mut tui, state),
             other => Err(format!("unknown command {other:?}")),
         };
@@ -248,26 +265,37 @@ fn start_sharing(tui: &mut Tui) -> Result<(), String> {
     click_text(tui, "[ Share: off ]")?;
     tui.wait_for_text("focus: share", STEP)?;
     click_text(tui, "[ Start sharing ]")?;
-    tui.wait_for_text("Human terminal key", STEP)
+    tui.wait_for_text("One sharing key: a Human client can connect", STEP)
 }
 
-fn stop_sharing(tui: &mut Tui) -> Result<(), String> {
-    click_text(tui, "[ Share: on ]")?;
-    tui.wait_for_text("focus: share", STEP)?;
-    click_text(tui, "[ Stop sharing ]")?;
-    tui.wait_for_text("[ Confirm stop ]", STEP)?;
-    click_text(tui, "[ Confirm stop ]")?;
-    tui.wait_for_text("sharing stopped", STEP)
-}
-
-/// Wait for the Share page's bound endpoint, copy both keys from the
-/// terminal's own OSC 52 requests, and write one private announcement.
 fn announce(
     tui: &mut Tui,
     state: &Path,
     generation: u32,
 ) -> Result<(SocketAddr, (String, String)), String> {
     let bind = wait_for_bind(tui)?;
+    // A second announcement in the same terminal process may still be in Long
+    // format; select Compact explicitly before copying the compact key.
+    if tui.text().contains("[ Format: Long") {
+        click_text(tui, "[ Format: Long")?;
+        tui.wait_for_text("[ Format: Compact", STEP)?;
+    }
+    let transcript = tui.raw_transcript().len();
+    click_text(tui, "[ Copy sharing key ]")?;
+    let compact = wait_for_new_copy(tui, transcript)?;
+    serial_nexus_protocol::CompactKey::decode(&compact)
+        .map_err(|error| format!("the terminal copied an invalid compact sharing key: {error}"))?;
+    // The combined-access warning must be visible with the key.
+    for line in [
+        "One sharing key: a Human client can connect",
+        "can do both and can pretend to be this host.",
+        "An AI enrollment also receives this session's AI credential",
+    ] {
+        tui.wait_for_text(line, STEP)?;
+    }
+
+    click_text(tui, "[ Format: Compact")?;
+    tui.wait_for_text("[ Format: Long", STEP)?;
     let transcript = tui.raw_transcript().len();
     click_text(tui, "[ Copy human key ]")?;
     let human = wait_for_copied_key(tui, "snx1.human.", transcript)?;
@@ -287,9 +315,11 @@ fn announce(
         port: bind.port(),
         human_key: human.clone(),
         ai_key: ai.clone(),
+        compact,
     };
     let bytes = serde_json::to_vec(&announcement).map_err(|error| error.to_string())?;
     write_private(&announcement_path(state, generation), &bytes).map_err(io_error)?;
+    crate::exchange::serve_compact_key(state, generation, announcement.compact.clone())?;
     tui.wait_for_text("Human terminal key", STEP)?;
     Ok((bind, (human, ai)))
 }
@@ -362,6 +392,20 @@ fn wait_for_copied_key(tui: &mut Tui, prefix: &str, since: usize) -> Result<Stri
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+/// Wait for any new complete copy after `since` (the compact or long key).
+fn wait_for_new_copy(tui: &mut Tui, since: usize) -> Result<String, String> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let keys = copied_keys(&tui.raw_transcript()[since..]);
+        if let Some(key) = keys.first() {
+            return Ok(key.clone());
+        }
+        if Instant::now() >= deadline {
+            return Err("the terminal never asked to copy a key".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Leave the Share page for the live stream, so the sidebar's buttons and
 /// the settings checklist are the next things clicked.
@@ -388,23 +432,62 @@ fn uncheck_device(tui: &mut Tui, path: &str) -> Result<Option<String>, String> {
 }
 
 fn rotate(tui: &mut Tui, state: &Path, path: &str) -> Result<Option<String>, String> {
-    // The Share page is still open from session 1. Leave it, stop the
-    // session (fresh CA, leaf and credentials next time), re-check the device
-    // and start again.
+    // The Share page is still open from session 1. Re-check the unchecked
+    // device, then use the real mid-session Refresh action so the gate covers
+    // key rotation with the listener and session id kept.
     leave_share_page(tui)?;
     focus(tui, "sidebar")?;
-    stop_sharing(tui)?;
-    tui.wait_for_text("[ Share: off ]", STEP)?;
     open_settings(tui)?;
     set_device_checked(tui, path, true)?;
     tui.send(KEY_CTRL_S)?;
     wait_for_settings_applied(tui)?;
     focus(tui, "sidebar")?;
-    start_sharing(tui)?;
+    click_text(tui, "[ Share: on ]")?;
+    tui.wait_for_text("focus: share", STEP)?;
+    if tui.text().contains("[ Format: Long") {
+        click_text(tui, "[ Format: Long")?;
+        tui.wait_for_text("[ Format: Compact", STEP)?;
+    }
+    click_text(tui, "[ Refresh keys ]")?;
+    tui.wait_for_text(
+        "Rotate the sharing key, both long credentials and TLS material",
+        STEP,
+    )?;
+    click_text(tui, "[ Confirm refresh ]")?;
+    tui.wait_for_text("keys refreshed", STEP)?;
+    tui.wait_for_text("One sharing key: a Human client can connect", STEP)?;
     let (bind, _) = announce(tui, state, 2)?;
     Ok(Some(format!(
-        "host: sharing restarted on {bind}; previous keys are revoked"
+        "host: refreshed keys mid-session on {bind}; previous keys are revoked"
     )))
+}
+
+fn handover(tui: &mut Tui, state: &Path) -> Result<Option<String>, String> {
+    let old = wait_for_bind(tui)?;
+    let port = TcpListener::bind((old.ip(), 0))
+        .map_err(io_error)?
+        .local_addr()
+        .map_err(io_error)?
+        .port();
+    leave_share_page(tui)?;
+    focus(tui, "sidebar")?;
+    open_settings(tui)?;
+    click_text(tui, "Share port")?;
+    tui.send(format!("\x7f\x7f\x7f\x7f\x7f{port}\r").as_bytes())?;
+    tui.send(KEY_CTRL_S)?;
+    tui.wait_for_text("Confirm endpoint change", STEP)?;
+    click_text(tui, "[ Confirm ]")?;
+    tui.wait_until("completed endpoint handover", STEP, |screen| {
+        !screen.contains("Confirm endpoint change") && !screen.contains("focus: settings")
+    })?;
+    focus(tui, "sidebar")?;
+    click_text(tui, "[ Share: on ]")?;
+    tui.wait_for_text("focus: share", STEP)?;
+    let (bind, _) = announce(tui, state, 3)?;
+    if bind != SocketAddr::new(old.ip(), port) || bind == old {
+        return Err("the confirmed handover did not install the requested bind".into());
+    }
+    Ok(Some("host: confirmed endpoint handover".into()))
 }
 
 fn quit(tui: &mut Tui, state: &Path) -> Result<Option<String>, String> {
@@ -421,6 +504,9 @@ fn quit(tui: &mut Tui, state: &Path) -> Result<Option<String>, String> {
     }
     remove_if_present(&announcement_path(state, 1)).map_err(io_error)?;
     remove_if_present(&announcement_path(state, 2)).map_err(io_error)?;
+    remove_if_present(&announcement_path(state, 3)).map_err(io_error)?;
+    remove_if_present(&announcement_path(state, 4)).map_err(io_error)?;
+    remove_if_present(&announcement_path(state, 5)).map_err(io_error)?;
     Ok(Some(
         "host: the owner terminal exited and the listener is gone".to_string(),
     ))
@@ -458,6 +544,126 @@ fn wait_command(state: &Path, after: u64, timeout: Duration) -> Result<Command, 
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Which replay-fixture behaviour a started terminal runs (design §12.1 row 6a).
+#[derive(Clone, Copy)]
+enum ReplayMode {
+    /// Pins the host nonce and still binds the exporter: the identical
+    /// replay of an old confirm across a second TLS connection is refused.
+    Pinned,
+    /// Pins the host nonce and omits the exporter from the transcript: the
+    /// defective control that accepts the identical replay, proving the
+    /// exporter is what refuses it.
+    Control,
+}
+
+impl ReplayMode {
+    /// The value the replay fixture reads from `SNX_LAN_GATE_REPLAY_MODE`.
+    fn env(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Control => "no-exporter",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Control => "control",
+        }
+    }
+
+    /// The announcement generation the client reads this terminal's compact
+    /// key from (after the handover's generation 3).
+    fn generation(self) -> u32 {
+        match self {
+            Self::Pinned => 4,
+            Self::Control => 5,
+        }
+    }
+}
+
+/// Start one extra echo simulator and one extra real terminal whose core is
+/// the separately installed replay fixture, then start sharing through the
+/// terminal's own UI and publish the generation's announcement. The fixture
+/// pins the host nonce, so nothing here needs any protocol back door: the
+/// client still does a complete compact proof over real TLS.
+fn start_replay_fixture(
+    binaries: &Binaries,
+    state: &Path,
+    mode: ReplayMode,
+) -> Result<(EchoSim, Tui), String> {
+    let work = state.join(format!("host/replay-{}", mode.name()));
+    ensure_private_dir(&work).map_err(io_error)?;
+    for directory in ["xdg", "home", "run"] {
+        ensure_private_dir(&work.join(directory)).map_err(io_error)?;
+    }
+    let sim = EchoSim::start(
+        Path::new(BY_ID_DIR),
+        &format!("{DEVICE_NAME}-{}", mode.name()),
+    )
+    .map_err(|error| format!("cannot start the replay fixture device: {error}"))?;
+    let address = local_ipv4()?;
+    write_settings(&work, &address)?;
+    let environment = replay_terminal_environment(binaries, &work, mode)?;
+    let mut tui = Tui::spawn(
+        &binaries.terminal,
+        &environment,
+        &[
+            "SERIAL_NEXUS_SOCKET",
+            "SERIAL_NEXUS_GATEWAY_SOCKET",
+            "SERIAL_NEXUS_CORE",
+            "SERIAL_NEXUS_MCP_PEERS",
+            "SNX_LAN_GATE_REPLAY_MODE",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "HOME",
+        ],
+        ROWS,
+        COLS,
+    )?;
+    tui.wait_for_text("Devices (", STEP)?;
+    tui.wait_for_text(sim.path(), STEP)?;
+    focus(&mut tui, "sidebar")?;
+    open_settings(&mut tui)?;
+    set_device_checked(&mut tui, sim.path(), true)?;
+    tui.send(KEY_CTRL_S)?;
+    wait_for_settings_applied(&mut tui)?;
+    focus(&mut tui, "sidebar")?;
+    start_sharing(&mut tui)?;
+    let (bind, _) = announce(&mut tui, state, mode.generation())?;
+    note(&format!(
+        "host: replay fixture {} listening on {bind}; compact key on the private socket",
+        mode.env()
+    ));
+    Ok((sim, tui))
+}
+
+fn replay_terminal_environment(
+    binaries: &Binaries,
+    work: &Path,
+    mode: ReplayMode,
+) -> Result<Vec<(String, String)>, String> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("{} is not UTF-8", path.display()))
+    };
+    Ok(vec![
+        ("SERIAL_NEXUS_SOCKET".into(), text(&work.join("core.sock"))?),
+        (
+            "SERIAL_NEXUS_GATEWAY_SOCKET".into(),
+            text(&work.join("gateway.sock"))?,
+        ),
+        // The fixture is installed under its own name: the production core
+        // binary is never built with the non-default feature.
+        ("SERIAL_NEXUS_CORE".into(), text(&binaries.replay_core)?),
+        ("SNX_LAN_GATE_REPLAY_MODE".into(), mode.env().to_string()),
+        ("XDG_CONFIG_HOME".into(), text(&work.join("xdg"))?),
+        ("XDG_RUNTIME_DIR".into(), text(&work.join("run"))?),
+        ("HOME".into(), text(&work.join("home"))?),
+    ])
 }
 
 fn io_error(error: std::io::Error) -> String {

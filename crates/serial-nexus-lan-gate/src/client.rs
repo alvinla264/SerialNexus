@@ -7,6 +7,7 @@
 //! terminal's gateway and a private pairing file — never a credential in an
 //! argument, an environment variable or a log line.
 
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,7 +15,10 @@ use std::time::{Duration, Instant};
 use serial_nexus_client::{
     save_peer, ClientError, PairingRole, RemoteClient, RemoteEndpoint, WaitSpec,
 };
-use serial_nexus_protocol::{PairingSecret, SharingKey};
+use serial_nexus_protocol::{
+    classify_remote_frame, encode_frame, CompactErrorCode, CompactFrame, CompactHello, CompactKey,
+    CompactPurpose, CompactRole, PairingSecret, SharingKey,
+};
 
 use crate::exchange::{
     acknowledgement_path, announcement_path, command_path, completion_path, ensure_private_dir,
@@ -30,6 +34,61 @@ const ECHO_TIMEOUT_MS: u32 = 8_000;
 const DEVICE_BAUD: u32 = 9_600;
 const ROWS: u16 = 30;
 const COLS: u16 = 100;
+
+/// Send a well-formed forbidden capability hello to the real container
+/// listener and require the bounded `refused` frame, without sending a confirm.
+fn forbidden_compact_hello(
+    endpoint: RemoteEndpoint,
+    ca_cert_der_b64: &str,
+    role: CompactRole,
+    purpose: CompactPurpose,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(ca_cert_der_b64)
+        .map_err(|error| format!("decode session CA: {error}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca))
+        .map_err(|error| format!("add session CA: {error}"))?;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = endpoint.socket_addr();
+    let server_name = rustls::pki_types::ServerName::IpAddress(socket.ip().into());
+    let mut tcp = TcpStream::connect_timeout(&socket, STEP)
+        .map_err(|error| format!("forbidden hello connect: {error}"))?;
+    tcp.set_read_timeout(Some(STEP))
+        .map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(STEP))
+        .map_err(|e| e.to_string())?;
+    let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|error| error.to_string())?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .map_err(|error| error.to_string())?;
+    }
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let hello = CompactHello::new([7u8; 16], role, purpose, None);
+    let frame = encode_frame(&hello).map_err(|error| error.to_string())?;
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).map_err(|e| e.to_string())?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > serial_nexus_protocol::MAX_REMOTE_FRAME_BYTES {
+        return Err("forbidden-hello reply exceeds the frame bound".into());
+    }
+    let mut reply = vec![0u8; length];
+    stream.read_exact(&mut reply).map_err(|e| e.to_string())?;
+    match classify_remote_frame(&reply) {
+        Ok(Some(CompactFrame::Error(error))) if error.code == CompactErrorCode::Refused => Ok(()),
+        other => Err(format!("forbidden capability was not refused: {other:?}")),
+    }
+}
 
 /// Numbered steps; a failure names the step that failed and exits non-zero.
 struct Steps {
@@ -60,12 +119,61 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         ensure_private_dir(&work.join(directory)).map_err(io_error)?;
     }
 
-    let announcement = wait_announcement(state, 1, Duration::from_secs(180))?;
+    let mut announcement = wait_announcement(state, 1, Duration::from_secs(180))?;
+    announcement.compact = crate::exchange::read_compact_key(state, 1)?;
     let endpoint = endpoint_of(&announcement)?;
     let human_key = parse_key(&announcement.human_key, PairingRole::Human)?;
     let ai_key = parse_key(&announcement.ai_key, PairingRole::Ai)?;
     let mut steps = Steps::new();
+    let compact_key = CompactKey::decode(&announcement.compact)
+        .map_err(|error| format!("invalid compact sharing key: {error}"))?;
 
+    // 0. One compact key: a human session directly, and AI enrollment that
+    // returns the normal long AI credential, both across the real containers.
+    let compact_human = steps.step(
+        "compact Human session with the one sharing key",
+        (|| -> Result<RemoteClient, String> {
+            let client = RemoteClient::connect_compact(endpoint, &compact_key, STEP)
+                .map_err(|error| format!("compact Human connect: {error}"))?;
+            if client.role() != PairingRole::Human {
+                return Err("the compact key did not open a Human session".to_string());
+            }
+            Ok(client)
+        })(),
+    )?;
+    let enrolled_ai = steps.step(
+        "the same compact key performs AI enrollment and returns the long AI credential",
+        (|| -> Result<serial_nexus_protocol::CompactEnrolled, String> {
+            let enrolled = serial_nexus_client::enroll_compact_ai(endpoint, &compact_key, STEP)
+                .map_err(|error| format!("compact enrollment: {error}"))?;
+            if enrolled.secret.role != PairingRole::Ai {
+                return Err("enrollment returned a non-AI credential".to_string());
+            }
+            if enrolled.secret.credential != ai_key.secret().credential {
+                return Err("enrollment returned a different AI credential".to_string());
+            }
+            if enrolled.host.host_cert_fingerprint_sha256
+                != human_key
+                    .paired_with(endpoint.socket_addr())
+                    .map_err(|e| e.to_string())?
+                    .host_cert_fingerprint_sha256
+            {
+                return Err("enrollment returned a different host pin".to_string());
+            }
+            Ok(enrolled)
+        })(),
+    )?;
+    steps.step(
+        "a second enrollment with the same key grants the same credential",
+        (|| -> Result<(), String> {
+            let second = serial_nexus_client::enroll_compact_ai(endpoint, &compact_key, STEP)
+                .map_err(|error| format!("second compact enrollment: {error}"))?;
+            if second.secret != enrolled_ai.secret {
+                return Err("a second enrollment issued a different credential".to_string());
+            }
+            Ok(())
+        })(),
+    )?;
     // 1. Real separate-container TLS, host authentication and role selection.
     let human = steps.step(
         "TLS host authentication and role from credential",
@@ -128,7 +236,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
 
     // 5. The real MCP process, through the real client terminal's gateway.
     let terminal_environment = client_terminal_environment(binaries, &work)?;
-    let _terminal = Tui::spawn(
+    let mut terminal = Tui::spawn(
         &binaries.terminal,
         &terminal_environment,
         &[
@@ -145,8 +253,21 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     )?;
     wait_for_path(&work.join("gateway.sock"), Duration::from_secs(60))?;
 
-    let peers = work.join("peers.json");
-    write_peer(&peers, endpoint, &ai_key)?;
+    steps.step(
+        "receiving terminal Connect uses the host's OSC 52 compact key",
+        crate::forms::connect(&mut terminal, endpoint, &announcement.compact, &device),
+    )?;
+    let peers = work.join("xdg/serial-nexus/mcp-peers.json");
+    steps.step(
+        "receiving MCP pairing uses the same key and saves only after Ctrl+S",
+        crate::forms::enroll(
+            &mut terminal,
+            endpoint,
+            &announcement.compact,
+            &ai_key,
+            &peers,
+        ),
+    )?;
     let mut mcp = spawn_mcp(binaries, &work, &peers)?;
     mcp.initialize()?;
 
@@ -254,20 +375,116 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
         })(),
     )?;
 
+    // 6a. The full malformed/hybrid framing corpus against the real listener.
+    // A read deadline is never accepted as evidence (EOF versus timeout).
+    steps.step(
+        "full framing corpus against the real listener",
+        (|| -> Result<(), String> {
+            let listener = crate::wire::Listener::pinned_ca(
+                endpoint.socket_addr(),
+                &enrolled_ai.host.ca_cert_der_b64,
+            )?;
+            crate::framing::run(&listener, &compact_key, &enrolled_ai.secret)
+        })(),
+    )?;
+
     // 7. A wrong credential is refused without reaching the device.
     steps.step(
         "invalid credential refused",
         (|| -> Result<(), String> {
             let wrong = tamper_credential(human_key.secret());
-            let error = connect_error(&endpoint, &human_key, &wrong)?;
-            if !error.contains("authentication failed") {
-                return Err(format!("a wrong credential failed differently: {error}"));
-            }
-            if error.contains(&wrong.credential) {
+            require_refused_during_authentication(endpoint, &human_key, &wrong)?;
+            // The host stays alive for its current Human credential.
+            connect(&endpoint, &human_key, "lan-gate-after-wrong")?
+                .list_devices()
+                .map_err(|_| "the host became unusable after refusing a wrong credential")?;
+            if connect_error(&endpoint, &human_key, &wrong)?.contains(&wrong.credential) {
                 return Err("the error echoed the credential".to_string());
             }
             Ok(())
         })(),
+    )?;
+
+    // 7a. A wrong compact key is refused without echoing it.
+    steps.step(
+        "wrong compact key refused",
+        (|| -> Result<(), String> {
+            let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
+            let error = match RemoteClient::connect_compact(endpoint, &wrong, STEP) {
+                Ok(_) => return Err("a wrong compact key was accepted".to_string()),
+                Err(error) => error,
+            };
+            if error.to_string().contains(&wrong.encode()) {
+                return Err("the error echoed the compact key".to_string());
+            }
+            require_compact_refusal(Err(error))
+        })(),
+    )?;
+
+    // 7b. A TLS-terminating relay cannot authenticate the compact proof: the
+    // challenge arrives through the middlebox, but the exporter-bound confirm
+    // is computed over the wrong connection and the host refuses it.
+    steps.step(
+        "TLS-terminating relay fails the host-bound proof",
+        (|| -> Result<(), String> {
+            let relay = crate::relay::Relay::dial_through(
+                endpoint.socket_addr(),
+                &enrolled_ai.host.ca_cert_der_b64,
+                &compact_key,
+            )?;
+            if endpoint.socket_addr().ip() == relay.address.ip()
+                && endpoint.socket_addr().port() == relay.address.port()
+            {
+                return Err("the relay bound the host endpoint".into());
+            }
+            if relay.own_certificate().contains(&compact_key.encode()) {
+                return Err("the relay certificate exposes the sharing key".into());
+            }
+            Ok(())
+        })(),
+    )?;
+
+    // 7c/7d. §12.1 row 6a: an identical confirm replayed on a second TLS
+    // connection with the same pinned `nc`/`ns` is refused while the host
+    // binds the exporter, and accepted by the no-exporter control, proving the
+    // exporter is what refuses it.
+    let (replay_listener, replay_key) = steps.step(
+        "pinned-nonce replay fixture shares a second real terminal's key",
+        (|| -> Result<(crate::wire::Listener, CompactKey), String> {
+            command(state, 1, "replay-pinned", STEP)?;
+            let mut announcement = wait_announcement(state, 4, STEP)?;
+            announcement.compact = crate::exchange::read_compact_key(state, 4)?;
+            let endpoint = endpoint_of(&announcement)?;
+            let key = CompactKey::decode(&announcement.compact)
+                .map_err(|error| format!("invalid replay compact key: {error}"))?;
+            Ok((
+                crate::wire::Listener::accept_any(endpoint.socket_addr())?,
+                key,
+            ))
+        })(),
+    )?;
+    steps.step(
+        "identical pinned-nonce confirm replay refused across a second TLS connection",
+        crate::wire::probe_replay(&replay_listener, &replay_key, false, false),
+    )?;
+    let (control_listener, control_key) = steps.step(
+        "no-exporter control fixture shares a third real terminal's key",
+        (|| -> Result<(crate::wire::Listener, CompactKey), String> {
+            command(state, 2, "replay-control", STEP)?;
+            let mut announcement = wait_announcement(state, 5, STEP)?;
+            announcement.compact = crate::exchange::read_compact_key(state, 5)?;
+            let endpoint = endpoint_of(&announcement)?;
+            let key = CompactKey::decode(&announcement.compact)
+                .map_err(|error| format!("invalid control compact key: {error}"))?;
+            Ok((
+                crate::wire::Listener::accept_any(endpoint.socket_addr())?,
+                key,
+            ))
+        })(),
+    )?;
+    steps.step(
+        "the same identical replay accepted by the no-exporter control",
+        crate::wire::probe_replay(&control_listener, &control_key, true, true),
     )?;
 
     // 8. A wrong pinned host certificate is refused.
@@ -299,7 +516,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     steps.step(
         "ACL revocation",
         (|| -> Result<(), String> {
-            command(state, 1, "uncheck", STEP)?;
+            command(state, 3, "uncheck", STEP)?;
             let listed = human
                 .list_devices()
                 .map_err(|error| format!("list after revocation: {error}"))?;
@@ -328,17 +545,47 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
     let mut rotated = steps.step(
         "key rotation rejects old keys",
         (|| -> Result<Rotated, String> {
-            command(state, 2, "rotate", STEP)?;
-            let second = wait_announcement(state, 2, STEP)?;
+            let old_ai = RemoteClient::connect_to(
+                endpoint, &enrolled_ai.host, &enrolled_ai.secret,
+                Some("lan-gate-refresh-ai-probe".into()), STEP,
+            ).map_err(|_| "old enrolled AI probe did not authenticate")?;
+            old_ai.list_devices().map_err(|_| "old enrolled AI probe was not live")?;
+            command(state, 4, "rotate", STEP)?;
+            let disconnected_by = Instant::now() + STEP;
+            while [&human, &compact_human, &old_ai].iter().any(|client| client.is_connected()) {
+                if Instant::now() >= disconnected_by {
+                    return Err("Refresh left an existing Human or AI connection live".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for client in [&human, &compact_human, &old_ai] {
+                if !matches!(client.list_devices(), Err(ClientError::Disconnected(_))) {
+                    return Err("Refresh did not produce typed Human/AI disconnections".into());
+                }
+            }
+            mcp.timeout = Duration::from_secs(10);
+            mcp.ping().map_err(|_| "old MCP process became unresponsive on Refresh")?;
+            let mut old_read = remote_args(&endpoint);
+            insert(&mut old_read, "device", serde_json::json!(ai_device_id));
+            classify_shutdown_read(mcp.call("read", old_read))?;
+            let mut second = wait_announcement(state, 2, STEP)?;
+            second.compact = crate::exchange::read_compact_key(state, 2)?;
             let second_endpoint = endpoint_of(&second)?;
             let second_human = parse_key(&second.human_key, PairingRole::Human)?;
             let second_ai = parse_key(&second.ai_key, PairingRole::Ai)?;
 
-            for key in [&human_key, &ai_key] {
-                if connect(&second_endpoint, key, "lan-gate-old").is_ok() {
-                    return Err("an old key still paired after rotation".to_string());
-                }
+            if second_endpoint != endpoint {
+                return Err("Refresh changed the endpoint".into());
             }
+            require_rotated(
+                endpoint,
+                &human_key,
+                &ai_key,
+                second_endpoint,
+                &second_human,
+                &second_ai,
+            )?;
+            require_rejected_secret(second_endpoint, &second_ai, &enrolled_ai.secret)?;
 
             let new_human = connect(&second_endpoint, &second_human, "lan-gate-human-2")?;
             let mut paths: Vec<String> = new_human
@@ -371,6 +618,118 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
             if listed.is_error || !listed.text.contains(&new_path) {
                 return Err("the rotated AI key did not reach the new session".to_string());
             }
+
+            // The same one compact key rotates with the long credentials and
+            // still opens both capabilities after the mid-session Refresh.
+            let second_compact = CompactKey::decode(&second.compact)
+                .map_err(|error| format!("invalid rotated compact key: {error}"))?;
+            if second_compact.encode() == compact_key.encode() {
+                return Err("Refresh did not rotate the compact sharing key".to_string());
+            }
+            require_compact_refusal(RemoteClient::connect_compact(second_endpoint, &compact_key, STEP))?;
+            let new_compact_human =
+                RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
+                    .map_err(|error| format!("new compact Human connect: {error}"))?;
+            if new_compact_human.role() != PairingRole::Human {
+                return Err("the new compact key did not open a Human session".to_string());
+            }
+            let compact_enrolled =
+                serial_nexus_client::enroll_compact_ai(second_endpoint, &second_compact, STEP)
+                    .map_err(|error| format!("new compact AI enrollment: {error}"))?;
+            if compact_enrolled.secret.role != PairingRole::Ai {
+                return Err("the new compact key did not enroll AI".to_string());
+            }
+            for (role, purpose) in [
+                (CompactRole::Human, CompactPurpose::Enroll),
+                (CompactRole::Ai, CompactPurpose::Session),
+            ] {
+                forbidden_compact_hello(
+                    second_endpoint,
+                    &compact_enrolled.host.ca_cert_der_b64,
+                    role,
+                    purpose,
+                )?;
+            }
+            drop(compact_human);
+
+            // Compact cooldown: five failed proofs pause only new compact
+            // pairing; the rotated long and compact sessions above keep working.
+            let wrong = CompactKey::generate().map_err(|_| "key generation".to_string())?;
+            let mut pause_origin = Instant::now();
+            for attempt in 0..5 {
+                let outcome = RemoteClient::connect_compact(second_endpoint, &wrong, STEP);
+                if attempt == 4 {
+                    pause_origin = Instant::now();
+                    // The fifth completed proof must be the one that pauses.
+                    if !matches!(&outcome, Err(ClientError::Authentication(message))
+                        if message.starts_with("compact pairing is paused"))
+                    {
+                        return Err("the fifth failed proof did not pause".to_string());
+                    }
+                } else {
+                    // Each earlier attempt must be a completed refusal, not a
+                    // timeout or transport error that merely looks like one.
+                    require_compact_refusal(outcome)?;
+                }
+            }
+            let paused = match RemoteClient::connect_compact(second_endpoint, &second_compact, STEP)
+            {
+                Ok(_) => return Err("compact pairing was not paused".to_string()),
+                Err(error) => error.to_string(),
+            };
+            if !paused.contains("paused") {
+                return Err(format!("the correct key was not paused: {paused}"));
+            }
+            // Long pairing and an already-open long session work during the
+            // active pause, before the expiry wait.
+            let long_during_pause = connect(&second_endpoint, &second_human, "lan-gate-pause-long")
+                .map_err(|error| format!("long pairing during compact pause: {error}"))?;
+            new_human
+                .list_devices()
+                .map_err(|error| format!("existing long session during pause: {error}"))?;
+            drop(long_during_pause);
+            let (third_endpoint, third_human, third_ai) = steps_handover(
+                state,
+                second_endpoint,
+                &second_human,
+                &second_ai,
+                &second_compact,
+                &new_human,
+                &new_compact_human,
+                &compact_enrolled.secret,
+            )?;
+            // Correct proofs in BOTH capabilities late in the inherited pause
+            // must not extend the original fifth-failure window.
+            std::thread::sleep(Duration::from_secs(30).saturating_sub(pause_origin.elapsed()));
+            if !matches!(RemoteClient::connect_compact(third_endpoint, &second_compact, STEP), Err(error) if error.to_string().contains("paused")) {
+                return Err("late Human pairing was not paused".into());
+            }
+            if !matches!(serial_nexus_client::enroll_compact_ai(third_endpoint, &second_compact, STEP), Err(error) if error.to_string().contains("paused")) {
+                return Err("late AI enrollment was not paused".into());
+            }
+            // Anchor BEFORE the fifth proof, not after paused attempts: an
+            // implementation extending the pause on either late try must fail.
+            std::thread::sleep(Duration::from_secs(61).saturating_sub(pause_origin.elapsed()));
+            let after_expiry = RemoteClient::connect_compact(third_endpoint, &second_compact, STEP)
+                .map_err(|_| "the unchanged compact key failed after inherited pause expiry")?;
+            drop(after_expiry);
+            serial_nexus_client::enroll_compact_ai(third_endpoint, &second_compact, STEP)
+                .map_err(|_| "AI enrollment failed after nonextended expiry")?;
+            if !matches!(RemoteClient::connect_compact(third_endpoint, &wrong, STEP), Err(error) if error.to_string().contains("refused") && !error.to_string().contains("paused")) {
+                return Err("a post-expiry wrong proof did not start a fresh failure budget".into());
+            }
+            let second_endpoint = third_endpoint;
+            let second_ai = third_ai;
+            let new_human = connect(&third_endpoint, &third_human, "lan-gate-after-handover")?;
+            let opened = new_human
+                .open(&new_path, Some(DEVICE_BAUD), false)
+                .map_err(|_| "the handover did not preserve the checked device")?;
+            write_and_match(&new_human, opened.device_id, &marker)?;
+            rotated.stop();
+            remove_if_present(&peers).map_err(io_error)?;
+            write_peer(&peers, third_endpoint, &second_ai)?;
+            let mut rotated = spawn_mcp(binaries, &work, &peers)?;
+            rotated.initialize()?;
 
             // Attach the rotated MCP session, so the shutdown check later
             // proves its upstream connection drops instead of failing for a
@@ -436,7 +795,7 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 .device_id;
             read_until_contains(&probe, probe_device, &rotated.rotated_marker, STEP)?;
 
-            command(state, 3, "quit", STEP)?;
+            command(state, 6, "quit", STEP)?;
             let deadline = Instant::now() + STEP;
             while rotated.human.is_connected() || probe.is_connected() {
                 if Instant::now() >= deadline {
@@ -444,11 +803,10 @@ pub fn run(binaries: &Binaries, state: &Path) -> Result<(), String> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if TcpStream::connect_timeout(&rotated.endpoint.socket_addr(), Duration::from_secs(2))
-                .is_ok()
-            {
-                return Err("the listener survived the owner terminal".to_string());
-            }
+            require_listener_refusal(TcpStream::connect_timeout(
+                &rotated.endpoint.socket_addr(),
+                Duration::from_secs(2),
+            ))?;
             require_disconnected(
                 "the human session",
                 rotated.human.read(rotated.device_id, Some(10)),
@@ -492,7 +850,7 @@ struct Rotated {
     /// The rotated MCP session's device id, attached before shutdown so the
     /// post-shutdown failure is a lost connection, not an unopened device.
     ai_device_id: u64,
-    /// The rotated device path, a line already in its history, and the AI
+    /// The rotated device path, a line already in its history, and the Long AI
     /// key, for the independent typed probe.
     device_path: String,
     rotated_marker: String,
@@ -575,6 +933,170 @@ fn connect_error(
         Ok(_) => Err("a wrong credential was accepted".to_string()),
         Err(error) => Ok(error.to_string()),
     }
+}
+
+/// A live compact proof rejection, not TLS failure, EOF or a caller timeout.
+fn require_compact_refusal(result: Result<RemoteClient, ClientError>) -> Result<(), String> {
+    match result {
+        Err(ClientError::Authentication(message))
+            if message == "the host refused the compact key; check the key and address" =>
+        {
+            Ok(())
+        }
+        _ => Err("the live host did not return the compact Refused outcome".into()),
+    }
+}
+
+/// A timeout or reset is not evidence that the listening socket was closed.
+fn require_listener_refusal(result: std::io::Result<TcpStream>) -> Result<(), String> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Ok(()),
+        _ => Err("the retired listener did not produce ConnectionRefused".into()),
+    }
+}
+
+/// The host must actively close during authentication for this exact secret.
+/// A deadline, a transport error, a host-pin failure or a successful admission
+/// under another role all produce different outcomes and must not pass.
+fn require_rejected_secret(
+    endpoint: RemoteEndpoint,
+    trust: &SharingKey,
+    old: &PairingSecret,
+) -> Result<(), String> {
+    require_refused_during_authentication(endpoint, trust, old)?;
+    // The listener must still be alive and willing to admit a good credential,
+    // so a host that simply stopped answering cannot pass as a refusal.
+    let paired = trust
+        .paired_with(endpoint.socket_addr())
+        .map_err(|error| format!("cannot pair the current key: {error}"))?;
+    RemoteClient::connect_to(
+        endpoint,
+        &paired,
+        trust.secret(),
+        Some("lan-gate-live".into()),
+        STEP,
+    )
+    .map(drop)
+    .map_err(|_| "the live host did not accept its current Long credential after a refusal".into())
+}
+
+fn require_refused_during_authentication(
+    endpoint: RemoteEndpoint,
+    trust: &SharingKey,
+    old: &PairingSecret,
+) -> Result<(), String> {
+    let paired = trust
+        .paired_with(endpoint.socket_addr())
+        .map_err(|error| error.to_string())?;
+    let result = RemoteClient::connect_to(
+        endpoint,
+        &paired,
+        old,
+        Some("lan-gate-refused".into()),
+        STEP,
+    );
+    if is_refused_during_authentication(&result) {
+        Ok(())
+    } else {
+        Err(
+            "the old Long credential was not closed during authentication with current TLS trust"
+                .into(),
+        )
+    }
+}
+
+/// One exact outcome: the host actively closed during authentication. A
+/// deadline, transport error, pin failure, unexpected role or success is not
+/// a refusal, even though several of them carry an "authentication" label.
+fn is_refused_during_authentication(result: &Result<RemoteClient, ClientError>) -> bool {
+    matches!(
+        result,
+        Err(ClientError::Authentication(message))
+            if message == "the host closed the connection during authentication"
+    )
+}
+
+fn require_rotated(
+    old_endpoint: RemoteEndpoint,
+    human: &SharingKey,
+    ai: &SharingKey,
+    replacement: RemoteEndpoint,
+    fresh_human: &SharingKey,
+    fresh_ai: &SharingKey,
+) -> Result<(), String> {
+    let old_host = human
+        .paired_with(old_endpoint.socket_addr())
+        .map_err(|_| "invalid original host")?;
+    let new_host = fresh_human
+        .paired_with(replacement.socket_addr())
+        .map_err(|_| "invalid replacement host")?;
+    if old_host.ca_cert_der_b64 == new_host.ca_cert_der_b64
+        || old_host.host_cert_fingerprint_sha256 == new_host.host_cert_fingerprint_sha256
+        || human.secret() == fresh_human.secret()
+        || ai.secret() == fresh_ai.secret()
+    {
+        return Err(
+            "rotation did not replace both Long credentials, the CA and the leaf pin".into(),
+        );
+    }
+    require_rejected_secret(replacement, fresh_human, human.secret())?;
+    require_rejected_secret(replacement, fresh_ai, ai.secret())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steps_handover(
+    state: &Path,
+    old: RemoteEndpoint,
+    old_human_key: &SharingKey,
+    old_ai_key: &SharingKey,
+    compact: &CompactKey,
+    old_human: &RemoteClient,
+    old_compact_human: &RemoteClient,
+    enrolled_ai: &PairingSecret,
+) -> Result<(RemoteEndpoint, SharingKey, SharingKey), String> {
+    let old_ai = connect(&old, old_ai_key, "lan-gate-handover-ai")?;
+    old_ai
+        .list_devices()
+        .map_err(|_| "old AI session did not work before handover")?;
+    command(state, 5, "handover", STEP)?;
+    let replacement = wait_announcement(state, 3, STEP)?;
+    let compact_text = crate::exchange::read_compact_key(state, 3)?;
+    if compact_text != compact.encode() {
+        return Err("endpoint handover changed the compact key".into());
+    }
+    let new = endpoint_of(&replacement)?;
+    if new == old {
+        return Err("endpoint handover did not replace the listener".into());
+    }
+    require_listener_refusal(TcpStream::connect_timeout(
+        &old.socket_addr(),
+        Duration::from_secs(2),
+    ))?;
+    let deadline = Instant::now() + STEP;
+    while [old_human, old_compact_human, &old_ai]
+        .iter()
+        .any(|client| client.is_connected())
+    {
+        if Instant::now() >= deadline {
+            return Err("old Human or AI remained connected after handover".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for session in [old_human, old_compact_human, &old_ai] {
+        if !matches!(session.list_devices(), Err(ClientError::Disconnected(_))) {
+            return Err("handover did not produce a typed remote disconnection".into());
+        }
+    }
+    if !matches!(RemoteClient::connect_compact(new, compact, STEP), Err(error) if error.to_string().contains("paused"))
+    {
+        return Err("handover did not preserve the active compact cooldown".into());
+    }
+    let human = parse_key(&replacement.human_key, PairingRole::Human)?;
+    let ai = parse_key(&replacement.ai_key, PairingRole::Ai)?;
+    require_rotated(old, old_human_key, old_ai_key, new, &human, &ai)?;
+    require_rejected_secret(new, &ai, enrolled_ai)?;
+    note("client: verified handover preserves compact key and cooldown, rotates TLS and Long keys, and disconnects Human and AI");
+    Ok((new, human, ai))
 }
 
 fn tamper_credential(secret: &PairingSecret) -> PairingSecret {
@@ -1014,12 +1536,67 @@ mod tests {
     }
 
     #[test]
+    fn a_long_refusal_is_only_the_exact_close_during_authentication() {
+        let refused = Err(ClientError::Authentication(
+            "the host closed the connection during authentication".into(),
+        ));
+        assert!(is_refused_during_authentication(&refused));
+        for error in [
+            ClientError::Authentication("the host did not answer authentication in time".into()),
+            ClientError::Authentication("authentication failed: broken pipe".into()),
+            ClientError::Authentication(
+                "the host authenticated this connection as Ai, but the pairing credential is for Human"
+                    .into(),
+            ),
+            ClientError::HostRejected("pin".into()),
+            ClientError::Timeout("deadline".into()),
+            ClientError::Disconnected("EOF".into()),
+        ] {
+            assert!(
+                !is_refused_during_authentication(&Err(error)),
+                "a non-refusal passed as a refused Long credential"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_refusal_excludes_timeouts_transport_failure_and_plain_closure() {
+        assert!(require_compact_refusal(Err(ClientError::Authentication(
+            "the host refused the compact key; check the key and address".into(),
+        )))
+        .is_ok());
+        for error in [
+            ClientError::Authentication("compact exchange timed out".into()),
+            ClientError::Authentication("compact connection closed".into()),
+            ClientError::Timeout("deadline".into()),
+            ClientError::Disconnected("EOF".into()),
+        ] {
+            assert!(require_compact_refusal(Err(error)).is_err());
+        }
+    }
+
+    #[test]
+    fn listener_refusal_excludes_timeout_reset_and_unreachable_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(require_listener_refusal(Err(Error::from(ErrorKind::ConnectionRefused))).is_ok());
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::ConnectionReset,
+            ErrorKind::AddrNotAvailable,
+        ] {
+            assert!(require_listener_refusal(Err(Error::from(kind))).is_err());
+        }
+    }
+
+    #[test]
     fn an_announcement_must_name_a_bound_endpoint() {
         let mut announcement = Announcement {
             address: "172.18.0.2".to_string(),
             port: 0,
             human_key: String::new(),
             ai_key: String::new(),
+            compact: String::new(),
         };
         assert!(endpoint_of(&announcement).is_err());
         announcement.port = 7331;

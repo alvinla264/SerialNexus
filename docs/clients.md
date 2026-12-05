@@ -392,18 +392,22 @@ a time per session, bounded waits and reads, Linux only).
 The MCP server can use a remote sharing session through the private pairing
 file described in [the MCP pairing guide](../crates/serial-nexus-mcp/README.md#reach-a-device-shared-by-another-host).
 In the terminal, start sharing and open the Share page (`p`/`s`, or the sidebar
-button) to read the **MCP/AI sharing key**. With the sidebar focused, `m` opens the MCP pairing
-form: enter the endpoint address, port and paste the AI key, then `Enter`. The
-terminal saves the entry to `~/.config/serial-nexus/mcp-peers.json` (or the
-configured `SERIAL_NEXUS_MCP_PEERS` path) with mode `0600`, atomically and
-without touching any other endpoint. If that endpoint is already paired the
-form asks first; `Esc` or a failure leaves the file exactly as it was. Saving a
-key never connects, requests control or changes sharing. The credential and key
-stay out of shell history, the repository, MCP host configuration arguments and
-every tool call: the MCP process sends only the file path through the terminal
-gateway, which reads the file and keeps the credential out of tool arguments and
-output. Stopping sharing or closing the owner terminal revokes the credential; a
-new session requires updating the pairing file. A hand-written file in the
+button) to read the **compact sharing key**. With the sidebar focused, `m` opens
+the MCP pairing form: enter the endpoint address, port and paste that key, then
+`Enter`. The terminal performs a user-initiated AI enrollment and asks for
+explicit save consent in a wrapped Add/Replace endpoint confirmation before
+saving the long AI credential. Ctrl+S approves the save; repeated Enter never
+saves, and an undersized pane disables approval. The compact key is never saved. The terminal then writes the entry to
+`~/.config/serial-nexus/mcp-peers.json` (or the configured
+`SERIAL_NEXUS_MCP_PEERS` path) with mode `0600`, atomically and without touching
+any other endpoint. If that endpoint is already paired the form asks first;
+`Esc` or a failure leaves the file exactly as it was. A long `snx1` AI key still
+only saves without dialing; saving requests no control and changes no sharing.
+The credential and key stay out of shell history, the repository, MCP host
+configuration arguments and every tool call: the MCP process sends only the file
+path through the terminal gateway, which reads the file and keeps the credential
+out of tool arguments and output. Stopping sharing or closing the owner terminal
+revokes the credential; a new session requires updating the pairing file. A hand-written file in the
 documented format still works.
 
 ### Sharing devices on the LAN from the terminal
@@ -441,33 +445,28 @@ successful handover disconnects every old remote client and issues fresh long
 keys. If binding/preparation or settings publication fails, the old listener,
 keys and clients remain active and the draft stays available to correct.
 
-The Share page normally shows the bound address
-and two clearly labelled, distinct **sharing keys**: a human terminal key and an
-MCP/AI key. Each key is one long string that bundles the host certificate
-verification and that role's credential. Treat a key as a password: activate the visible Copy button to ask the terminal to put the complete
-human key on its clipboard, or the MCP/AI Copy button for that key (OSC 52;
-Windows Terminal supports copy-through OSC 52 since 1.2). A terminal that
-ignores or disables that escape leaves the clipboard unchanged. In that case
-activate the matching Show key button: the terminal shows the key as one logical
-line that it soft-wraps across rows. The terminal owns the mouse in this view, so dragging selects text
-instead of moving the app's highlight; select that whole line and press any key
-to return. Terminals that mark wrapped rows (Windows Terminal, xterm, tmux) copy
-it without inserting line breaks. The pane must be tall enough to show the whole
-line: Show key buttons refuse a shorter pane with a message instead of clipping the key,
-so enlarge the pane (or use a Copy button on a terminal with OSC 52) and try again.
-The Share page's own key rows are hard-wrapped, so selecting those adds line
-breaks and the receiving form refuses the result; use the Copy buttons or Show key buttons
-instead. Never put a key in a
-repository, issue, tool call or shell history. Keys are shown
-only to the owner, are never written to the settings file or a device, and stop
-working when sharing stops or restarts. Its visible `[ Copy human key ]` and
-`[ Copy MCP/AI key ]` buttons ask the terminal to copy the complete string; the
-footer says the copy was requested, not that the terminal changed its
-clipboard. Activate the Advanced row for the **older host fields**
-(host name, the host certificate's SHA-256 fingerprint, the CA certificate and
-the two separate credentials) for a terminal that predates keys. `PageUp`/
-`PageDown` (or the mouse wheel) scrolls the long certificate; `↑`/`↓` move the
-form selection.
+The Share page normally shows the bound address and **one 22-character compact
+sharing key**, with a mandatory combined-access warning in the same panel. The
+same key opens a Human session from the Connect form or enrolls an AI peer from
+the MCP form; anyone holding it can do both and can impersonate this host, and
+an AI enrollment receives the session's long AI credential. Treat it as a
+password. Activate **Copy sharing key** to put the exact ungrouped 22 characters
+on the clipboard through OSC 52; if the terminal ignores that escape, activate
+**Show sharing key** to display it as one soft-wrapped line for selection. The
+pane must be tall enough to show the whole line; otherwise the terminal refuses
+rather than clipping it.
+
+Select **Format: Long** to see the two distinct `snx1` keys. Each long key
+bundles the host CA, pinned leaf and one role's credential; the Long view keeps
+its separate Human and MCP/AI Copy and Show buttons. Compact and long keys are
+never interchangeable and never fall back to each other. Keys are shown only to
+the owner, are never written to the settings file or a device, and stop working
+when sharing stops or restarts.
+
+Activate the Advanced row for the **older host fields** (host name, the host
+certificate's SHA-256 fingerprint, the CA certificate and the two separate
+credentials) for a terminal that predates keys. `PageUp`/`PageDown` (or the mouse
+wheel) scrolls the long certificate; `↑`/`↓` move the form selection.
 
 While sharing is on, saving a checklist that unchecks a device tells the core
 to revoke it at once: remote clients on that device are detached and their
@@ -478,7 +477,7 @@ list is authoritative, never the UI's idea of it.
 
 Stopping sharing (`[ Stop sharing ]` on the Share page, which asks for a second
 confirmation, or leaving the terminal) closes the listener, disconnects every
-remote client and revokes both credentials. A
+remote client and revokes the compact key and both Long credentials. A
 crashed terminal is noticed by the core when its owner connection closes, with
 the same effect. Restarting is off and creates fresh credentials.
 
@@ -497,18 +496,19 @@ do.
 ### Connecting to a shared host
 
 The sidebar's `[ Connect ]` button (or `c`) opens the Connect page for the host
-address, port and **human sharing key**; opening it never connects. Paste the
-whole key in one action (including a terminal bracketed paste) or type it. The terminal strictly checks the key's
-version, length, format and human role, refuses a key for a different host
-address, and verifies the host's certificate against the key's CA and pinned
-fingerprint before sending the credential. A malformed, wrong-role, wrong-host
-or stale key keeps the form open with a clear reason and never falls back to an
-unverified connection. The key and the rest of the form live only in memory:
-nothing is saved, logged or sent to a serial device. The visible `[ Connect ]`
-button starts the connection; `[ Clear key ]` (or `Ctrl+L`, or `Delete` in the
-key field) removes the complete key while keeping the address and port.
-`Ctrl+A` switches the form to the older separate fields (CA certificate,
-fingerprint and human credential) for connecting to a host that predates keys.
+address, port and either the default **compact sharing key** or a **Long Human sharing key**;
+opening the form does not dial a host. Paste the whole key in one action (including a terminal bracketed
+paste) or type it. A compact key claims `(human, session)` and authenticates the
+host with the exporter-bound mutual proof, not a key-borne CA or pin; a long key must be the Human role and
+is verified against its CA and pinned leaf. A malformed, wrong-role, wrong-host
+or stale key keeps the form open with a clear reason and never falls back
+between formats or to an unverified connection. The key and the rest of the
+form live only in memory: nothing is saved, logged or sent to a serial device.
+The visible `[ Connect ]` button starts the connection; `[ Clear key ]` (or
+`Ctrl+L`, or `Delete` in the key field) removes the complete key while keeping
+the address and port. `Ctrl+A` switches the form to the older separate fields
+(CA certificate, fingerprint and human credential) for connecting to a host
+that predates keys.
 
 After a successful pair, the connected host's approved devices appear in the
 sidebar under a `Remote <address:port>` heading (the local devices stay under

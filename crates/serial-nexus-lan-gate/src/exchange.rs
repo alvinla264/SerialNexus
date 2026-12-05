@@ -36,6 +36,61 @@ pub struct Announcement {
     pub human_key: String,
     /// The MCP/AI sharing key (`snx1.ai.…`).
     pub ai_key: String,
+    /// The 22-character compact sharing key is deliberately NOT serialized
+    /// here: it is transferred over a private Unix socket so it never becomes
+    /// a proof-state file. The field is populated in memory by the client.
+    #[serde(default, skip_serializing)]
+    pub compact: String,
+}
+
+/// Private one-shot socket for the compact key of `generation`.
+pub fn compact_socket_path(state: &Path, generation: u32) -> PathBuf {
+    state.join(format!("compact-{generation}.sock"))
+}
+
+/// Host side: bind and hold a private socket until the client reads the key.
+pub fn serve_compact_key(state: &Path, generation: u32, compact: String) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = compact_socket_path(state, generation);
+    remove_if_present(&path).map_err(|error| error.to_string())?;
+    let listener =
+        std::os::unix::net::UnixListener::bind(&path).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(compact.as_bytes());
+            let _ = stream.flush();
+        }
+        let _ = std::fs::remove_file(path);
+    });
+    Ok(())
+}
+
+/// Client side: read the compact key over the private socket, never a file.
+pub fn read_compact_key(state: &Path, generation: u32) -> Result<String, String> {
+    use std::io::Read as _;
+    let path = compact_socket_path(state, generation);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(mut stream) => {
+                let mut key = String::new();
+                stream
+                    .read_to_string(&mut key)
+                    .map_err(|error| error.to_string())?;
+                if key.len() == 22 {
+                    return Ok(key);
+                }
+                return Err("the private compact-key transfer was malformed".to_string());
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("compact-key transfer: {error}")),
+        }
+    }
 }
 
 /// The announcement for sharing session `generation` (1-based).
@@ -285,6 +340,7 @@ mod tests {
             port: 7331,
             human_key: "snx1.human.abc".to_string(),
             ai_key: "snx1.ai.def".to_string(),
+            compact: "1111111111111111111111".to_string(),
         };
         write_private(&path, serde_json::to_vec(&announcement).unwrap().as_slice()).expect("write");
         let metadata = fs::metadata(&path).expect("metadata");

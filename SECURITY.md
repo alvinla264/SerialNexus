@@ -38,6 +38,31 @@ between programs owned by the same user. Unpaired remote clients and other OS
 users are outside that trust and should not be able to access devices or change
 sharing.
 
+### Compact pairing keys
+
+The default 22-character **compact sharing key** is a group pre-shared secret,
+not an independently authenticated host identity. **One key deliberately grants
+both capabilities**: it opens a Human session and enrolls an AI peer. Anyone who
+has it can do both. Any holder can also impersonate the host to another holder
+of the same key, in either capability. A rogue enrollment can persist in a
+victim's `mcp-peers.json` after the legitimate host refreshes or stops; it has
+no expiration until that entry is deleted. These are accepted, documented
+limitations of the compact design, not vulnerabilities.
+
+An AI enrollment returns the session's normal **long AI credential**. That
+credential can be used without the compact key from the enrolling machine, and
+keeps working until Refresh keys, endpoint handover or Stop sharing. Extra
+enrollments confer no extra authority; the owner may not see that a holder
+enrolled.
+
+The long `snx1` keys' CA and certificate pin remain the option for an
+independently authenticated host; the compact and long formats never
+cross-parse. Five failed compact proofs pause new compact pairing for 60
+seconds; any LAN peer can trigger that pause, which never affects existing
+clients, long keys or device I/O. Compact keys are memory-only, and best-effort
+zeroisation is not a guarantee. See
+[LAN sharing](docs/sharing.md#compact-pairing-keys-default-display).
+
 Linux is the only supported platform. There is no tagged release yet; please
 report against `main` or the exact commit you tested and include its hash.
 

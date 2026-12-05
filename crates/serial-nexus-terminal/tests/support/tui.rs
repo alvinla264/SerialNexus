@@ -47,6 +47,8 @@ pub struct TuiSession {
     /// after the alternate screen is left).
     raw: Arc<Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
     rows: u16,
     cols: u16,
 }
@@ -55,6 +57,15 @@ impl TuiSession {
     /// Start the real binary against `socket`, with `xdg` as its home so the
     /// settings file stays inside the test.
     pub fn spawn(socket: &Path, xdg: &Path, rows: u16, cols: u16) -> Self {
+        Self::spawn_inner(socket, xdg, rows, cols, false)
+    }
+
+    /// Keep process diagnostics separate from screen output, in memory only.
+    pub fn spawn_capturing_stderr(socket: &Path, xdg: &Path, rows: u16, cols: u16) -> Self {
+        Self::spawn_inner(socket, xdg, rows, cols, true)
+    }
+
+    fn spawn_inner(socket: &Path, xdg: &Path, rows: u16, cols: u16, capture_stderr: bool) -> Self {
         let pty = openpty(
             Some(&Winsize {
                 ws_row: rows,
@@ -107,8 +118,21 @@ impl TuiSession {
                 Ok(())
             });
         }
-        let child = command.spawn().expect("start serial-nexus-terminal");
+        if capture_stderr {
+            command.stderr(Stdio::piped());
+        }
+        let mut child = command.spawn().expect("start serial-nexus-terminal");
         drop(slave);
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            let captured = Arc::clone(&stderr);
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes)
+                    .expect("capture process stderr");
+                *captured.lock().expect("stderr lock") = bytes;
+            })
+        });
 
         let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 0)));
         let raw = Arc::new(Mutex::new(Vec::new()));
@@ -139,6 +163,8 @@ impl TuiSession {
             parser,
             raw,
             reader: Some(reader),
+            stderr,
+            stderr_reader,
             rows,
             cols,
         }
@@ -307,6 +333,14 @@ impl TuiSession {
         self.shutdown()
     }
 
+    /// Join both readers before returning; shutdown diagnostics are included.
+    pub fn quit_capturing_channels(self) -> (Vec<u8>, Vec<u8>) {
+        let stderr = Arc::clone(&self.stderr);
+        let terminal = self.shutdown();
+        let diagnostics = stderr.lock().expect("stderr lock").clone();
+        (terminal, diagnostics)
+    }
+
     fn shutdown(mut self) -> Vec<u8> {
         // Ctrl+] toggles focus, so send it only when the right pane has it;
         // Ctrl+Q quits only from the sidebar. The focus footer is visible at
@@ -345,6 +379,9 @@ impl TuiSession {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
         self.raw_transcript()
     }
 }
@@ -353,6 +390,9 @@ impl Drop for TuiSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
