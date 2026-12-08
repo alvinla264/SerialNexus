@@ -85,33 +85,37 @@ current system only; `nix flake check --all-systems --no-build` evaluates every
 system without building it. Building for the other architecture needs a native
 builder or an emulator.
 
-The terminal package is built against the `serial-nexus-core` it ships with:
+The client package is built against the `serial-nexus-core` it ships with:
 the flake compiles that store path in as `SERIAL_NEXUS_CORE_DEFAULT` (see
 [Auto-start and packaging](clients.md#auto-start-and-packaging)), so the
-terminal can start its matching core. MCP does not start a core; all MCP calls
-require the foreground terminal gateway. No separate core install is needed;
-set `SERIAL_NEXUS_CORE` to make the terminal use a different one.
+terminal, and MCP on its direct local route, start the matching core. No
+separate core install is needed; set `SERIAL_NEXUS_CORE` to use a different
+one.
 
 ## Running
 
-Start the foreground terminal first. It hosts the local MCP gateway, and every
-MCP call - local or to a paired remote host - goes through it.
+Start the foreground terminal when you want the human view; an AI host can do
+local serial work without it. Every call to a paired remote host goes through
+the terminal's gateway.
 
 - **The core has no service.** The foreground terminal starts it detached
   (own session, stdio discarded) on the standard per-user socket; the core exits
-  30 seconds after its last client disconnects. The terminal also hosts the
-  local MCP gateway. Local and remote MCP calls require the terminal to be
-  running; MCP never auto-starts the core or dials remote endpoints directly.
+  30 seconds after its last client disconnects. A local MCP call with no
+  terminal running starts the same core the same way. The terminal also hosts
+  the local MCP gateway, which local MCP prefers whenever it is listening. MCP
+  never dials remote endpoints directly, and it never reaches the local core
+  after a gateway that answered has failed.
 - **One core per user.** Clients racing to start it still end up sharing one.
   `SERIAL_NEXUS_SOCKET` (or `--socket`) in a fresh parent directory isolates a
   second core for testing; the lock is `core.lock` in that directory, so two
   sockets in one directory still mean one core.
-- **Stopping.** Close the terminal (`Ctrl+Q`) to stop its share, disconnect
-  local and outgoing remote MCP sessions, and release its core connection. MCP
-  can no longer make local or remote calls until the terminal is running again.
-  The core goes away after its grace period when no clients remain. To stop it
-  sooner, terminate `serial-nexus-core`; devices close and attached clients see
-  the connection end.
+- **Stopping.** Close the terminal (`Ctrl+Q`) to stop its share, disconnect the
+  local and outgoing remote MCP sessions it hosts, and release its core
+  connection. Remote MCP calls then need the terminal again; a local MCP session
+  that started its own core connection keeps working, and a new local call
+  re-selects a route. The core goes away after its grace period when no clients
+  remain. To stop it sooner, terminate `serial-nexus-core`; devices close and
+  attached clients see the connection end.
 - **Human access.** Run `serial-nexus-terminal` whenever you want: it lists the
   same devices as the AI, joins an open one at its active baud, follows the live
   stream from then on, and can always write. It does not replay earlier

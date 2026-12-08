@@ -33,50 +33,6 @@ fn read_until(mcp: &mut McpSession, device_id: u64, needle: &str) -> ToolReply {
 }
 
 #[test]
-fn local_tool_without_gateway_does_not_autostart_core() {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("core.sock");
-    let marker = directory.path().join("core-started");
-    let fake_core = directory.path().join("fake-core");
-    std::fs::write(
-        &fake_core,
-        format!("#!/bin/sh\ntouch '{}'\nsleep 5\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let fake_core = fake_core.to_string_lossy().into_owned();
-    let mut mcp =
-        McpSession::spawn_without_gateway_with_env(&socket, &[("SERIAL_NEXUS_CORE", &fake_core)]);
-
-    let result = mcp.call_tool("list_devices", json!({}));
-    assert!(result.is_error, "{}", result.text);
-    assert!(result.text.contains("gateway"), "{}", result.text);
-    assert!(
-        !marker.exists(),
-        "MCP must not start the configured core binary"
-    );
-    assert!(!socket.exists(), "MCP must not create the core socket");
-}
-
-#[test]
-fn local_tool_requires_terminal_gateway_even_when_core_is_running() {
-    let (_directory, socket) = start_core(Duration::from_secs(30));
-    let mut mcp = McpSession::spawn_without_gateway(&socket);
-
-    let result = mcp.call_tool("list_devices", json!({}));
-    assert!(
-        result.is_error,
-        "local calls without the terminal must fail"
-    );
-    assert!(
-        result.text.contains("gateway"),
-        "unexpected local failure: {}",
-        result.text
-    );
-}
-
-#[test]
 fn mcp_uses_an_already_running_terminal_gateway_without_starting_a_duplicate() {
     let (_directory, socket) = start_core(Duration::from_secs(30));
     let gateway_socket = socket.with_file_name("gateway.sock");
@@ -637,28 +593,6 @@ fn device_errors_are_reported_not_hidden() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-#[test]
-fn mcp_never_autostarts_a_configured_core_without_the_terminal_gateway() {
-    let directory = tempfile::TempDir::new().expect("tempdir");
-    let socket = directory.path().join("no-gateway-core.sock");
-    let core = std::path::Path::new(env!("CARGO_BIN_EXE_serial-nexus-mcp"))
-        .parent()
-        .expect("target dir")
-        .join("serial-nexus-core");
-    assert!(
-        core.is_file(),
-        "serial-nexus-core binary missing at {core:?}"
-    );
-    let mut mcp = McpSession::spawn_without_gateway_with_env(
-        &socket,
-        &[("SERIAL_NEXUS_CORE", core.to_str().expect("utf8 path"))],
-    );
-    let listing = mcp.call_tool("list_devices", json!({}));
-    assert!(listing.is_error, "{}", listing.text);
-    assert!(listing.text.contains("gateway"), "{}", listing.text);
-    assert!(!socket.exists(), "MCP must not launch the configured core");
 }
 
 #[test]

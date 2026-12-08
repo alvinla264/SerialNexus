@@ -315,6 +315,9 @@ fn gateway_exit_disconnects_local_and_outgoing_remote_mcp_sessions() {
     );
     let (local_text, local_error) = reply(&local);
     assert!(!local_error, "{local_text}");
+    let local_id = local["result"]["structuredContent"]["device_id"]
+        .as_u64()
+        .expect("local device id");
     let remote = call(
         &mut session,
         "connect",
@@ -396,13 +399,30 @@ fn gateway_exit_disconnects_local_and_outgoing_remote_mcp_sessions() {
     );
     assert_eq!(observer.sharing_status().unwrap().remote_clients, 0);
 
+    // The gateway-backed local session is gone. A subsequent explicit local
+    // call may select a route again, and with no gateway listening it uses the
+    // ordinary local core directly; the gateway's attachment is not carried
+    // across.
     let local_after = call(&mut session, "list_devices", json!({}));
     let (local_after_text, local_after_error) = reply(&local_after);
     assert!(
-        local_after_error,
-        "local MCP must be disconnected: {local_after_text}"
+        !local_after_error,
+        "a local call after gateway exit reaches the core directly: {local_after_text}"
     );
-    assert!(local_after_text.contains("gateway"), "{local_after_text}");
+    let stale_local = call(
+        &mut session,
+        "read",
+        json!({"device": local_id, "lines": 5}),
+    );
+    let (stale_text, stale_error) = reply(&stale_local);
+    assert!(
+        stale_error,
+        "the gateway session's device id must not survive it: {stale_text}"
+    );
+    assert!(
+        stale_text.to_lowercase().contains("connect"),
+        "{stale_text}"
+    );
     let remote_after = call(
         &mut session,
         "list_devices",
@@ -418,13 +438,34 @@ fn gateway_exit_disconnects_local_and_outgoing_remote_mcp_sessions() {
 
 #[test]
 fn remote_mcp_requires_gateway_and_never_dials_endpoint_directly() {
+    use std::os::unix::fs::PermissionsExt;
     let device = SimulatedDevice::new();
     let host = SharedHost::start(std::slice::from_ref(&device.path));
     let peers = write_peers(&host.directory, vec![peer_entry(&host.info, &host.info.ai)]);
     let peers = peers.to_string_lossy().into_owned();
+
+    // A core binary that would leave a marker if MCP ever started it. Nothing
+    // remote may start a core, and nothing remote may fall back to a local
+    // device either.
+    let marker = host.directory.path().join("core-started");
+    let fake_core = host.directory.path().join("fake-core");
+    std::fs::write(
+        &fake_core,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 5\n", marker.display()),
+    )
+    .expect("write fake core");
+    std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake core executable");
+    let fake_core = fake_core.to_string_lossy().into_owned();
+    let absent_core = host.directory.path().join("absent-core.sock");
+    let absent_core = absent_core.to_string_lossy().into_owned();
     let mut session = McpSession::spawn_without_gateway_with_env(
         &host.socket,
-        &[("SERIAL_NEXUS_MCP_PEERS", &peers)],
+        &[
+            ("SERIAL_NEXUS_MCP_PEERS", &peers),
+            ("SERIAL_NEXUS_CORE", &fake_core),
+            ("SERIAL_NEXUS_SOCKET", &absent_core),
+        ],
     );
 
     let result = call(&mut session, "list_devices", remote_args(&host, json!({})));
@@ -432,6 +473,10 @@ fn remote_mcp_requires_gateway_and_never_dials_endpoint_directly() {
     assert!(is_error, "remote MCP without a terminal must fail: {text}");
     assert!(text.contains("gateway"), "{text}");
     assert_eq!(host.owner.sharing_status().unwrap().remote_clients, 0);
+    assert!(
+        !marker.exists(),
+        "a remote call must not start a core or use the local route"
+    );
 }
 
 #[test]

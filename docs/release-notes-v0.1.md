@@ -11,9 +11,10 @@ v0.1.0 contents; it is not a stability promise.
   discovered under `/dev/serial/by-id` and `/sys/class/tty`; the first client to
   open a device chooses its baud rate.
 - **MCP for AI hosts.** `serial-nexus-mcp` exposes `list_devices`, `connect`,
-  `disconnect`, `read` and `send` over MCP stdio. Every call, local or to a
-  paired remote host, goes through the foreground terminal's gateway; MCP never
-  starts the core or opens a network connection itself.
+  `disconnect`, `read` and `send` over MCP stdio. Local calls use the foreground
+  terminal's gateway when it is running and otherwise the ordinary per-user
+  core, starting it through the normal client launcher; calls to a paired remote
+  host always use the gateway. MCP never opens a network connection itself.
 - **Interactive human terminal.** `serial-nexus-terminal` shows a device sidebar
   beside the live stream, with local echo, bounded scrollback, settings, device
   sharing controls and a remote Connect form.
@@ -53,8 +54,10 @@ cargo build --release
 ./target/release/serial-nexus-terminal
 ```
 
-Start the terminal before using MCP; it hosts the gateway and starts the core
-automatically. See [Installation and device behavior](getting-started.md) for
+Local MCP work needs no terminal: the first local serial call starts the core
+automatically. Start the terminal for the human view, for LAN sharing and for
+paired remote hosts; it hosts the gateway local MCP prefers. See
+[Installation and device behavior](getting-started.md) for
 serial permissions and all installation options, and
 [Clients and interfaces](clients.md) for MCP and LAN sharing setup.
 

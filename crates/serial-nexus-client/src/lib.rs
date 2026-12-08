@@ -48,6 +48,12 @@
 //! build can also compile the path in with `SERIAL_NEXUS_CORE_DEFAULT` (what
 //! the Nix flake does), so the two binaries are always used together.
 //!
+//! A client that prefers the foreground terminal's gateway uses
+//! [`Client::try_connect_to_gateway`]: its [`GatewayConnectError`] distinguishes
+//! a gateway that is genuinely not listening from one that answered and could
+//! not be used, so a caller may fall back to `Client::connect` only in the
+//! first case.
+//!
 //! The core closes a serial device when its last client disconnects, and the
 //! core itself exits 30 seconds (by default) after its last client leaves.
 //! Dropping a [`Client`] closes its connection.
@@ -70,7 +76,7 @@ mod peers;
 mod remote;
 
 pub use autostart::{find_core_binary, spawn_core, CORE_ENV};
-pub use client::{Client, ClientConfig};
+pub use client::{Client, ClientConfig, GatewayConnectError};
 pub use error::ClientError;
 pub use gateway::{GatewayConfig, GatewayServer};
 pub use peers::{

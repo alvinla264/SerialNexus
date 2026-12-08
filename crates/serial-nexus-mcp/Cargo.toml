@@ -23,3 +23,4 @@ serde_json = { workspace = true }
 serial-nexus-core = { path = "../serial-nexus-core" }
 tempfile = "3"
 nix = { workspace = true }
+libc.workspace = true

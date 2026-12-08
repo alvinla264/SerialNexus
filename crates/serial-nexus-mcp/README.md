@@ -2,23 +2,47 @@
 
 The AI's SerialNexus client: an [MCP](https://modelcontextprotocol.io) server
 over stdio, launched by an AI host. It speaks newline-delimited JSON-RPC 2.0 on
-stdin/stdout and sends **every** tool call—local or to an explicit remote
-endpoint—through the one supported foreground `serial-nexus-terminal` running
-on this laptop. The terminal hosts a bounded, versioned, per-user Unix-socket
-gateway and owns one upstream core or authenticated remote connection per MCP
-session and endpoint.
+stdin/stdout. A local tool call uses the one supported foreground
+`serial-nexus-terminal` on this laptop when its gateway is listening, and
+otherwise the ordinary per-user core, which it starts through the normal client
+launcher. A call to an explicit remote endpoint always goes through the
+terminal's gateway. The terminal hosts a bounded, versioned, per-user
+Unix-socket gateway and owns one upstream core or authenticated remote
+connection per MCP session and endpoint.
 
 ```
-AI host <-- MCP stdio --> serial-nexus-mcp <-- per-user IPC --> serial-nexus-terminal gateway
-                                                        <-- core socket or verified TLS --> core / paired remote host
+AI host <-- MCP stdio --> serial-nexus-mcp
+                           |-- terminal gateway (preferred) --> core or paired remote host
+                           `-- no gateway listening: core socket --> local core
 ```
 
-The terminal must be running for local **and remote** MCP calls. If it is not,
-MCP calls fail clearly: the MCP process does not start the core and does not
-make network connections itself. Local-only MCP calls work while LAN sharing is
-off; they do not require pairing. Closing the terminal disconnects its local
-and outgoing remote MCP sessions and stops any share it owns. A second
-supported terminal exits clearly. Sharing is never enabled by MCP.
+Local serial work therefore needs no terminal: the first `list_devices` or
+`connect` starts `serial-nexus-core` if it is not running, using the same
+socket, binary discovery and environment overrides the terminal uses, and the
+core's single-startup lock and idle cleanup apply unchanged. `read`, `send` and
+`disconnect` act only on a device the session already connected, so they never
+start a core and never select a route. `initialize`, `ping`, `tools/list` and
+rejected arguments start nothing. A new local connection uses the running
+terminal's gateway when there is one, and a terminal opened later joins the
+core this session already uses without interrupting it.
+Only a dial that proves nothing is listening on the gateway socket uses the
+direct route: a simply missing path component (a runtime directory the terminal
+never created), or a refused connection where the path really is a socket file a
+gateway left behind. A symlink to an existing directory is followed normally. A
+gateway that accepts and then fails (peer verification, handshake, protocol or
+its own upstream), and a permission, non-socket or unresolved-symlink failure,
+fail closed with an actionable message. The
+gateway socket is never deleted or taken over, and a lost connection's device ids, attachments and writes are never
+reused or replayed: `read`, `send` and `disconnect` never select a route, so
+after a lost connection they report that this session has no live connection
+and to call `connect` again; `connect` and `list_devices` select it.
+
+Remote calls require the terminal: MCP never dials a remote host itself, never
+falls back to a local device and never starts a core for them. Local-only MCP
+calls work while LAN sharing is off; they do not require pairing. Closing the
+terminal disconnects the local and outgoing remote MCP sessions it hosts and
+stops any share it owns; a session on a direct local connection keeps working.
+A second supported terminal exits clearly. Sharing is never enabled by MCP.
 
 **Same-user trust:** all programs running as this laptop user are trusted.
 Another same-UID program can impersonate the terminal/client role, access local
@@ -29,10 +53,11 @@ the supported route and lifetime owner, not a security barrier against the
 same user. Remote clients still require valid pairing and are restricted to
 their role and the session allowlist.
 
-`serial-nexus-mcp` never opens a serial port itself and never owns a local core
-connection or remote network connection: the terminal gateway creates a
-separate upstream client per MCP session/endpoint. The core still enforces one
-AI writer per device, baud conflicts, idle expiry, history, and device
+`serial-nexus-mcp` never opens a serial port itself and makes no network
+connection to a remote host: the terminal gateway creates a separate upstream
+client per MCP session/endpoint, and the direct local route is the library's
+ordinary AI client connection to the core. The core still enforces one AI
+writer per device, baud conflicts, idle expiry, history, and device
 open/close.
 
 ## Configure the host
@@ -64,9 +89,10 @@ The terminal and MCP host must use the same gateway socket. Its default is
 `$XDG_RUNTIME_DIR/serial-nexus/gateway.sock` (or the per-user temporary runtime
 path when no runtime directory exists); set `SERIAL_NEXUS_GATEWAY_SOCKET` in
 both environments to override it. The terminal starts the core as needed and
-hosts the gateway for its foreground lifetime. `SERIAL_NEXUS_SOCKET` selects
-the core socket used by the terminal; it does not let MCP bypass the gateway.
-The MCP process has no core binary auto-start path.
+hosts the gateway for its foreground lifetime. `SERIAL_NEXUS_SOCKET` names the
+core socket the direct local route dials (the same one the terminal uses), and
+`SERIAL_NEXUS_CORE` or the packaging default names the core binary it starts;
+neither overrides the gateway, which always wins when it is listening.
 
 ## Tools
 
@@ -80,8 +106,19 @@ The MCP process has no core binary auto-start path.
 
 `device` is the id `connect` returned, or an open device's path (canonicalized
 the way the core does, so a `/dev/serial/by-id/...` alias keeps working). A
-reconnect to the same path replaces the old device id. One MCP session may
-connect to several devices; ids, control and history are per device.
+reconnect to the same path keeps that device's id. One MCP session may connect
+to several devices; ids, control and history are per device.
+
+The returned `device_id` is this session's handle for the attachment. On the
+session's first connection to a core it is the core's own device id, so
+`list_devices` and `connect` name a device the same way. After a lost
+connection it is a session-specific number instead, because a restarted core
+hands out device ids from the beginning again and a number the host saw before
+must never denote a different device. `read`, `send` and `disconnect` accept
+only a handle this session is currently attached with, or a path; an id from a
+lost connection, a disconnected device or another session is refused with
+"call connect first" rather than passed to the core. `list_devices` reports the
+handle for devices this session attached and the core's own id for the rest.
 
 `connect` follows the core's rules:
 
@@ -298,7 +335,21 @@ sessions where the second is read-only, exact writes without an appended
 newline, waited sends returning device lines, partial lines (new and
 pre-existing), timeouts, capped line counts, disconnect releasing control,
 detached-session errors, path aliases, a missing device, an unplugged device,
-and failure without the terminal gateway without auto-starting the core.
+and use of an already-running terminal gateway without starting a duplicate.
+
+`tests/local_autostart.rs` covers the local route with no terminal: hello, ping,
+tool listing and rejected arguments start no core; the first local call starts
+the real core process on the normal socket and serves a PTY device; two
+simultaneous first calls converge on one usable core; a stale gateway socket, a
+missing runtime directory and a symlinked gateway directory are treated as
+absent while a gateway with a missing upstream, a silent handshake, an invalid
+path, a regular file at the gateway path, an unresolved symlink, an unreadable
+directory, an unreachable socket or a failed core launch fails closed without
+starting a core, and rejected arguments start nothing;
+and a killed core leaves no stale device id, silently reopened device or
+replayed write, while an explicit new connection works. A restarted core that
+reuses an old device number cannot be reached with the old handle, and an old
+handle never reads, writes or disconnects a different device.
 
 `tests/remote_mcp.rs` covers the remote path: local calls unchanged with no
 pairing file, a real loopback sharing session reached through the terminal

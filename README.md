@@ -31,9 +31,9 @@ GitHub release exists yet. See the
 
 You'll need access to your serial device. See [Linux serial permissions](docs/getting-started.md#linux-serial-permissions)
 if opening it fails with a permission error. The foreground terminal starts the
-core automatically; no separate service is needed. Start it before any MCP
-client: every MCP call, local or to a paired remote host, goes through the
-terminal's gateway.
+core automatically; no separate service is needed. An AI host can also work
+without the terminal: a local call then starts the same ordinary per-user core
+itself. A paired remote host always needs the terminal's gateway.
 
 ### Nix
 
@@ -61,9 +61,13 @@ installation options.
 
 ### Connect an AI host
 
-Keep `serial-nexus-terminal` running, then configure an MCP-compatible host on
-the same laptop to start the MCP server. MCP routes through the terminal-owned
-gateway and does not start the core itself. For example, with Nix:
+Configure an MCP-compatible host on the same laptop to start the MCP server.
+Local serial work needs no running terminal: the first local `list_devices` or
+`connect` starts the ordinary per-user core through the normal client launcher.
+`read`, `send` and `disconnect` only act on a device the session already
+connected, so they never start a core. A new local connection uses the running
+terminal's gateway when there is one, and a paired remote host always requires
+it. For example, with Nix:
 
 ```json
 {
@@ -85,8 +89,10 @@ configuration details.
 
 - **serial-nexus-core** owns devices and enforces one AI writer per device, while
   allowing multiple readers and human writes.
-- **serial-nexus-mcp** exposes devices to an AI host through MCP tool calls,
-  using the foreground terminal's gateway for every local and remote call.
+- **serial-nexus-mcp** exposes devices to an AI host through MCP tool calls. It
+  uses the foreground terminal's gateway when that is listening, and otherwise
+  reaches the ordinary local core directly; remote calls always go through the
+  gateway.
 - **serial-nexus-terminal** provides the human terminal: a device sidebar
   beside the live stream of the device you are watching. It also hosts the
   gateway and owns LAN sharing. Sharing is opt-in, off by default, and connects
