@@ -91,6 +91,35 @@ impl Runtime {
     }
 }
 
+/// Wait until the MCP session has noticed that its core connection is gone.
+///
+/// The kernel closes the dead peer's socket during teardown and the session's
+/// reader learns about it asynchronously, so the first call after a kill can
+/// itself fail with that transport error ("connection reset", "broken pipe")
+/// instead of the routing error. That failure is correct: nothing is retried.
+/// An attachment call never selects a route, so polling one both waits for the
+/// session to know and proves that waiting starts nothing.
+fn wait_for_lost_connection(session: &mut McpSession, handle: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = session.call_tool("read", json!({"device": handle, "lines": 1}));
+        assert!(
+            reply.is_error,
+            "a read on a lost connection succeeded: {}",
+            reply.text
+        );
+        if reply.text.contains("no live connection") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session never noticed the lost connection: {}",
+            reply.text
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Poll `read` until the history contains `needle`.
 fn read_until(session: &mut McpSession, device_id: u64, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -258,6 +287,117 @@ fn a_failed_direct_launch_is_actionable_and_starts_nothing() {
         listed.text
     );
     assert!(core_pids(&runtime.socket).is_empty());
+}
+
+#[test]
+fn a_core_socket_pointed_at_the_gateway_socket_fails_closed() {
+    let runtime = Runtime::new();
+    // Both overrides name one path holding a stale gateway socket. Starting the
+    // core there would make the core unlink and replace that socket, so the
+    // direct route must refuse instead.
+    let shared = runtime.directory.path().join("shared.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&shared).expect("bind a stale shared socket");
+    drop(listener);
+    assert!(shared.exists(), "the stale shared socket exists");
+    use std::os::unix::fs::MetadataExt;
+    let inode_before = std::fs::metadata(&shared).expect("shared socket").ino();
+    let shared_text = Runtime::text(&shared);
+
+    let mut session = runtime.session_with(&[
+        ("SERIAL_NEXUS_SOCKET", shared_text.as_str()),
+        ("SERIAL_NEXUS_GATEWAY_SOCKET", shared_text.as_str()),
+    ]);
+    let listed = session.call_tool("list_devices", json!({}));
+    assert!(
+        listed.is_error,
+        "a core socket on the gateway path must fail closed: {}",
+        listed.text
+    );
+    assert!(listed.text.contains("gateway"), "{}", listed.text);
+    assert!(
+        listed.text.contains("SERIAL_NEXUS_SOCKET"),
+        "{}",
+        listed.text
+    );
+    assert!(
+        listed.text.contains("same path"),
+        "the guard, not an incidental error, must refuse: {}",
+        listed.text
+    );
+    assert!(
+        core_pids(&shared).is_empty(),
+        "MCP must not start a core on the gateway socket"
+    );
+    // The core unlinks and rebinds its socket path, so the stale socket must
+    // still be exactly where it was.
+    assert_eq!(
+        std::fs::metadata(&shared).expect("shared socket").ino(),
+        inode_before,
+        "the gateway socket was replaced"
+    );
+
+    // A final-component symlink to the core socket names that socket too, so
+    // starting the core through it is refused.
+    let core_target = runtime.directory.path().join("linked-core.sock");
+    let target_listener =
+        std::os::unix::net::UnixListener::bind(&core_target).expect("bind a stale core socket");
+    drop(target_listener);
+    let inode_before = std::fs::metadata(&core_target)
+        .expect("core target socket")
+        .ino();
+    let gateway_link = runtime.directory.path().join("gateway-link.sock");
+    std::os::unix::fs::symlink(&core_target, &gateway_link).expect("gateway symlink");
+    let core_text = Runtime::text(&core_target);
+    let link_text = Runtime::text(&gateway_link);
+    let mut session = runtime.session_with(&[
+        ("SERIAL_NEXUS_SOCKET", core_text.as_str()),
+        ("SERIAL_NEXUS_GATEWAY_SOCKET", link_text.as_str()),
+    ]);
+    let listed = session.call_tool("list_devices", json!({}));
+    assert!(
+        listed.is_error,
+        "a gateway symlink to the core socket must fail closed: {}",
+        listed.text
+    );
+    assert!(listed.text.contains("gateway"), "{}", listed.text);
+    assert!(listed.text.contains("same path"), "{}", listed.text);
+    assert!(
+        core_pids(&core_target).is_empty(),
+        "MCP must not start a core through a gateway symlink"
+    );
+    assert_eq!(
+        std::fs::metadata(&core_target)
+            .expect("core target socket")
+            .ino(),
+        inode_before,
+        "the socket behind the gateway symlink was replaced"
+    );
+
+    // A path alias for the same location is refused too.
+    let alias = Runtime::text(
+        &runtime
+            .directory
+            .path()
+            .join("missing")
+            .join("..")
+            .join("shared.sock"),
+    );
+    let mut session = runtime.session_with(&[
+        ("SERIAL_NEXUS_SOCKET", alias.as_str()),
+        ("SERIAL_NEXUS_GATEWAY_SOCKET", shared_text.as_str()),
+    ]);
+    let listed = session.call_tool("list_devices", json!({}));
+    assert!(
+        listed.is_error,
+        "an aliased gateway path must fail closed: {}",
+        listed.text
+    );
+    assert!(listed.text.contains("same path"), "{}", listed.text);
+    assert!(
+        core_pids(&shared).is_empty(),
+        "MCP must not start a core on an aliased gateway path"
+    );
 }
 
 #[test]
@@ -677,6 +817,14 @@ fn an_old_handle_never_reaches_a_different_device_after_a_restart() {
     wait_until(Duration::from_secs(5), || {
         core_pids(&runtime.socket).is_empty()
     });
+    // The session learns about the dead peer asynchronously; an attachment call
+    // meanwhile fails with that transport error and never selects a route. The
+    // stale handle must not reopen anything either.
+    wait_for_lost_connection(&mut session, old_handle);
+    assert!(
+        core_pids(&runtime.socket).is_empty(),
+        "waiting for the loss must not start a core"
+    );
 
     let mut second = SimulatedDevice::new();
     let connected = session.call_tool(
@@ -800,6 +948,9 @@ fn a_lost_connection_leaves_no_stale_device_id_and_replays_nothing() {
     wait_until(Duration::from_secs(5), || {
         core_pids(&runtime.socket).is_empty()
     });
+    // The session learns about the dead peer asynchronously; wait until it has,
+    // so these assertions are about routing rather than that race.
+    wait_for_lost_connection(&mut session, device_id);
 
     // The old id is not an attachment id of whatever connection comes next.
     let stale = session.call_tool("read", json!({"device": device_id, "lines": 5}));

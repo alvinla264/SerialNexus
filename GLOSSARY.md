@@ -131,7 +131,11 @@ these words in their tool names and user-facing text.
   its upstream, and any other dial error such as permissions, a non-socket file
   or a symlink that does not resolve, never uses it. A lost connection's device ids are not reused on a new one:
   `read`, `send` and `disconnect` never select a route, while `connect` and
-  `list_devices` do.
+  `list_devices` do. A call already in flight when the core dies fails with a
+  lost-connection message and is never retried; an explicit `connect` or
+  `list_devices` reconnects. The
+  direct route is refused when the configured core socket is the gateway socket
+  (or an alias), so the core never takes over a gateway socket.
 - **Same-user trust**: every program running as the laptop user may impersonate
   the terminal or client role, access local serial through the core, and start
   or change LAN sharing. The private Unix sockets exclude different OS users;

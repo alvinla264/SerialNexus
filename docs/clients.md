@@ -84,7 +84,11 @@ gateway socket is never deleted or taken over. A lost connection's device ids
 are not reused: `read`, `send` and `disconnect` never select a route, so they
 report that this session has no live connection and to call `connect` again, and
 nothing is retried or replayed. `connect` and `list_devices` are the calls that
-select a route. The `device_id` an MCP `connect` returns is a session handle: on
+select a route. A core that dies while a connection is in use makes the call in
+flight fail with a lost-connection message that says nothing was retried and to
+connect again; an explicit `connect` or `list_devices` reconnects. If `SERIAL_NEXUS_SOCKET` names the
+gateway socket path (or an alias of it), the direct route is refused with a
+configuration error rather than letting the core take over that socket. The `device_id` an MCP `connect` returns is a session handle: on
 the first connection it is the core's device id, and after a reconnection it is
 a session-specific number, so a number from a lost connection can never denote
 another device; a number this session did not issue is refused rather than

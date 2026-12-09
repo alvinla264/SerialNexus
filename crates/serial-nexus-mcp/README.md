@@ -24,7 +24,13 @@ core's single-startup lock and idle cleanup apply unchanged. `read`, `send` and
 start a core and never select a route. `initialize`, `ping`, `tools/list` and
 rejected arguments start nothing. A new local connection uses the running
 terminal's gateway when there is one, and a terminal opened later joins the
-core this session already uses without interrupting it.
+core this session already uses without interrupting it. If the core dies while
+a connection is in use, that call fails with "the connection to the local core
+was lost ... nothing was retried, so call connect again (or list_devices) to
+reconnect"; an explicit `connect` or `list_devices` reconnects. If `SERIAL_NEXUS_SOCKET` names the
+gateway socket path itself (or an alias of it), the direct route is refused with
+a configuration error: MCP never lets the core unlink or replace a gateway
+socket.
 Only a dial that proves nothing is listening on the gateway socket uses the
 direct route: a simply missing path component (a runtime directory the terminal
 never created), or a refused connection where the path really is a socket file a

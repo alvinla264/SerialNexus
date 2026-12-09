@@ -383,6 +383,16 @@ impl Session {
         ) {
             Ok(client) => client,
             Err(GatewayConnectError::NotListening { .. }) => {
+                let core_socket = paths::default_socket_path();
+                // Starting a core on the gateway socket would make the core
+                // unlink and replace that socket. Never take over a gateway
+                // socket, even when the two overrides point at one location.
+                if same_socket_location(&gateway, &core_socket) {
+                    return Err(Failure::Tool(format!(
+                        "the gateway socket and the local core socket are the same path ({}), so starting the core would take over the gateway socket; set SERIAL_NEXUS_SOCKET to the core's own socket (normally core.sock), or start serial-nexus-terminal and use its gateway",
+                        gateway.display()
+                    )));
+                }
                 Client::connect(ClientConfig::new(ClientInfo::ai(CLIENT_NAME)))
                     .map_err(|error| Failure::Tool(describe_local_core_error(&gateway, &error)))?
             }
@@ -1241,6 +1251,58 @@ fn resolve_pairing_path_from(
     }
 }
 
+/// Whether two configured socket paths name the same location.
+///
+/// The socket file itself need not exist, so each path is compared by its
+/// resolved parent directory plus its file name. That catches `.`/`..` aliases
+/// and a symlinked directory as well as the identical string.
+fn same_socket_location(left: &Path, right: &Path) -> bool {
+    socket_identity(left) == socket_identity(right)
+}
+
+fn socket_identity(path: &Path) -> PathBuf {
+    // A path that resolves names its target: a symlink at the final component
+    // names the socket it points at, not its own link name.
+    if let Ok(target) = std::fs::canonicalize(path) {
+        return target;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let (parent, name) = match absolute.file_name() {
+        Some(name) => (
+            absolute.parent().unwrap_or(Path::new("/")).to_path_buf(),
+            Some(name.to_owned()),
+        ),
+        None => (absolute.clone(), None),
+    };
+    let parent = std::fs::canonicalize(&parent).unwrap_or_else(|_| normalize_lexically(&parent));
+    match name {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
+/// Resolve `.` and `..` without touching the filesystem, for a parent
+/// directory that does not exist yet.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
 /// A local call that found no terminal gateway: the direct core route failed.
 /// Say what was tried and what to do, without any pairing value or device data.
 fn describe_local_core_error(gateway: &Path, error: &ClientError) -> String {
@@ -1274,6 +1336,19 @@ fn describe_local_core_error(gateway: &Path, error: &ClientError) -> String {
     }
 }
 
+/// Whether an I/O error means the peer connection is gone, rather than a
+/// problem with one request.
+fn is_connection_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Turn a core error into a message an AI host (and its human) can act on.
 fn describe_error(error: &ClientError, device: Option<&str>) -> String {
     if let ClientError::Server(body) = error {
@@ -1285,8 +1360,14 @@ fn describe_error(error: &ClientError, device: Option<&str>) -> String {
                 .to_string()
         }
         ClientError::CoreStart(reason) => format!("serial-nexus-core could not be started: {reason}"),
+        // A lost connection is reported the same way whether it went through
+        // the terminal gateway or ran directly to the core: nothing is retried,
+        // and the next call reconnects.
         ClientError::Disconnected(reason) => format!(
-            "the terminal gateway connection was lost ({reason}); confirm serial-nexus-terminal is running and retry"
+            "the connection to the local core was lost ({reason}); nothing was retried, so call connect again (or list_devices) to reconnect"
+        ),
+        ClientError::Io(error) if is_connection_gone(error) => format!(
+            "the connection to the local core was lost ({error}); nothing was retried, so call connect again (or list_devices) to reconnect"
         ),
         ClientError::WriteUncertain(reason) => format!(
             "serial write outcome uncertain ({reason}); the bytes may have reached the device and were not sent again"
@@ -1562,6 +1643,69 @@ mod tests {
         );
         assert_eq!(path, "/dev/ttyUSB0");
         assert!(connect_target(&json!({ "ip": "127.0.0.1", "port": 7443 })).is_err());
+    }
+
+    #[test]
+    fn socket_identity_catches_aliases_and_symlinked_directories() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).expect("real directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("directory symlink");
+        let socket = real.join("gateway.sock");
+
+        assert!(same_socket_location(&socket, &socket.clone()));
+        assert!(same_socket_location(&socket, &link.join("gateway.sock")));
+        assert!(same_socket_location(
+            &socket,
+            &real.join(".").join("gateway.sock")
+        ));
+        assert!(same_socket_location(
+            &real.join("missing").join("..").join("gateway.sock"),
+            &socket
+        ));
+        assert!(!same_socket_location(&socket, &real.join("core.sock")));
+        assert!(!same_socket_location(&socket, directory.path()));
+
+        // A symlink at the final component names the file it points at.
+        let target = real.join("target.sock");
+        std::fs::write(&target, b"").expect("target file");
+        let final_link = real.join("gateway-link.sock");
+        std::os::unix::fs::symlink(&target, &final_link).expect("final component symlink");
+        assert!(same_socket_location(&final_link, &target));
+    }
+
+    #[test]
+    fn a_lost_local_connection_says_to_connect_again_and_names_no_route() {
+        // The same wording for a gateway-backed or a direct connection: a
+        // direct session must not be told to check the terminal, and the next
+        // call reconnects.
+        for error in [
+            ClientError::Disconnected("read error: Connection reset by peer".into()),
+            ClientError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ClientError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let message = describe_error(&error, None);
+            assert!(
+                message.contains("connection to the local core was lost"),
+                "{message}"
+            );
+            assert!(message.contains("nothing was retried"), "{message}");
+            assert!(message.contains("connect again"), "{message}");
+            assert!(!message.contains("terminal gateway"), "{message}");
+        }
+
+        // An ordinary I/O problem is still reported as a core error.
+        let other = describe_error(
+            &ClientError::Io(std::io::Error::from(std::io::ErrorKind::Other)),
+            None,
+        );
+        assert!(other.starts_with("serial-nexus-core error"), "{other}");
+
+        // A write whose answer was lost keeps its uncertainty, so it is never
+        // presented as safe to retry.
+        let uncertain = describe_error(&ClientError::WriteUncertain("lost".into()), None);
+        assert!(uncertain.contains("not sent again"), "{uncertain}");
     }
 
     #[test]
