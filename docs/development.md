@@ -177,6 +177,12 @@ Further terminal coverage uses real core/client seams and dedicated PTY flows:
   terminal reader's drain invariant: a paste larger than crossterm's 1024-byte
   buffer followed by Esc must both be processed with no extra wakeup; the
   terminal uses crossterm's `use-dev-tty` (level-triggered) reader for this.
+- `pty_mcp_local_autostart.rs`: a real MCP process starting the ordinary local
+  core with no terminal, then the real terminal opening in the same isolated
+  runtime: it joins that one core, shows the AI session's open device, and the
+  AI attachment continues untouched; a fresh MCP session is served by the
+  gateway, and after the terminal exits that gateway-backed session fails closed
+  while the headless one keeps its core connection.
 - `pty_remote_mcp.rs`: the real MCP binary reaching a remote host through the
   real terminal's gateway, beside two more human clients on the same device:
   discovery and first-open baud on a checked but unopened port, whole
@@ -194,11 +200,21 @@ Further terminal coverage uses real core/client seams and dedicated PTY flows:
 handshake and tool listing, protocol errors, default and joined baud, rejected
 conflicts, two independent sessions with read-only takeover, exact writes,
 waited sends, partial lines, timeouts, disconnect releasing control, detached
-and missing devices and an unplugged device. Separate tests require the local
-terminal gateway and prove MCP never auto-starts the core. Remote MCP tests cover
-private pairing-file permissions/redaction, per-endpoint sessions and device
-identity, explicit remote pairing and transport, and isolation between local
-and remote endpoints.
+and missing devices and an unplugged device. `local_autostart.rs` runs the real
+MCP binary against the real core binary as separate processes on an isolated
+runtime: hello, ping, tool listing and rejected arguments start nothing; the
+first local call starts the ordinary core and serves a PTY device; two
+simultaneous first calls converge on one core; a stale gateway socket, a missing
+runtime directory and a symlinked gateway directory are treated as absent, while
+a gateway with a missing upstream, a handshake that never answers, an invalid
+path, an unresolved symlink, an unreadable directory or an unreachable socket
+fails closed without starting a core; a killed core leaves no stale device id,
+silently reopened device or
+replayed write; and a restarted core that reuses a device number cannot be
+reached through the old handle. Remote MCP tests cover private pairing-file
+permissions/redaction, per-endpoint sessions and device identity, explicit
+remote pairing and transport, isolation between local and remote endpoints, and
+that a remote call with no gateway fails without starting a core or dialling.
 
 Not proven by these automated tests: real hardware and drivers, PTY behaviour
 that differs from USB serial adapters, platforms other than Linux, terminals

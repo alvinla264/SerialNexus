@@ -4,10 +4,10 @@ Terms used by SerialNexus. The client tasks (MCP server, terminal) should use
 these words in their tool names and user-facing text.
 
 - **Core** (`serial-nexus-core`): the one process per local user that owns
-  serial devices and serves clients over a Unix socket. In the supported
-  workflow, the foreground terminal starts it for local access; MCP requires
-  that terminal's gateway and does not start the core itself. The core exits
-  after a grace period with no clients.
+  serial devices and serves clients over a Unix socket. The foreground terminal
+  starts it for human access; a local MCP call with no terminal running starts
+  the same core through the normal client launcher. There is never a special
+  second core. The core exits after a grace period with no clients.
 - **Client**: anything connected to the core. An **AI client** is an MCP
   server using AI role; a **human client** uses human role. Local role labels are
   claims from programs running as the laptop user, not proof of which program
@@ -47,6 +47,14 @@ these words in their tool names and user-facing text.
 - **Tool call**: one MCP request from the host to `serial-nexus-mcp`
   (`list_devices`, `connect`, `disconnect`, `read`, `send`). It returns one
   bounded result; there is no continuous stream.
+- **Device handle** (MCP): the `device_id` a `connect` tool call returns, used
+  by later `read`, `send` and `disconnect` calls, or a device path. It is the
+  core's own device id on the MCP session's first connection and a
+  session-specific number after a reconnection, so a handle from a lost
+  connection never denotes a different device; `read`, `send` and `disconnect`
+  refuse a number this session did not issue on its current connection.
+  `list_devices` reports the handle for devices the session attached and the
+  core's own id for the rest.
 - **Settings**: the human terminal's own preferences, stored per user in
   `terminal.json` (`local_echo`, `scrollback`, `share_address` and `share_port`).
   Echo defaults off and scrollback on; sharing defaults to loopback at port
@@ -102,13 +110,32 @@ these words in their tool names and user-facing text.
   authenticate the executable. Other OS users and unpaired remote clients are
   not trusted by this rule.
 - **Terminal gateway**: the one supported foreground terminal process per
-  laptop that hosts the local MCP IPC socket. Every MCP call—local or to an
-  explicitly paired remote endpoint—uses a separate gateway connection and
-  upstream client for that MCP session. Local MCP needs the terminal but not
-  LAN sharing. A second supported terminal exits clearly. Gateway exit closes
-  its local and outgoing remote MCP sessions; terminal exit also ends any share
-  it owns. This is a supported routing/lifetime rule, not a security barrier
-  against same-user programs.
+  laptop that hosts the local MCP IPC socket. Every remote MCP call, and every
+  new local connection while the terminal is running, uses a separate gateway
+  connection and upstream client for that MCP session; an established local
+  session is never rerouted. Local MCP needs neither the terminal nor LAN
+  sharing. A second supported terminal exits clearly.
+  Gateway exit closes its gateway-backed local and outgoing remote MCP sessions;
+  terminal exit also ends any share it owns, while a session on a **direct local
+  route** keeps its own connection. This is a supported routing/lifetime rule,
+  not a security barrier against same-user programs.
+- **Direct local route**: the MCP server's own connection to the ordinary
+  per-user core, used only when dialling the gateway socket proves nothing is
+  listening there: a missing path component (a runtime directory the terminal
+  never created), or `ConnectionRefused` where the path is a socket file a
+  gateway left behind. A symlink to an existing directory is followed normally.
+  It is an AI client on the normal core socket, using the same binary discovery
+  and environment overrides as the terminal, and the core's single-startup
+  lock, AI control and idle cleanup still apply. A gateway that accepted the
+  connection and then failed peer verification, the handshake, the protocol or
+  its upstream, and any other dial error such as permissions, a non-socket file
+  or a symlink that does not resolve, never uses it. A lost connection's device ids are not reused on a new one:
+  `read`, `send` and `disconnect` never select a route, while `connect` and
+  `list_devices` do. A call already in flight when the core dies fails with a
+  lost-connection message and is never retried; an explicit `connect` or
+  `list_devices` reconnects. The
+  direct route is refused when the configured core socket is the gateway socket
+  (or an alias), so the core never takes over a gateway socket.
 - **Same-user trust**: every program running as the laptop user may impersonate
   the terminal or client role, access local serial through the core, and start
   or change LAN sharing. The private Unix sockets exclude different OS users;

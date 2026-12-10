@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +29,165 @@ const DEFAULT_LIMITS: Limits = Limits {
     control_idle_ms: 300_000,
     history_max_lines: 2000,
 };
+
+/// Why a caller could not use the running terminal gateway.
+///
+/// The split is deliberate. Only [`Self::NotListening`] proves that no gateway
+/// is present, so only that case may use another local route (MCP's direct
+/// core connection). A dial that failed for another reason, or a connection
+/// that was accepted and then failed peer verification, the handshake, the
+/// protocol or its upstream, is [`Self::Failed`] and must not be retried
+/// elsewhere.
+#[derive(Debug, thiserror::Error)]
+pub enum GatewayConnectError {
+    /// Nothing is listening on the gateway socket: the path holds no socket
+    /// or holds a stale one that no process accepts connections on. The
+    /// socket file is left alone.
+    #[error("no terminal gateway is listening at {}: {error}", socket.display())]
+    NotListening {
+        socket: PathBuf,
+        error: std::io::Error,
+    },
+    /// The gateway socket could not be reached for a reason that does not
+    /// prove absence (permissions, a non-socket path), or it accepted the
+    /// connection and the connection could not be used.
+    #[error("the terminal gateway could not be used: {0}")]
+    Failed(#[from] ClientError),
+}
+
+impl GatewayConnectError {
+    fn dial_failed(socket: PathBuf, error: std::io::Error) -> Self {
+        match error.kind() {
+            // No socket file at the path. That proves absence only when a
+            // component is simply missing; a symlink component that does not
+            // resolve is an invalid configuration, not a missing gateway.
+            std::io::ErrorKind::NotFound => match absence(&socket) {
+                Ok(Absence::Missing) => Self::NotListening { socket, error },
+                Ok(Absence::BrokenSymlink(component)) => {
+                    Self::Failed(ClientError::Io(broken_gateway_symlink(&socket, &component)))
+                }
+                Ok(Absence::Exists) => {
+                    Self::Failed(ClientError::Io(socket_exists_without_gateway(&socket)))
+                }
+                Err(probe) => Self::Failed(ClientError::Io(probe)),
+            },
+            // A refused connection means nothing accepts on the path. That is
+            // absence only when the path really is a socket file a gateway
+            // left behind; anything else at that path is an invalid
+            // configuration, not a missing gateway.
+            std::io::ErrorKind::ConnectionRefused => match std::fs::metadata(&socket) {
+                Ok(metadata) if metadata.file_type().is_socket() => {
+                    Self::NotListening { socket, error }
+                }
+                Ok(_) => Self::Failed(ClientError::Io(invalid_gateway_path(&socket))),
+                Err(probe) if probe.kind() == std::io::ErrorKind::NotFound => {
+                    // It may have vanished between the dial and this check
+                    // (nothing accepts there), or a symlink component may not
+                    // resolve. A metadata error establishes neither.
+                    match absence(&socket) {
+                        Ok(Absence::BrokenSymlink(component)) => Self::Failed(ClientError::Io(
+                            broken_gateway_symlink(&socket, &component),
+                        )),
+                        Ok(Absence::Missing | Absence::Exists) => {
+                            Self::NotListening { socket, error }
+                        }
+                        Err(probe) => Self::Failed(ClientError::Io(probe)),
+                    }
+                }
+                Err(probe) => Self::Failed(ClientError::Io(probe)),
+            },
+            // A permission, invalid-path or other dial failure does not
+            // establish that the gateway is absent.
+            _ => Self::Failed(ClientError::Io(error)),
+        }
+    }
+
+    /// The error a caller that does not distinguish absence should report.
+    pub fn into_client_error(self) -> ClientError {
+        match self {
+            Self::NotListening { error, .. } => ClientError::Io(error),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// What a gateway path that does not hold a reachable socket looks like.
+///
+/// Only [`Absence::Missing`] proves that no gateway is configured there: an
+/// ordinary missing directory (a runtime directory the terminal never
+/// created) is absent, and a symlink to an existing directory is followed
+/// normally. A symlink that does not resolve is an invalid configuration, and
+/// a metadata or permission error does not establish absence either.
+#[derive(Debug, PartialEq, Eq)]
+enum Absence {
+    /// A component is missing, so nothing at or beyond it exists.
+    Missing,
+    /// An existing component is a symlink that does not resolve.
+    BrokenSymlink(PathBuf),
+    /// Everything exists after all (a race with the dial).
+    Exists,
+}
+
+/// Walk `path` from the root without following symlinks, so a dangling one is
+/// found wherever it is. The first missing component proves absence; a symlink
+/// whose target is missing, or a metadata error, does not.
+fn absence(path: &Path) -> std::io::Result<Absence> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Absence::Missing)
+            }
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() {
+            match std::fs::metadata(&current) {
+                // A symlink to an existing directory or file: follow it, as
+                // the dial does.
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Absence::BrokenSymlink(current))
+                }
+                // A loop or a permission error does not prove absence.
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(Absence::Exists)
+}
+
+fn invalid_gateway_path(socket: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} exists but is not a socket (it may be a dangling symlink or another file); check SERIAL_NEXUS_GATEWAY_SOCKET",
+            socket.display()
+        ),
+    )
+}
+
+fn broken_gateway_symlink(socket: &Path, component: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "the gateway path {} cannot be used: {} is a symlink that does not resolve; check SERIAL_NEXUS_GATEWAY_SOCKET",
+            socket.display(),
+            component.display()
+        ),
+    )
+}
+
+fn socket_exists_without_gateway(socket: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} exists but no gateway accepted the connection; check SERIAL_NEXUS_GATEWAY_SOCKET",
+            socket.display()
+        ),
+    )
+}
 
 fn ensure_local_peer_uid(actual: u32, expected: u32) -> Result<(), ClientError> {
     if actual == expected {
@@ -141,8 +301,51 @@ impl Client {
         pairing_file: Option<PathBuf>,
         client: ClientInfo,
     ) -> Result<Self, ClientError> {
+        Self::try_connect_to_gateway_with_pairing(socket, target, pairing_file, client)
+            .map_err(GatewayConnectError::into_client_error)
+    }
+
+    /// Like [`Self::connect_to_gateway`], but says whether the gateway was
+    /// absent or refused the connection.
+    ///
+    /// Only [`GatewayConnectError::NotListening`] proves no gateway is
+    /// present; a caller with another local route may use it then and only
+    /// then. Every other failure (permissions, an invalid path, peer
+    /// verification, the handshake, the protocol, or the gateway's own
+    /// upstream) must fail closed instead.
+    pub fn try_connect_to_gateway(
+        socket: impl Into<PathBuf>,
+        target: GatewayTarget,
+        client: ClientInfo,
+    ) -> Result<Self, GatewayConnectError> {
+        Self::try_connect_to_gateway_with_pairing(socket, target, None, client)
+    }
+
+    /// [`Self::try_connect_to_gateway`] with an optional pairing-file path.
+    pub fn try_connect_to_gateway_with_pairing(
+        socket: impl Into<PathBuf>,
+        target: GatewayTarget,
+        pairing_file: Option<PathBuf>,
+        client: ClientInfo,
+    ) -> Result<Self, GatewayConnectError> {
         let socket = socket.into();
-        let mut stream = UnixStream::connect(&socket)?;
+        let stream = match UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(error) => return Err(GatewayConnectError::dial_failed(socket, error)),
+        };
+        Self::gateway_session(stream, socket, target, pairing_file, client)
+            .map_err(GatewayConnectError::Failed)
+    }
+
+    /// The gateway conversation after a successful dial: peer verification,
+    /// the gateway preface and handshake, and the first hello.
+    fn gateway_session(
+        mut stream: UnixStream,
+        socket: PathBuf,
+        target: GatewayTarget,
+        pairing_file: Option<PathBuf>,
+        client: ClientInfo,
+    ) -> Result<Self, ClientError> {
         let peer =
             nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
                 .map_err(|error| ClientError::LocalPeerVerification(error.to_string()))?;
@@ -816,5 +1019,153 @@ mod local_socket_peer_tests {
             })
         ));
         assert!(ensure_local_peer_uid(1000, 1000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod gateway_absence_tests {
+    use super::{absence, ClientError, GatewayConnectError};
+    use std::path::PathBuf;
+
+    fn dial(path: PathBuf, kind: std::io::ErrorKind) -> GatewayConnectError {
+        GatewayConnectError::dial_failed(path, std::io::Error::from(kind))
+    }
+
+    #[test]
+    fn only_a_missing_or_stale_socket_proves_no_gateway_is_listening() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+
+        // No socket file at all.
+        let missing = directory.path().join("gateway.sock");
+        assert!(matches!(
+            dial(missing, std::io::ErrorKind::NotFound),
+            GatewayConnectError::NotListening { .. }
+        ));
+
+        // A missing directory is the ordinary "the terminal never created its
+        // runtime directory" case: absent.
+        let never_created = directory
+            .path()
+            .join("runtime")
+            .join("serial-nexus")
+            .join("gateway.sock");
+        assert!(matches!(
+            dial(never_created, std::io::ErrorKind::NotFound),
+            GatewayConnectError::NotListening { .. }
+        ));
+
+        // A symlink to an existing directory is followed normally, so a socket
+        // missing inside it is still absent.
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).expect("real directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("directory symlink");
+        assert!(matches!(
+            dial(link.join("gateway.sock"), std::io::ErrorKind::NotFound),
+            GatewayConnectError::NotListening { .. }
+        ));
+
+        // A symlink that does not resolve is an invalid configuration wherever
+        // it is in the path, not proof that no gateway is configured.
+        let dangling_dir = directory.path().join("dangling-dir");
+        std::os::unix::fs::symlink(directory.path().join("nowhere"), &dangling_dir)
+            .expect("dangling directory symlink");
+        let through_dangling = dangling_dir.join("gateway.sock");
+        match dial(through_dangling.clone(), std::io::ErrorKind::NotFound) {
+            GatewayConnectError::Failed(ClientError::Io(error)) => {
+                let text = error.to_string();
+                assert!(text.contains("does not resolve"), "{text}");
+                assert!(text.contains("dangling-dir"), "names the component: {text}");
+            }
+            other => panic!("a dangling intermediate symlink must fail closed: {other:?}"),
+        }
+        assert!(matches!(
+            dial(through_dangling, std::io::ErrorKind::ConnectionRefused),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+
+        // A symlink loop does not prove absence either.
+        let looped = directory.path().join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).expect("symlink loop");
+        assert!(matches!(
+            dial(looped.join("gateway.sock"), std::io::ErrorKind::NotFound),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+
+        // A gateway that exited leaves a socket file nobody accepts on.
+        let stale = directory.path().join("stale.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&stale).expect("bind stale socket");
+        drop(listener);
+        assert!(matches!(
+            dial(stale, std::io::ErrorKind::ConnectionRefused),
+            GatewayConnectError::NotListening { .. }
+        ));
+
+        // A regular file where the socket should be is a wrong configuration,
+        // never proof that the gateway is absent.
+        let wrong = directory.path().join("not-a-socket");
+        std::fs::write(&wrong, b"").expect("write a regular file");
+        assert!(matches!(
+            dial(wrong, std::io::ErrorKind::ConnectionRefused),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+
+        // A dangling symlink at the final component is an invalid
+        // configuration, not a missing gateway: the dial reports NotFound, but
+        // something is configured there.
+        let dangling = directory.path().join("dangling.sock");
+        std::os::unix::fs::symlink(directory.path().join("gone.sock"), &dangling)
+            .expect("dangling symlink");
+        assert!(matches!(
+            dial(dangling.clone(), std::io::ErrorKind::NotFound),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+        assert!(matches!(
+            dial(dangling, std::io::ErrorKind::ConnectionRefused),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+
+        // Permission and other dial failures never mean absence either.
+        assert!(matches!(
+            dial(
+                directory.path().join("unreachable.sock"),
+                std::io::ErrorKind::PermissionDenied
+            ),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+        assert!(matches!(
+            dial(
+                PathBuf::from("/nonexistent-parent/gateway.sock"),
+                std::io::ErrorKind::NotADirectory
+            ),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn a_metadata_error_is_reported_instead_of_proving_absence() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            // Root can traverse a 000 directory, so there is no metadata error
+            // to observe.
+            return;
+        }
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let private = directory.path().join("private");
+        std::fs::create_dir(&private).expect("private directory");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000))
+            .expect("make the directory unreadable");
+        let socket = private.join("gateway.sock");
+
+        let error = absence(&socket).expect_err("metadata must not be read");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // And the dial failure is reported, never treated as an absent gateway.
+        assert!(matches!(
+            dial(socket, error.kind()),
+            GatewayConnectError::Failed(ClientError::Io(_))
+        ));
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+            .expect("restore for cleanup");
     }
 }

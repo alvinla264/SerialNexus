@@ -80,6 +80,23 @@ impl SimulatedDevice {
     pub fn read_for(&mut self, window: Duration) -> Vec<u8> {
         read_for(&mut self.master, window)
     }
+
+    /// Clear the PTY's exclusive-open flag.
+    ///
+    /// A serial port opened by the core is exclusive (`TIOCEXCL`), and a PTY
+    /// keeps that flag after the process holding it dies because this fixture
+    /// still holds the slave open. A real serial device has no such flag, so a
+    /// test that kills the core and reopens the same path clears it first.
+    pub fn clear_exclusive(&self) {
+        // SAFETY: the ioctl only changes this PTY's flags through a live fd.
+        let result = unsafe { libc::ioctl(self._slave.as_raw_fd(), libc::TIOCNXCL) };
+        assert_eq!(
+            result,
+            0,
+            "clear PTY exclusive mode: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 fn read_exactly(master: &mut File, count: usize, timeout: Duration) -> Vec<u8> {
@@ -175,6 +192,62 @@ pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     panic!("condition not met within {timeout:?}");
 }
 
+/// The real `serial-nexus-core` binary Cargo built beside this MCP binary.
+///
+/// Cargo puts every workspace binary in one directory, which is also the
+/// sibling layout `find_core_binary` looks in for a `cargo build`.
+pub fn core_binary() -> PathBuf {
+    let mcp = PathBuf::from(env!("CARGO_BIN_EXE_serial-nexus-mcp"));
+    let core = mcp
+        .parent()
+        .expect("MCP binary directory")
+        .join("serial-nexus-core");
+    assert!(
+        core.is_file(),
+        "serial-nexus-core is missing at {core:?}: run cargo test --workspace so every workspace binary is built"
+    );
+    core
+}
+
+/// Every live `serial-nexus-core` process started on `socket`, read from
+/// `/proc` so the test observes real processes, not the test's own bookkeeping.
+pub fn core_pids(socket: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let wanted = socket.as_os_str().as_bytes();
+    let mut pids = Vec::new();
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(_) => return pids,
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|text| text.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let parts: Vec<&[u8]> = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let is_core = parts.first().is_some_and(|program| {
+            Path::new(std::ffi::OsStr::from_bytes(program)).file_name()
+                == Some(std::ffi::OsStr::new("serial-nexus-core"))
+        });
+        let same_socket = parts
+            .windows(2)
+            .any(|pair| pair[0] == b"--socket" && pair[1] == wanted);
+        if is_core && same_socket {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 /// One MCP server process, spoken to over its real stdin/stdout framing.
 pub struct McpSession {
     child: Child,
@@ -218,13 +291,40 @@ impl McpSession {
         command
             .env("SERIAL_NEXUS_SOCKET", socket)
             .env("SERIAL_NEXUS_GATEWAY_SOCKET", gateway)
-            .env_remove("SERIAL_NEXUS_CORE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env_remove("SERIAL_NEXUS_CORE");
         for (key, value) in extra_env {
             command.env(key, value);
         }
+        Self::launch(command)
+    }
+
+    /// Spawn with a fully controlled environment: no inherited SerialNexus,
+    /// runtime or home variables, then exactly `env`.
+    pub fn spawn_scrubbed(env: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_serial-nexus-mcp"));
+        for key in [
+            "SERIAL_NEXUS_CORE",
+            "SERIAL_NEXUS_SOCKET",
+            "SERIAL_NEXUS_GATEWAY_SOCKET",
+            "SERIAL_NEXUS_MCP_PEERS",
+            "SERIAL_NEXUS_GRACE_SECS",
+        ] {
+            command.env_remove(key);
+        }
+        for key in ["XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "HOME"] {
+            command.env_remove(key);
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        Self::launch(command)
+    }
+
+    fn launch(mut command: Command) -> Self {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = command.spawn().expect("spawn serial-nexus-mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");

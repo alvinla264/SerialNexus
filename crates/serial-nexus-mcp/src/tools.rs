@@ -6,20 +6,23 @@
 //! devices this MCP session connected to so later calls can take a path or an
 //! id.
 //!
-//! A tool call without `ip` and `port` uses the local core exactly as before.
-//! With both, it uses the pairing file's credential for that endpoint and
-//! reaches a device shared by another host. The credential never travels
-//! through tool arguments and is never part of a result.
+//! A tool call without `ip` and `port` uses the local core: the foreground
+//! terminal's gateway when it is listening, else the ordinary per-user core
+//! (started through the normal client launcher if needed). With both, it uses
+//! the pairing file's credential for that endpoint and reaches a device shared
+//! by another host. The credential never travels through tool arguments and is
+//! never part of a result.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use serial_nexus_client::{
-    paths, Client, ClientError, ClientInfo, ErrorCode, HistoryLine, RemoteEndpoint, Role, Source,
-    WaitSpec,
+    paths, Client, ClientConfig, ClientError, ClientInfo, ErrorCode, GatewayConnectError,
+    HistoryLine, RemoteEndpoint, Role, Source, WaitSpec,
 };
 use serial_nexus_protocol::GatewayTarget;
 
@@ -114,12 +117,24 @@ impl Target {
     }
 }
 
-struct Connection {
+/// One device this MCP session has attached on the target's current connection.
+struct Attachment {
+    /// The core's own device id for this attachment.
+    device_id: u64,
     port: String,
     baud: u32,
 }
 
+/// One attachment, keyed by the MCP-visible handle the host was given.
 type ConnectionKey = (Target, u64);
+
+/// Handles for attachments made after a reconnection start here: above any
+/// plausible core device id, so they can never collide with one, and well below
+/// 2^53, so a JavaScript MCP host can carry them as exact JSON numbers.
+const FIRST_ALIAS_HANDLE: u64 = 1 << 40;
+
+/// The largest handle a JavaScript host can carry exactly as a JSON number.
+const MAX_SAFE_HANDLE: u64 = 1 << 53;
 
 /// One MCP server run: lazy terminal-gateway connections (one per endpoint)
 /// plus the devices this session has connected to, kept apart per endpoint so two
@@ -127,7 +142,12 @@ type ConnectionKey = (Target, u64);
 pub struct Session {
     local: Mutex<Option<Client>>,
     remote: Mutex<BTreeMap<RemoteEndpoint, Client>>,
-    connections: Mutex<BTreeMap<ConnectionKey, Connection>>,
+    /// Attachments keyed by the MCP-visible handle the host was given.
+    attachments: Mutex<BTreeMap<ConnectionKey, Attachment>>,
+    /// How many connections this session has made for each target.
+    generations: Mutex<BTreeMap<Target, u64>>,
+    /// Next handle for attachments made after a reconnection.
+    next_alias: AtomicU64,
 }
 
 impl Default for Session {
@@ -141,12 +161,208 @@ impl Session {
         Self {
             local: Mutex::new(None),
             remote: Mutex::new(BTreeMap::new()),
-            connections: Mutex::new(BTreeMap::new()),
+            attachments: Mutex::new(BTreeMap::new()),
+            generations: Mutex::new(BTreeMap::new()),
+            next_alias: AtomicU64::new(FIRST_ALIAS_HANDLE),
         }
     }
 
-    /// The local terminal-gateway connection. It never starts the core; local
-    /// MCP operations require the supported terminal to be running.
+    /// How many connections this session has made for `target`.
+    fn generation(&self, target: Target) -> u64 {
+        self.generations
+            .lock()
+            .expect("generations lock")
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Record that this session has a new connection for `target`.
+    fn advance_generation(&self, target: Target) {
+        *self
+            .generations
+            .lock()
+            .expect("generations lock")
+            .entry(target)
+            .or_insert(0) += 1;
+    }
+
+    /// Turn a core error into a tool failure, dropping an attachment the core
+    /// says is gone so a later reconnect's handle is not shadowed.
+    fn failure(
+        &self,
+        target: Target,
+        error: &ClientError,
+        device: Option<&str>,
+        handle: Option<u64>,
+    ) -> Failure {
+        if error.is_device_gone() {
+            if let Some(handle) = handle {
+                self.forget(target, handle);
+            }
+        }
+        target.failure(error, device)
+    }
+
+    fn forget(&self, target: Target, handle: u64) {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .remove(&(target, handle));
+    }
+
+    /// Drop every attachment for one target, after its connection was lost: a
+    /// fresh connection's attachments and handles are unrelated to the old ones.
+    fn forget_target(&self, target: Target) {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .retain(|(known, _), _| *known != target);
+    }
+
+    /// Remember an attachment and return the MCP handle the host is given.
+    ///
+    /// The first connection of a session for a target uses the core's own
+    /// device id, so `connect` and `list_devices` agree and reconnecting to the
+    /// same device keeps its number. After a lost connection the session uses
+    /// its own handle numbers instead: a restarted core hands out device ids
+    /// from the beginning again, and a number the host saw before must never
+    /// denote a different device later.
+    fn remember(&self, target: Target, device_id: u64, port: String, baud: u32) -> u64 {
+        let mut attachments = self.attachments.lock().expect("attachments lock");
+        let known = attachments
+            .iter()
+            .find(|((known, _), attachment)| *known == target && attachment.port == port)
+            .map(|((_, handle), _)| *handle);
+        let handle = match known {
+            Some(handle) => handle,
+            None if self.generation(target) <= 1 => device_id,
+            None => {
+                let handle = self.next_alias.fetch_add(1, Ordering::Relaxed);
+                debug_assert!(handle < MAX_SAFE_HANDLE);
+                handle
+            }
+        };
+        attachments.insert(
+            (target, handle),
+            Attachment {
+                device_id,
+                port,
+                baud,
+            },
+        );
+        handle
+    }
+
+    /// The port remembered for a handle on the target's current connection.
+    fn connection(&self, target: Target, handle: u64) -> Option<String> {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .get(&(target, handle))
+            .map(|attachment| attachment.port.clone())
+    }
+
+    fn connection_baud(&self, target: Target, handle: u64) -> Option<u32> {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .get(&(target, handle))
+            .map(|attachment| attachment.baud)
+    }
+
+    /// The core device id behind one MCP handle, if this session issued it on
+    /// the target's current connection.
+    fn resolve_handle(&self, target: Target, handle: u64) -> Option<u64> {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .get(&(target, handle))
+            .map(|attachment| attachment.device_id)
+    }
+
+    /// The MCP handle for a core device id this session attached on the
+    /// target's current connection.
+    fn handle_for_device(&self, target: Target, device_id: u64) -> Option<u64> {
+        self.attachments
+            .lock()
+            .expect("attachments lock")
+            .iter()
+            .find(|((known, _), attachment)| *known == target && attachment.device_id == device_id)
+            .map(|((_, handle), _)| *handle)
+    }
+
+    /// Resolve a `device` argument to the core's device id and this session's
+    /// handle: a handle this session issued on the current connection, or the
+    /// path of a device `client` has open. Paths are canonicalized the way the
+    /// core canonicalizes them, so a symlink such as a `/dev/serial/by-id/...`
+    /// alias still finds the device it opened. It never selects a route:
+    /// `client` is this session's live connection, and a number this session
+    /// did not issue is refused rather than handed to the core, so a handle from
+    /// a lost connection can never denote another device.
+    fn resolve_device(
+        &self,
+        target: Target,
+        client: &Client,
+        device: &str,
+    ) -> Result<(u64, u64), Failure> {
+        if let Ok(handle) = device.parse::<u64>() {
+            let device_id = self.resolve_handle(target, handle).ok_or_else(|| {
+                Failure::Tool(format!(
+                    "device {handle} is not an attachment of this MCP session{}; a lost connection's device ids are never reused, so call connect first",
+                    target.suffix()
+                ))
+            })?;
+            return Ok((device_id, handle));
+        }
+        // A remote path names a device on the host; resolving it here would
+        // compare against this machine's filesystem and could pick the wrong
+        // device. Only a local path is canonicalized.
+        let canonical = match target {
+            Target::Local => std::fs::canonicalize(device)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned()),
+            Target::Remote(_) => None,
+        };
+        let matches = |path: &str| path == device || canonical.as_deref() == Some(path);
+        let known = {
+            let attachments = self.attachments.lock().expect("attachments lock");
+            attachments
+                .iter()
+                .find(|((known, _), attachment)| *known == target && matches(&attachment.port))
+                .map(|((_, handle), attachment)| (attachment.device_id, *handle))
+        };
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let devices = client
+            .list_devices()
+            .map_err(|error| target.failure(&error, None))?;
+        if devices
+            .devices
+            .iter()
+            .any(|summary| summary.open && matches(&summary.path))
+        {
+            return Err(Failure::Tool(format!(
+                "the open serial device at {device}{} is not attached to this MCP session; call connect first",
+                target.suffix()
+            )));
+        }
+        Err(Failure::Tool(format!(
+            "no open serial device at {device}{}; call connect first",
+            target.suffix()
+        )))
+    }
+
+    /// The local core connection.
+    ///
+    /// The running terminal's gateway is preferred: it owns the same core and
+    /// is the supported route. Only when no gateway is listening is the core
+    /// reached directly, exactly as the terminal does, starting it through the
+    /// normal client launcher when it is not running. A gateway that answers
+    /// and then fails never becomes a direct connection, and an established
+    /// connection is never rerouted: later calls keep using it, so a terminal
+    /// opened afterwards joins the same core without interrupting this session.
     fn local_client(&self) -> Result<Client, Failure> {
         let mut guard = self.local.lock().expect("client lock");
         if let Some(client) = guard.as_ref() {
@@ -154,16 +370,39 @@ impl Session {
                 return Ok(client.clone());
             }
         }
-        let client = Client::connect_to_gateway(
-            paths::default_gateway_socket_path(),
+        // A lost connection's attachments belong to that connection only; a new
+        // connection must not resolve them or replay its work.
+        if guard.take().is_some() {
+            self.forget_target(Target::Local);
+        }
+        let gateway = paths::default_gateway_socket_path();
+        let client = match Client::try_connect_to_gateway(
+            gateway.clone(),
             GatewayTarget::Local,
             ClientInfo::ai(CLIENT_NAME),
-        )
-        .map_err(|error| {
-            Failure::Tool(format!(
-                "could not establish local MCP access through the terminal gateway; confirm serial-nexus-terminal and its core connection are healthy, then retry: {error}"
-            ))
-        })?;
+        ) {
+            Ok(client) => client,
+            Err(GatewayConnectError::NotListening { .. }) => {
+                let core_socket = paths::default_socket_path();
+                // Starting a core on the gateway socket would make the core
+                // unlink and replace that socket. Never take over a gateway
+                // socket, even when the two overrides point at one location.
+                if same_socket_location(&gateway, &core_socket) {
+                    return Err(Failure::Tool(format!(
+                        "the gateway socket and the local core socket are the same path ({}), so starting the core would take over the gateway socket; set SERIAL_NEXUS_SOCKET to the core's own socket (normally core.sock), or start serial-nexus-terminal and use its gateway",
+                        gateway.display()
+                    )));
+                }
+                Client::connect(ClientConfig::new(ClientInfo::ai(CLIENT_NAME)))
+                    .map_err(|error| Failure::Tool(describe_local_core_error(&gateway, &error)))?
+            }
+            Err(GatewayConnectError::Failed(error)) => {
+                return Err(Failure::Tool(format!(
+                    "could not establish local MCP access through the terminal gateway; confirm serial-nexus-terminal and its core connection are healthy, then retry: {error}"
+                )))
+            }
+        };
+        self.advance_generation(Target::Local);
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -179,6 +418,8 @@ impl Session {
             }
         }
         guard.remove(&endpoint);
+        // The lost connection's attachments belong to it alone.
+        self.forget_target(Target::Remote(endpoint));
         let pairing_file = serial_nexus_client::Peers::default_path().map_err(|error| {
             Failure::Tool(format!(
                 "cannot locate the MCP pairing file for remote {endpoint}: {error}"
@@ -204,6 +445,7 @@ impl Session {
                 "could not establish remote MCP access to {endpoint} through the terminal gateway; confirm serial-nexus-terminal is running, the pairing is current, and the host is sharing: {error}"
             ))
         })?;
+        self.advance_generation(Target::Remote(endpoint));
         guard.insert(endpoint, client.clone());
         Ok(client)
     }
@@ -215,98 +457,40 @@ impl Session {
         }
     }
 
-    /// Drop a device from this session's map once the core says it is gone.
-    /// Turn a core error into a tool failure, dropping a device id the core
-    /// says is gone so a later reconnect's id is not shadowed.
-    fn failure(
-        &self,
-        target: Target,
-        error: &ClientError,
-        device: Option<&str>,
-        device_id: Option<u64>,
-    ) -> Failure {
-        if error.is_device_gone() {
-            if let Some(device_id) = device_id {
-                self.forget(target, device_id);
-            }
-        }
-        target.failure(error, device)
-    }
-
-    fn forget(&self, target: Target, device_id: u64) {
-        self.connections
-            .lock()
-            .expect("connections lock")
-            .remove(&(target, device_id));
-    }
-
-    fn remember(&self, target: Target, device_id: u64, port: String, baud: u32) {
-        let mut connections = self.connections.lock().expect("connections lock");
-        // A reopened device gets a new id; the old id is dead and must not
-        // shadow the path.
-        connections.retain(|(known, _), connection| *known != target || connection.port != port);
-        connections.insert((target, device_id), Connection { port, baud });
-    }
-
-    fn connection(&self, target: Target, device_id: u64) -> Option<String> {
-        self.connections
-            .lock()
-            .expect("connections lock")
-            .get(&(target, device_id))
-            .map(|connection| connection.port.clone())
-    }
-
-    fn connection_baud(&self, target: Target, device_id: u64) -> Option<u32> {
-        self.connections
-            .lock()
-            .expect("connections lock")
-            .get(&(target, device_id))
-            .map(|connection| connection.baud)
-    }
-
-    /// Resolve a `device` argument: a numeric device id, or the path of a
-    /// device this session (or the selected core) has open. Paths are
-    /// canonicalized the way the core canonicalizes them, so a symlink such as
-    /// a `/dev/serial/by-id/...` alias still finds the device it opened.
-    fn resolve_device(&self, target: Target, device: &str) -> Result<u64, Failure> {
-        if let Ok(id) = device.parse::<u64>() {
-            return Ok(id);
-        }
-        // A remote path names a device on the host; resolving it here would
-        // compare against this machine's filesystem and could pick the wrong
-        // device. Only a local path is canonicalized.
-        let canonical = match target {
-            Target::Local => std::fs::canonicalize(device)
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
-            Target::Remote(_) => None,
+    /// The live connection this session already has for `target`, if any.
+    fn live(&self, target: Target) -> Option<Client> {
+        let client = match target {
+            Target::Local => self.local.lock().expect("client lock").clone(),
+            Target::Remote(endpoint) => self
+                .remote
+                .lock()
+                .expect("remote lock")
+                .get(&endpoint)
+                .cloned(),
         };
-        let matches = |path: &str| path == device || canonical.as_deref() == Some(path);
-        let known = {
-            let connections = self.connections.lock().expect("connections lock");
-            connections
-                .iter()
-                .find(|((known, _), connection)| *known == target && matches(&connection.port))
-                .map(|((_, id), _)| *id)
-        };
-        if let Some(id) = known {
-            return Ok(id);
-        }
-        let client = self.link(target)?;
-        let devices = client
-            .list_devices()
-            .map_err(|error| target.failure(&error, None))?;
-        devices
-            .devices
-            .iter()
-            .find(|summary| summary.open && matches(&summary.path))
-            .and_then(|summary| summary.device_id)
-            .ok_or_else(|| {
-                Failure::Tool(format!(
-                    "no open serial device at {device}{}; call connect first",
-                    target.suffix()
-                ))
+        client.filter(|client| client.is_connected())
+    }
+
+    /// The live connection, core device id and MCP handle for one attachment
+    /// operation (`read`, `send`, `disconnect`).
+    ///
+    /// These never select a route: after a lost connection the session has no
+    /// attachment, so an old handle is never reused, a device is never reopened
+    /// silently, and no core is started or dialled. An explicit `connect` is
+    /// what establishes a new connection and a new attachment.
+    fn attach(&self, target: Target, device: &str) -> Result<(Client, u64, u64), Failure> {
+        let client = self.live(target).ok_or_else(|| {
+            Failure::Tool(match target {
+                Target::Local => format!(
+                    "this MCP session has no live connection to the local core, so it cannot act on {device}; a lost connection is never reopened silently, so call connect first"
+                ),
+                Target::Remote(endpoint) => format!(
+                    "this MCP session has no live connection to remote {endpoint}, so it cannot act on {device}; call connect again"
+                ),
             })
+        })?;
+        let (device_id, handle) = self.resolve_device(target, &client, device)?;
+        Ok((client, device_id, handle))
     }
 
     /// Run one tool.
@@ -363,9 +547,20 @@ impl Session {
 
     fn list_devices(&self, target: Target) -> Result<ToolOutcome, Failure> {
         let client = self.link(target)?;
-        let devices = client
+        let mut devices = client
             .list_devices()
             .map_err(|error| target.failure(&error, None))?;
+        // Report the handle the host was given for a device this session
+        // attached, so a listing and `connect` name it the same way. A listing
+        // is not an attachment: an id for a device another client opened is the
+        // core's own and is informational.
+        for device in &mut devices.devices {
+            if let Some(device_id) = device.device_id {
+                if let Some(handle) = self.handle_for_device(target, device_id) {
+                    device.device_id = Some(handle);
+                }
+            }
+        }
         let mut text = String::new();
         if devices.devices.is_empty() {
             match target.endpoint() {
@@ -418,12 +613,11 @@ impl Session {
     }
 
     fn connect(&self, arguments: &Value) -> Result<ToolOutcome, Failure> {
+        // Every connection-independent argument is checked before this call can
+        // connect or start a core.
         let (target, port) = connect_target(arguments)?;
         let baud = match optional_u64(arguments, "baud")? {
-            Some(value) => Some(
-                u32::try_from(value)
-                    .map_err(|_| Failure::Params(format!("baud {value} is out of range")))?,
-            ),
+            Some(value) => Some(baud_rate(value)?),
             None => None,
         };
         let request_control = optional_bool(arguments, "request_control")?.unwrap_or(false);
@@ -431,14 +625,14 @@ impl Session {
         let opened = client
             .open(port, baud, request_control)
             .map_err(|error| target.failure(&error, None))?;
-        self.remember(target, opened.device_id, opened.port.clone(), opened.baud);
+        let handle = self.remember(target, opened.device_id, opened.port.clone(), opened.baud);
 
         let holder = opened.control.holder.clone();
         let write_control = opened.role == Role::Controller;
         let mut text = format!(
             "connected to {} (device {}) at {} baud{}",
             opened.port,
-            opened.device_id,
+            handle,
             opened.baud,
             target.suffix()
         );
@@ -472,7 +666,7 @@ impl Session {
         Ok(ToolOutcome::ok(
             text,
             target.attach(json!({
-                "device_id": opened.device_id,
+                "device_id": handle,
                 "port": opened.port,
                 "baud": opened.baud,
                 "role": role_name(opened.role),
@@ -486,18 +680,17 @@ impl Session {
 
     fn disconnect(&self, target: Target, arguments: &Value) -> Result<ToolOutcome, Failure> {
         let device = required_device(arguments)?;
-        let device_id = self.resolve_device(target, &device)?;
-        let client = self.link(target)?;
+        let (client, device_id, handle) = self.attach(target, &device)?;
         let status = client.status(device_id).ok();
         let port = status
             .as_ref()
             .map(|status| status.path.clone())
-            .or_else(|| self.connection(target, device_id))
+            .or_else(|| self.connection(target, handle))
             .unwrap_or_else(|| device.clone());
         client.close(device_id).map_err(|error| {
             target.failure(&error, Some(&device_label(&device, Some(port.clone()))))
         })?;
-        self.forget(target, device_id);
+        self.forget(target, handle);
         let disconnect_state = client
             .list_devices()
             .ok()
@@ -506,14 +699,14 @@ impl Session {
             Some((false, _)) => (
                 Some(true),
                 format!(
-                    "disconnected from {port} (device {device_id}){}; the device is now closed",
+                    "disconnected from {port} (device {handle}){}; the device is now closed",
                     target.suffix()
                 ),
             ),
             Some((true, remaining)) => (
                 Some(false),
                 format!(
-                    "disconnected from {port} (device {device_id}){}; left the device open for {}",
+                    "disconnected from {port} (device {handle}){}; left the device open for {}",
                     target.suffix(),
                     plural(remaining, "other client", "other clients")
                 ),
@@ -521,7 +714,7 @@ impl Session {
             None => (
                 None,
                 format!(
-                    "disconnected from {port} (device {device_id}){}; could not confirm whether the device remains open",
+                    "disconnected from {port} (device {handle}){}; could not confirm whether the device remains open",
                     target.suffix()
                 ),
             ),
@@ -529,7 +722,7 @@ impl Session {
         Ok(ToolOutcome::ok(
             text,
             target.attach(json!({
-                "device_id": device_id,
+                "device_id": handle,
                 "port": port,
                 "device_closed": device_closed,
             })),
@@ -538,7 +731,8 @@ impl Session {
 
     fn read(&self, target: Target, arguments: &Value) -> Result<ToolOutcome, Failure> {
         let device = required_device(arguments)?;
-        let device_id = self.resolve_device(target, &device)?;
+        // Every connection-independent argument is checked before this call
+        // can connect or start a core.
         let lines = match optional_u64(arguments, "lines")? {
             Some(0) => {
                 return Err(Failure::Params(
@@ -551,18 +745,18 @@ impl Session {
             ),
             None => None,
         };
-        let client = self.link(target)?;
+        let (client, device_id, handle) = self.attach(target, &device)?;
         let read = client.read(device_id, lines).map_err(|error| {
             self.failure(
                 target,
                 &error,
-                Some(&device_label(&device, self.connection(target, device_id))),
-                Some(device_id),
+                Some(&device_label(&device, self.connection(target, handle))),
+                Some(handle),
             )
         })?;
         let port = self
-            .connection(target, device_id)
-            .unwrap_or_else(|| format!("device {device_id}"));
+            .connection(target, handle)
+            .unwrap_or_else(|| format!("device {handle}"));
         let mut counts = (0usize, 0usize, 0usize);
         for line in &read.lines {
             match line.source {
@@ -572,11 +766,11 @@ impl Session {
             }
         }
         let baud = self
-            .connection_baud(target, device_id)
+            .connection_baud(target, handle)
             .map(|baud| format!(" at {baud} baud"))
             .unwrap_or_default();
         let mut text = format!(
-            "{port} (device {device_id}{baud}){}: {} (device {}, ai {}, human {}); dropped older lines: {}; truncated: {}",
+            "{port} (device {handle}{baud}){}: {} (device {}, ai {}, human {}); dropped older lines: {}; truncated: {}",
             target.suffix(),
             plural(read.lines.len(), "line", "lines"),
             counts.0,
@@ -594,7 +788,7 @@ impl Session {
         Ok(ToolOutcome::ok(
             text,
             target.attach(json!({
-                "device_id": device_id,
+                "device_id": handle,
                 "port": port,
                 "lines": read.lines,
                 "dropped_lines": read.dropped_lines,
@@ -606,16 +800,18 @@ impl Session {
     fn send(&self, target: Target, arguments: &Value) -> Result<ToolOutcome, Failure> {
         let device = required_device(arguments)?;
         let text = required_string(arguments, "text")?;
-        let device_id = self.resolve_device(target, &device)?;
+        // Every connection-independent argument is checked before this call
+        // can connect or start a core.
         let requested_lines = optional_u64(arguments, "lines")?.unwrap_or(1);
-        let client = self.link(target)?;
+        let requested_timeout_argument = optional_u64(arguments, "timeout_ms")?;
+        let (client, device_id, handle) = self.attach(target, &device)?;
         let limits = client.hello().limits;
         // The core caps its wait target silently; do it here so the reply can
         // say what it actually waited for.
         let lines = requested_lines.min(limits.read_max_lines as u64);
         let capped = lines != requested_lines;
         let requested_timeout =
-            optional_u64(arguments, "timeout_ms")?.unwrap_or(limits.write_default_timeout_ms);
+            requested_timeout_argument.unwrap_or(limits.write_default_timeout_ms);
         let timeout = requested_timeout.min(limits.write_max_timeout_ms);
         let bounded = timeout != requested_timeout;
         let wait = if lines == 0 {
@@ -648,16 +844,16 @@ impl Session {
                 self.failure(
                     target,
                     &error,
-                    Some(&device_label(&device, self.connection(target, device_id))),
-                    Some(device_id),
+                    Some(&device_label(&device, self.connection(target, handle))),
+                    Some(handle),
                 )
             })?;
         let elapsed = started.elapsed().as_millis() as u64;
         let port = self
-            .connection(target, device_id)
-            .unwrap_or_else(|| format!("device {device_id}"));
+            .connection(target, handle)
+            .unwrap_or_else(|| format!("device {handle}"));
         let mut message = format!(
-            "sent {} to {port} (device {device_id}){}",
+            "sent {} to {port} (device {handle}){}",
             plural(written.bytes_written, "byte", "bytes"),
             target.suffix()
         );
@@ -717,7 +913,7 @@ impl Session {
         Ok(ToolOutcome::ok(
             message,
             target.attach(json!({
-                "device_id": device_id,
+                "device_id": handle,
                 "port": port,
                 "bytes_written": written.bytes_written,
                 "lines": send_lines(&written.lines, prior_partial.as_deref(), written.timed_out),
@@ -1055,6 +1251,104 @@ fn resolve_pairing_path_from(
     }
 }
 
+/// Whether two configured socket paths name the same location.
+///
+/// The socket file itself need not exist, so each path is compared by its
+/// resolved parent directory plus its file name. That catches `.`/`..` aliases
+/// and a symlinked directory as well as the identical string.
+fn same_socket_location(left: &Path, right: &Path) -> bool {
+    socket_identity(left) == socket_identity(right)
+}
+
+fn socket_identity(path: &Path) -> PathBuf {
+    // A path that resolves names its target: a symlink at the final component
+    // names the socket it points at, not its own link name.
+    if let Ok(target) = std::fs::canonicalize(path) {
+        return target;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let (parent, name) = match absolute.file_name() {
+        Some(name) => (
+            absolute.parent().unwrap_or(Path::new("/")).to_path_buf(),
+            Some(name.to_owned()),
+        ),
+        None => (absolute.clone(), None),
+    };
+    let parent = std::fs::canonicalize(&parent).unwrap_or_else(|_| normalize_lexically(&parent));
+    match name {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
+/// Resolve `.` and `..` without touching the filesystem, for a parent
+/// directory that does not exist yet.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// A local call that found no terminal gateway: the direct core route failed.
+/// Say what was tried and what to do, without any pairing value or device data.
+fn describe_local_core_error(gateway: &Path, error: &ClientError) -> String {
+    let core_socket = paths::default_socket_path();
+    let lead = format!(
+        "no terminal gateway is listening at {}, and the local core at {} could not be used",
+        gateway.display(),
+        core_socket.display()
+    );
+    match error {
+        ClientError::CoreNotFound => format!(
+            "{lead}: serial-nexus-core was not found beside this client, on PATH, or at SERIAL_NEXUS_CORE. Install the core that matches this serial-nexus-mcp or set SERIAL_NEXUS_CORE, or start serial-nexus-terminal to use its gateway, then retry"
+        ),
+        ClientError::CoreStart(reason) => format!(
+            "{lead}: serial-nexus-core did not start ({reason}). Check that it can run as this user and that the core socket directory is private and writable, or start serial-nexus-terminal to use its gateway, then retry"
+        ),
+        ClientError::UnsupportedProtocol { core, client } => format!(
+            "{lead}: the core speaks protocol {core} and this serial-nexus-mcp speaks {client}. Install matching versions, or start serial-nexus-terminal to use its gateway, then retry"
+        ),
+        ClientError::LocalPeerRejected { actual, expected } => format!(
+            "{lead}: the socket is owned by uid {actual}, not this user's uid {expected}. Check SERIAL_NEXUS_SOCKET and the socket directory's owner, then retry"
+        ),
+        ClientError::LocalPeerVerification(reason) => format!(
+            "{lead}: the socket's peer could not be verified ({reason}). Check SERIAL_NEXUS_SOCKET and the socket directory, then retry"
+        ),
+        ClientError::Timeout(reason) => format!(
+            "{lead}: the core did not answer in time ({reason}). Wait for it to finish starting or start serial-nexus-terminal to use its gateway, then retry"
+        ),
+        ClientError::Server(body) => describe_server_error(body, None, false),
+        other => format!("{lead}: {other}"),
+    }
+}
+
+/// Whether an I/O error means the peer connection is gone, rather than a
+/// problem with one request.
+fn is_connection_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Turn a core error into a message an AI host (and its human) can act on.
 fn describe_error(error: &ClientError, device: Option<&str>) -> String {
     if let ClientError::Server(body) = error {
@@ -1066,8 +1360,14 @@ fn describe_error(error: &ClientError, device: Option<&str>) -> String {
                 .to_string()
         }
         ClientError::CoreStart(reason) => format!("serial-nexus-core could not be started: {reason}"),
+        // A lost connection is reported the same way whether it went through
+        // the terminal gateway or ran directly to the core: nothing is retried,
+        // and the next call reconnects.
         ClientError::Disconnected(reason) => format!(
-            "the terminal gateway connection was lost ({reason}); confirm serial-nexus-terminal is running and retry"
+            "the connection to the local core was lost ({reason}); nothing was retried, so call connect again (or list_devices) to reconnect"
+        ),
+        ClientError::Io(error) if is_connection_gone(error) => format!(
+            "the connection to the local core was lost ({error}); nothing was retried, so call connect again (or list_devices) to reconnect"
         ),
         ClientError::WriteUncertain(reason) => format!(
             "serial write outcome uncertain ({reason}); the bytes may have reached the device and were not sent again"
@@ -1160,6 +1460,18 @@ fn describe_server_error(
         ErrorCode::Timeout => format!("serial-nexus-core timed out: {}", body.message),
         _ => body.message.clone(),
     }
+}
+
+/// A baud rate the core can open: it refuses zero and anything above ten
+/// million, so refuse those before a call can connect or start a core.
+fn baud_rate(value: u64) -> Result<u32, Failure> {
+    const MAX_BAUD: u64 = 10_000_000;
+    if value == 0 || value > MAX_BAUD {
+        return Err(Failure::Params(format!(
+            "baud {value} is out of range; use a rate between 1 and {MAX_BAUD}, or omit it to join at the active rate"
+        )));
+    }
+    u32::try_from(value).map_err(|_| Failure::Params(format!("baud {value} is out of range")))
 }
 
 /// The `device` argument: an id (number or digits) or a path.
@@ -1334,6 +1646,69 @@ mod tests {
     }
 
     #[test]
+    fn socket_identity_catches_aliases_and_symlinked_directories() {
+        let directory = tempfile::TempDir::new().expect("tempdir");
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).expect("real directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("directory symlink");
+        let socket = real.join("gateway.sock");
+
+        assert!(same_socket_location(&socket, &socket.clone()));
+        assert!(same_socket_location(&socket, &link.join("gateway.sock")));
+        assert!(same_socket_location(
+            &socket,
+            &real.join(".").join("gateway.sock")
+        ));
+        assert!(same_socket_location(
+            &real.join("missing").join("..").join("gateway.sock"),
+            &socket
+        ));
+        assert!(!same_socket_location(&socket, &real.join("core.sock")));
+        assert!(!same_socket_location(&socket, directory.path()));
+
+        // A symlink at the final component names the file it points at.
+        let target = real.join("target.sock");
+        std::fs::write(&target, b"").expect("target file");
+        let final_link = real.join("gateway-link.sock");
+        std::os::unix::fs::symlink(&target, &final_link).expect("final component symlink");
+        assert!(same_socket_location(&final_link, &target));
+    }
+
+    #[test]
+    fn a_lost_local_connection_says_to_connect_again_and_names_no_route() {
+        // The same wording for a gateway-backed or a direct connection: a
+        // direct session must not be told to check the terminal, and the next
+        // call reconnects.
+        for error in [
+            ClientError::Disconnected("read error: Connection reset by peer".into()),
+            ClientError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ClientError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let message = describe_error(&error, None);
+            assert!(
+                message.contains("connection to the local core was lost"),
+                "{message}"
+            );
+            assert!(message.contains("nothing was retried"), "{message}");
+            assert!(message.contains("connect again"), "{message}");
+            assert!(!message.contains("terminal gateway"), "{message}");
+        }
+
+        // An ordinary I/O problem is still reported as a core error.
+        let other = describe_error(
+            &ClientError::Io(std::io::Error::from(std::io::ErrorKind::Other)),
+            None,
+        );
+        assert!(other.starts_with("serial-nexus-core error"), "{other}");
+
+        // A write whose answer was lost keeps its uncertainty, so it is never
+        // presented as safe to retry.
+        let uncertain = describe_error(&ClientError::WriteUncertain("lost".into()), None);
+        assert!(uncertain.contains("not sent again"), "{uncertain}");
+    }
+
+    #[test]
     fn only_a_device_tail_can_predate_the_send() {
         let device_line = HistoryLine {
             source: Source::Device,
@@ -1352,16 +1727,24 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_replaces_a_stale_id_for_the_same_port() {
+    fn reconnecting_the_same_port_keeps_one_handle_and_follows_the_new_id() {
         let session = Session::new();
-        session.remember(Target::Local, 1, "/dev/ttyUSB0".into(), 115_200);
-        session.remember(Target::Local, 2, "/dev/ttyUSB0".into(), 9_600);
-        assert_eq!(session.connection(Target::Local, 1), None);
+        let first = session.remember(Target::Local, 1, "/dev/ttyUSB0".into(), 115_200);
+        let second = session.remember(Target::Local, 2, "/dev/ttyUSB0".into(), 9_600);
         assert_eq!(
-            session.connection(Target::Local, 2).as_deref(),
+            first, second,
+            "a reopened device must keep the handle the host was given"
+        );
+        assert_eq!(
+            session.connection(Target::Local, first).as_deref(),
             Some("/dev/ttyUSB0")
         );
-        assert_eq!(session.connection_baud(Target::Local, 2), Some(9_600));
+        assert_eq!(
+            session.resolve_handle(Target::Local, first),
+            Some(2),
+            "the handle now denotes the core's new device id"
+        );
+        assert_eq!(session.connection_baud(Target::Local, first), Some(9_600));
     }
 
     #[test]

@@ -3,9 +3,11 @@
 ## Using the client library
 
 The terminal and MCP use `serial-nexus-client` rather than speaking local
-IPC themselves. The human terminal connects to the core; MCP connects through
-the terminal's gateway and cannot start the core. The quickest direct-library
-example (for trusted same-user programs) is:
+IPC themselves. The human terminal connects to the core. MCP uses the running
+terminal's gateway when it is listening, and otherwise reaches the same
+ordinary per-user core directly, starting it through the normal client
+launcher. The quickest direct-library example (for trusted same-user programs)
+is:
 
 ```rust
 use serial_nexus_client::{Client, ClientConfig, ClientInfo, WaitSpec};
@@ -53,13 +55,44 @@ verification, a matching pairing credential/role, and the share allowlist.
 The terminal hosts a bounded, versioned per-user IPC socket (default
 `$XDG_RUNTIME_DIR/serial-nexus/gateway.sock`, override with
 `SERIAL_NEXUS_GATEWAY_SOCKET`). The terminal and MCP host must use the same
-path. Every MCP call, including explicit remote endpoints, goes through this
-socket. Each MCP process keeps separate local and per-endpoint sessions, and
-the gateway creates one upstream client for each. Both sides verify the
-peer's effective UID before exchanging protocol messages. MCP sees no sharing
-administration. A local-only MCP call requires the terminal but no active LAN
-share. Gateway/terminal exit disconnects local and outgoing remote MCP sessions;
-terminal exit also stops its owner share and revokes the session credentials.
+path. Every explicit remote endpoint call goes through this socket, and so does
+each new local MCP connection while the terminal is there; an established local
+session keeps its own connection. Each MCP process keeps separate local and
+per-endpoint sessions, and the gateway creates one upstream client for each. Both sides verify the peer's effective UID before exchanging
+protocol messages. MCP sees no sharing administration. Local-only MCP needs no
+active LAN share. Gateway/terminal exit disconnects the local and outgoing
+remote MCP sessions it hosts; terminal exit also stops its owner share and
+revokes the session credentials.
+
+A local MCP session with no terminal running connects to the ordinary per-user
+core directly (`Client::connect`, the same socket, binary discovery and
+environment overrides the terminal uses, including the single-core startup
+lock), as an AI client. The MCP process re-selects a route only when it needs a
+new connection: an established session keeps its own connection, so a terminal
+opened later joins that same core without interrupting it, and a fresh MCP
+session prefers the running gateway. Only a dial that proves nothing is
+listening on the gateway socket may use the direct route: `NotFound` where a
+path component is simply missing (a runtime directory the terminal never
+created), or `ConnectionRefused` where the path really is a socket file a
+gateway left behind. A symlink to an existing directory is followed normally.
+An accepted gateway connection that then fails peer verification, the
+handshake, the protocol or its own upstream, and a dial that fails for another
+reason, is reported and never becomes a direct connection: that includes
+permissions, a non-socket file at the path, and a symlink component that does
+not resolve. The
+gateway socket is never deleted or taken over. A lost connection's device ids
+are not reused: `read`, `send` and `disconnect` never select a route, so they
+report that this session has no live connection and to call `connect` again, and
+nothing is retried or replayed. `connect` and `list_devices` are the calls that
+select a route. A core that dies while a connection is in use makes the call in
+flight fail with a lost-connection message that says nothing was retried and to
+connect again; an explicit `connect` or `list_devices` reconnects. If `SERIAL_NEXUS_SOCKET` names the
+gateway socket path (or an alias of it), the direct route is refused with a
+configuration error rather than letting the core take over that socket. The `device_id` an MCP `connect` returns is a session handle: on
+the first connection it is the core's device id, and after a reconnection it is
+a session-specific number, so a number from a lost connection can never denote
+another device; a number this session did not issue is refused rather than
+passed to the core.
 
 ### API surface
 
@@ -68,6 +101,7 @@ terminal exit also stops its owner share and revokes the session credentials.
 | `Client::connect(config)` | Connect, starting the core when needed. |
 | `Client::connect_to_socket(path, info)` | Connect to a running core without auto-start (tests, embedding, trusted same-user programs). |
 | `Client::connect_to_gateway(path, target, info)` | Connect to the running terminal gateway for a local core or paired remote endpoint; no core auto-start or direct network dial. |
+| `Client::try_connect_to_gateway(path, target, info)` | The same, but returns `GatewayConnectError`: `NotListening` only when the dial proves no gateway is present (`NotFound` or a stale socket's `ConnectionRefused`), else `Failed` for every accepted-but-unusable connection or other dial failure. |
 | `hello()` | Core version, client id, socket and `Limits`. |
 | `list_devices()` | `Vec<DeviceSummary>`: every detected device plus open devices (baud, client count, control holder). |
 | `open(port, baud: Option<u32>, request_control)` | Open or join; returns `OpenResult { device_id, port, baud, role, control }`. |
@@ -174,8 +208,9 @@ nothing answers and auto-start is on, it starts `serial-nexus-core` detached
 (its own session, so Ctrl-C in the terminal does not kill the shared core) and
 polls until the socket accepts. The core locks its socket directory, so
 clients racing to start it still end up with one core. `spawn_core()` returns
-the new process id. MCP uses `connect_to_gateway` instead and fails clearly
-when the terminal is absent; it never starts the core.
+the new process id. MCP reaches the core the same way, and only when
+`try_connect_to_gateway` says the gateway is not listening; a gateway that
+answers and fails is reported instead of being bypassed.
 
 The executable is found in this order:
 
@@ -197,10 +232,14 @@ public for wrappers with their own launch strategy.
 `serial-nexus-terminal` is the supported human client and sole supported local
 gateway. It connects with `Client::connect` (so a missing core is started
 automatically) as a human client and never takes AI write control. One supported
-terminal runs per laptop; a second exits clearly. MCP local and remote calls
-require this terminal to be running. Local-only MCP does not require LAN
-sharing. Terminal exit closes its local and outgoing remote MCP sessions and
-stops sharing it owns.
+terminal runs per laptop; a second exits clearly. While it runs, a new local MCP
+connection and every remote MCP call use its gateway, and remote calls require
+it. Local MCP needs no terminal and no LAN sharing: with no terminal the first
+`list_devices` or `connect` starts the ordinary local core through the same
+client launcher, while `read`, `send` and `disconnect` only act on a device the
+session already connected. Terminal exit closes the local and outgoing remote
+MCP sessions it hosts, stops sharing it owns, and leaves a direct local MCP
+session on its own core connection.
 
 - At a usable width the terminal shows the device sidebar on the left and the
   right pane beside it: the shown device's stream, its scrollback, Settings,
@@ -343,11 +382,14 @@ never run it by hand.
 ## MCP server (`serial-nexus-mcp`)
 
 `serial-nexus-mcp` is an MCP server over stdio: the AI host launches it and it
-routes every local and remote call through the running terminal gateway. The
-MCP process never starts the core, opens a serial port, or dials a remote host.
-The gateway maintains an upstream client per MCP session and endpoint, so the
-core's rules (one AI writer per device, baud conflicts, idle expiry, human
-writes) still apply. Local-only MCP works while LAN sharing is off.
+serves local serial calls over the running terminal's gateway, or, when no
+gateway is listening, over the ordinary per-user core (starting it through the
+normal client launcher). Remote calls always use the gateway. The MCP process
+never opens a serial port or dials a remote host, and it never uses the direct
+route after a gateway that answered has failed. The gateway maintains an
+upstream client per MCP session and endpoint, so the core's rules (one AI
+writer per device, baud conflicts, idle expiry, human writes) still apply.
+Local-only MCP works while LAN sharing is off, with or without the terminal.
 
 ```json
 {
@@ -372,9 +414,17 @@ one command and no arguments):
 ```
 
 After `nix profile install github:alvinla264/SerialNexus`, or `cargo install` of
-the three crates, `"command": "serial-nexus-mcp"` works too. Start
-`serial-nexus-terminal` before using MCP; if it is absent, calls fail clearly
-and the MCP process does not launch `serial-nexus-core`.
+the three crates, `"command": "serial-nexus-mcp"` works too. No terminal is
+needed for local serial work: the first `list_devices` or `connect` without a
+running terminal starts the ordinary per-user core through the normal client
+launcher (binary discovery is described under
+[Auto-start and packaging](#auto-start-and-packaging)). `read`, `send` and
+`disconnect` act only on a device the session already connected, so they never
+start a core. A new local connection uses the running terminal's gateway when
+there is one. A call that fails to start or reach the core returns one
+actionable message naming the absent gateway, the core socket and what to fix;
+no pairing value or device data is included. Remote calls still need the
+terminal.
 
 Tools: `list_devices` (paths, open state, baud, control holder), `connect`
 (`port`, optional `baud` and `request_control`; reports active baud and either

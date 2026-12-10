@@ -441,9 +441,14 @@ fn the_real_mcp_binary_reaches_a_remote_host_through_the_real_terminal_gateway()
     let peers = write_peers(peers_directory.path(), &info);
     let peers = peers.to_string_lossy().into_owned();
     let gateway_text = gateway.to_string_lossy().into_owned();
+    // Keep the local route inside this test: when the terminal exits below the
+    // MCP process may use the ordinary local core directly, and that must
+    // never be this machine's real per-user socket.
+    let local_socket_text = local_socket.to_string_lossy().into_owned();
     let mut mcp = Mcp::spawn(
         &[
             ("SERIAL_NEXUS_GATEWAY_SOCKET", &gateway_text),
+            ("SERIAL_NEXUS_SOCKET", &local_socket_text),
             ("SERIAL_NEXUS_MCP_PEERS", &peers),
             ("HOME", &xdg.path().to_string_lossy()),
             ("XDG_CONFIG_HOME", &xdg.path().to_string_lossy()),
@@ -771,10 +776,13 @@ fn the_real_mcp_binary_reaches_a_remote_host_through_the_real_terminal_gateway()
         is_error,
         "MCP must not reach a remote host without the terminal gateway: {text}"
     );
+    // A local call is independent of the terminal now: with no gateway
+    // listening it uses the ordinary local core directly, which here is the
+    // same already-running core. It never dials the host.
     let (is_error, text, _) = mcp.call_tool("list_devices", json!({}));
     assert!(
-        is_error,
-        "MCP must fail without the terminal gateway instead of starting a core: {text}"
+        !is_error,
+        "a local call must not require the terminal gateway: {text}"
     );
 
     // No pairing value appeared in the complete terminal PTY transcript
